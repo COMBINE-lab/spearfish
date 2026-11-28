@@ -6,10 +6,20 @@
 //! `min_intron` become a junction, and each junction is placed by a small banded edit
 //! distance from both sides of the read bases between the two anchors.
 
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    allow(unused_imports)
+)]
+use lcp_core::simd::Level;
 use seeds::BaseSeeder;
 
 use crate::gap::{self, CLIP, Hop, ReadView, Solved, View};
 use crate::index::{GenomeIndex, L2_SPEC, L3_SPEC, code};
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    allow(unused_imports)
+)]
+use crate::rows;
 
 #[derive(Clone, Debug)]
 pub struct MapOptions {
@@ -474,10 +484,19 @@ pub(crate) fn band_prefix(
     tmp: &mut Vec<u16>,
     drop: i32,
 ) -> usize {
-    #[cfg(target_arch = "x86_64")]
-    if 2 * band + 1 < ROWS_MAX && std::is_x86_feature_detected!("avx512bw") {
-        // SAFETY: the feature was just detected.
-        return unsafe { band_rows_avx512::<true>(a, m, b, n, band, e, tmp, drop).0 };
+    if 2 * band + 1 < ROWS_MAX {
+        #[allow(clippy::match_single_binding)]
+        match crate::simd_level() {
+            // SAFETY: the level says the processor has AVX-512 F and BW.
+            #[cfg(target_arch = "x86_64")]
+            Level::Avx512 => return unsafe { band_rows_avx512::<true>(a, m, b, n, band, e, tmp, drop).0 },
+            // SAFETY: the level says the processor has AVX2.
+            #[cfg(target_arch = "x86_64")]
+            Level::Avx2 => return unsafe { rows::band_rows_avx2::<true>(a, m, b, n, band, e, tmp, drop).0 },
+            #[cfg(target_arch = "aarch64")]
+            Level::Neon => return rows::band_rows_neon::<true>(a, m, b, n, band, e, tmp, drop).0,
+            _ => {}
+        }
     }
     band_prefix_plain(a, m, b, n, band, e, tmp, drop)
 }
@@ -494,17 +513,25 @@ pub(crate) fn band_cost(
     tmp: &mut Vec<u16>,
 ) -> u16 {
     debug_assert!(m <= n + band && n <= m + band);
-    #[cfg(target_arch = "x86_64")]
-    if 2 * band + 1 < ROWS_MAX && std::is_x86_feature_detected!("avx512bw") {
-        // SAFETY: the feature was just detected.
-        return unsafe { band_rows_avx512::<false>(a, m, b, n, band, e, tmp, 0).1 };
+    if 2 * band + 1 < ROWS_MAX {
+        #[allow(clippy::match_single_binding)]
+        match crate::simd_level() {
+            // SAFETY: the level says the processor has AVX-512 F and BW.
+            #[cfg(target_arch = "x86_64")]
+            Level::Avx512 => return unsafe { band_rows_avx512::<false>(a, m, b, n, band, e, tmp, 0).1 },
+            // SAFETY: the level says the processor has AVX2.
+            #[cfg(target_arch = "x86_64")]
+            Level::Avx2 => return unsafe { rows::band_rows_avx2::<false>(a, m, b, n, band, e, tmp, 0).1 },
+            #[cfg(target_arch = "aarch64")]
+            Level::Neon => return rows::band_rows_neon::<false>(a, m, b, n, band, e, tmp, 0).1,
+            _ => {}
+        }
     }
     band_prefix_plain(a, m, b, n, band, e, tmp, 0);
     e[m * (2 * band + 1) + (n + band - m)]
 }
 
 /// The widest row the 16-bit arithmetic of the row kernels is good for.
-#[cfg(target_arch = "x86_64")]
 const ROWS_MAX: usize = 20_000;
 
 /// [`band_prefix`], 32 cells at a time, and with `TABLE` unset only its last cell (the
@@ -836,8 +863,8 @@ avx2_variant! {
 #[inline]
 fn prefix_left(here: &mut [u16]) -> u16 {
     #[cfg(target_arch = "x86_64")]
-    if here.len() >= 16 && std::is_x86_feature_detected!("avx512bw") {
-        // SAFETY: the feature was just detected.
+    if here.len() >= 16 && crate::simd_level() == Level::Avx512 {
+        // SAFETY: the level says the processor has AVX-512 F and BW.
         return unsafe { prefix_left_avx512(here) };
     }
     prefix_left_plain(here)
@@ -981,9 +1008,9 @@ fn scan(
     found: &mut Vec<(u32, usize, u32)>,
 ) {
     #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx512f") {
+    if crate::simd_level() == Level::Avx512 {
         for g in (0..pieces.len()).step_by(8) {
-            // SAFETY: the feature was just detected.
+            // SAFETY: the level says the processor has AVX-512 F.
             unsafe { scan_avx512(word, lo, hi, pieces, peq, g, found) };
         }
         return;
@@ -4323,13 +4350,10 @@ impl Mapper {
                 n += 1;
             }
         }
-        #[cfg(target_arch = "x86_64")]
-        let wide = n <= 8 && std::is_x86_feature_detected!("avx512bw");
-        #[cfg(not(target_arch = "x86_64"))]
-        let wide = false;
+        let wide = n <= 8 && cfg!(target_arch = "x86_64") && crate::simd_level() == Level::Avx512;
         if wide {
             #[cfg(target_arch = "x86_64")]
-            // SAFETY: the feature was just detected.
+            // SAFETY: the level says the processor has AVX-512 F and BW.
             unsafe {
                 ids_among_avx512(ids, &few[..n], |k| at(k, lo))
             };
@@ -5140,10 +5164,22 @@ mod tests {
         }
     }
 
-    /// The row kernel against the two-pass rows: the whole table, the rows computed, and
-    /// the last cell on its own.
+    /// Every row kernel this processor can run against the two-pass rows: the whole table,
+    /// the rows computed, and the last cell on its own.
     #[test]
     fn row_kernel_matches_plain() {
+        use lcp_core::simd;
+        // the levels with a kernel of their own (on aarch64 the NEON one), as the mapper
+        // reaches them
+        let levels: Vec<Level> = simd::supported()
+            .into_iter()
+            .filter(|&l| l != Level::Scalar)
+            .collect();
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        assert!(
+            cfg!(target_arch = "x86_64") || levels == [Level::Neon],
+            "no NEON kernel under test: {levels:?}"
+        );
         let mut st = 0x2545_F491_4F6C_DD1Du64;
         for round in 0..3000 {
             let m = (rng(&mut st) % if round % 10 == 0 { 700 } else { 120 }) as usize;
@@ -5165,20 +5201,44 @@ mod tests {
             let n = b.len();
             let band = 1 + (rng(&mut st) % 70) as usize;
             let drop = if round % 3 == 0 { 20 } else { 0 };
-            let (mut e1, mut t1, mut e2, mut t2) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-            let r1 = band_prefix(|i| a[i], m, |j| b[j], n, band, &mut e1, &mut t1, drop);
-            let r2 = band_prefix_plain(|i| a[i], m, |j| b[j], n, band, &mut e2, &mut t2, drop);
-            assert_eq!(r1, r2, "rows, round {round} m {m} n {n} band {band}");
             let w = 2 * band + 1;
-            let rows = if drop > 0 { (r1 + 1).min(m + 1) } else { m + 1 };
-            assert_eq!(
-                e1[..rows * w],
-                e2[..rows * w],
-                "cells, round {round} m {m} n {n} band {band}"
-            );
-            if drop == 0 && m <= n + band && n <= m + band {
-                let cost = band_cost(|i| a[i], m, |j| b[j], n, band, &mut e1, &mut t1);
-                assert_eq!(cost, e2[m * w + (n + band - m)], "last cell, round {round}");
+            let (mut e2, mut t2) = (Vec::new(), Vec::new());
+            let r2 = band_prefix_plain(|i| a[i], m, |j| b[j], n, band, &mut e2, &mut t2, drop);
+            let rows = if drop > 0 { (r2 + 1).min(m + 1) } else { m + 1 };
+            let whole = drop == 0 && m <= n + band && n <= m + band;
+            let check = |what: &str, r1: usize, e1: &[u16], cost: Option<u16>| {
+                let at = format!("{what}, round {round} m {m} n {n} band {band}");
+                assert_eq!(r1, r2, "rows, {at}");
+                assert_eq!(e1[..rows * w], e2[..rows * w], "cells, {at}");
+                if whole {
+                    assert_eq!(cost, Some(e2[m * w + (n + band - m)]), "last cell, {at}");
+                }
+            };
+            for &level in &levels {
+                let (mut e1, mut t1) = (Vec::new(), Vec::new());
+                let (r1, cost) = crate::at_level(level, || {
+                    let r1 = band_prefix(|i| a[i], m, |j| b[j], n, band, &mut e1, &mut t1, drop);
+                    let (mut e3, mut t3) = (Vec::new(), Vec::new());
+                    let cost = whole.then(|| band_cost(|i| a[i], m, |j| b[j], n, band, &mut e3, &mut t3));
+                    (r1, cost)
+                });
+                check(level.name(), r1, &e1, cost);
+            }
+            // the same kernel eight cells at a time (the NEON kernel's group), where SSE4.1
+            // can stand in for NEON
+            #[cfg(target_arch = "x86_64")]
+            if std::is_x86_feature_detected!("sse4.1") && std::is_x86_feature_detected!("ssse3") {
+                let (mut e1, mut t1) = (Vec::new(), Vec::new());
+                // SAFETY: the features were just detected.
+                let (r1, _) = unsafe {
+                    rows::band_rows_sse::<true>(|i| a[i], m, |j| b[j], n, band, &mut e1, &mut t1, drop)
+                };
+                let (mut e3, mut t3) = (Vec::new(), Vec::new());
+                // SAFETY: as above.
+                let cost = whole.then(|| unsafe {
+                    rows::band_rows_sse::<false>(|i| a[i], m, |j| b[j], n, band, &mut e3, &mut t3, 0).1
+                });
+                check("sse", r1, &e1, cost);
             }
         }
     }
@@ -5240,6 +5300,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn row_gaps_match() {
         if !std::is_x86_feature_detected!("avx512bw") {

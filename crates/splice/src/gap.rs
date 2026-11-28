@@ -534,18 +534,16 @@ fn window_row(
     j_min: usize,
 ) -> (u64, u64, u64) {
     #[cfg(target_arch = "x86_64")]
-    {
-        if std::is_x86_feature_detected!("avx512bw")
-            && std::is_x86_feature_detected!("avx512vl")
-            && std::is_x86_feature_detected!("avx512dq")
-        {
-            // SAFETY: the features were just detected.
+    match crate::simd_level() {
+        // SAFETY: the level says AVX-512 F, BW and VL are there, and DQ was just detected.
+        lcp_core::simd::Level::Avx512 if std::is_x86_feature_detected!("avx512dq") => {
             return unsafe { window_row_x86::avx512(pd, pu, ur, hr, nu, en, lv, g, ri, entry, j_lo, j_min) };
         }
-        if std::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 was just detected.
+        // SAFETY: both levels include AVX2.
+        lcp_core::simd::Level::Avx512 | lcp_core::simd::Level::Avx2 => {
             return unsafe { window_row_x86::avx2(pd, pu, ur, hr, nu, en, lv, g, ri, entry, j_lo, j_min) };
         }
+        _ => {}
     }
     window_row_body::<false>(pd, pu, ur, hr, nu, en, lv, g, ri, entry, j_lo, j_min)
 }
@@ -964,6 +962,7 @@ pub(crate) fn solve(
 
 #[cfg(test)]
 mod tests {
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_imports))]
     use super::*;
 
     /// The gap pass of a window's row, eight cells at a time, against the cell-by-cell one.
