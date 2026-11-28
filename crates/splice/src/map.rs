@@ -325,6 +325,7 @@ struct Knobs {
     cheap_end: u32,
     cheap_dp: bool,
     cheap_mix: f32,
+    cheap_any: bool,
     /// A lone hit on fewer anchors than this is scored by aligning its blocks.
     lone_align: u32,
     /// ... and dropped when that score is under this many 16ths per covered read base.
@@ -360,6 +361,7 @@ fn knobs() -> &'static Knobs {
         cheap_end: get("SF_CHEAP_END", 300),
         cheap_dp: get("SF_CHEAP_DP", 0) > 0,
         cheap_mix: get("SF_CHEAP_MIX", 0.0),
+        cheap_any: get("SF_CHEAP_ANY", 0) > 0,
         lone_align: get("SF_LONE_ALIGN", 0),
         lone_min_x16: get("SF_LONE_MIN_X16", -1000),
         lone_spliced: get("SF_LONE_SPLICED", 0) > 0,
@@ -1844,7 +1846,9 @@ impl Mapper {
         // The best eight chains; and, past those, up to two that cross an intron: a gene with
         // many processed pseudogenes has more unspliced look-alikes than that, and each scores
         // above the gene itself, whose chain pays for its introns.
-        if kn.cheap > 0 {
+        // (only for a read with a few of its level-3 cores in the genome: among the chance
+        // chains of a read from elsewhere, the ranking brings forward degenerate ones)
+        if kn.cheap > 0 && (kn.cheap_any || (sc.found_best >= 3 && 25 * sc.found_best >= sc.l3_best.max(1))) {
             let ncut = cands
                 .iter()
                 .take_while(|c| c.0 >= build_cut * top)
@@ -1995,10 +1999,7 @@ impl Mapper {
             // and a rival that scores below it is no reason to drop it)
             let top = out.iter().map(|h| h.score).max().unwrap_or(0);
             out.retain(|h| h.score >= self.opt.min_score || (h.score == top && h.anchors > 3));
-            if out.len() == 1
-                && out[0].anchors < kn.lone_align
-                && (!kn.lone_spliced || out[0].blocks.len() > 1)
-            {
+            if out.len() == 1 && out[0].anchors < kn.lone_align {
                 let covered: u32 = out[0].blocks.iter().map(|b| b.qe - b.qs).sum();
                 if 16 * out[0].score < kn.lone_min_x16 * covered as i32 {
                     out.clear();
@@ -3885,6 +3886,10 @@ impl Mapper {
                     q0.saturating_sub(b.q)
                         .max(t0.saturating_sub(b.t).min(a.tl as u32)),
                 );
+                // (the step is paid for all the same: anchors stacked on a few genome bases
+                // are a long insertion)
+                let d = (b.t as i64 - a.t as i64) - (b.q as i64 - a.q as i64);
+                pay += 0.5 * d.abs() as f32;
                 continue;
             }
             let (qg, tg) = (b.q - q0, b.t - t0);
