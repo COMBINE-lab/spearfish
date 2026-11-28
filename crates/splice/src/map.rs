@@ -115,6 +115,8 @@ pub struct Scratch {
     pairs_done: [bool; 2],
     hits_sorted: Vec<Anchor>,
     f: Vec<f32>,
+    /// The highest of each eight scores in `f`.
+    fmax: Vec<f32>,
     back: Vec<u32>,
     chain: Vec<u32>,
     g1: Vec<u8>,
@@ -2130,19 +2132,31 @@ impl Mapper {
     /// Chain the hits `sc.hits[s..e]` (sorted by genome position): the best chain and its score.
     fn chain_locus(&self, s: usize, e: usize, sc: &mut Scratch) -> Option<(f32, Vec<Anchor>)> {
         const H: usize = 40;
+        // (the best score among each `G` hits in a row, to pass over them together)
+        const G: usize = 8;
         let hits = &sc.hits[s..e];
         let m = hits.len();
         sc.f.clear();
         sc.back.clear();
+        sc.fmax.clear();
         let (mut best, mut best_i) = (f32::MIN, 0usize);
         for j in 0..m {
             let a = hits[j];
             let mut fj = a.ql as f32;
             let mut bj = u32::MAX;
-            for i in (j.saturating_sub(H)..j).rev() {
-                let p = hits[i];
+            let first = j.saturating_sub(H);
+            let mut i = j;
+            while i > first {
+                i -= 1;
                 // (a step adds at most the anchor's own length, so a predecessor whose score
-                // plus that length is no better than what is in hand cannot win)
+                // plus that length is no better than what is in hand cannot win; and when
+                // the best of its group of `G` cannot, none of the group can. Once a good
+                // predecessor is found, most of the others go this way.)
+                if i % G == G - 1 && sc.fmax[i / G] + a.ql as f32 <= fj {
+                    i -= G - 1;
+                    continue;
+                }
+                let p = hits[i];
                 if p.q >= a.q || p.t >= a.t || sc.f[i] + a.ql as f32 <= fj {
                     continue;
                 }
@@ -2154,6 +2168,12 @@ impl Mapper {
             }
             sc.f.push(fj);
             sc.back.push(bj);
+            if j % G == 0 {
+                sc.fmax.push(fj);
+            } else {
+                let g = &mut sc.fmax[j / G];
+                *g = g.max(fj);
+            }
             if fj > best {
                 best = fj;
                 best_i = j;
