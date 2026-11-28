@@ -1598,8 +1598,17 @@ impl Mapper {
             // the offset of its last one, and (with compression) the number of runs.
             let h = self.seeder.parsed(&ascii);
             let parsed: &[u8] = h.as_ref().map_or(&ascii, |h| &h.seq);
-            let coords = |s: u32, e: u32| -> (u32, u32, u16, u16, u16) {
-                match &h {
+            // (a function that is always inlined, not a closure called from the two loops
+            // below: its five values came back through memory as three sizes of store and were
+            // read as one, which waits for the stores each time)
+            #[inline(always)]
+            fn coords(
+                h: &Option<lcp_core::hpc::Hpc>,
+                ascii: &[u8],
+                s: u32,
+                e: u32,
+            ) -> (u32, u32, u16, u16, u16) {
+                match h {
                     Some(h) => {
                         let (qs, qe) = h.to_raw(s, e);
                         (
@@ -1621,7 +1630,7 @@ impl Mapper {
                         (s, e, (a - s) as u16, (b - s) as u16, 0)
                     }
                 }
-            };
+            }
             // Level 3 is built from level 2, so one parse gives both.
             let (mut top, mut low) = (Vec::new(), Vec::new());
             if !self.seeder.seed_parsed_with_lower(parsed, 2, &mut top, &mut low) {
@@ -1630,7 +1639,7 @@ impl Mapper {
             }
             sc.l3[o].clear();
             for s in top {
-                let (qs, qe, q_in, q_out, runs) = coords(s.start, s.end);
+                let (qs, qe, q_in, q_out, runs) = coords(&h, &ascii, s.start, s.end);
                 sc.l3[o].push(L2Seed {
                     q: qs,
                     ql: (qe - qs).min(u16::MAX as u32) as u16,
@@ -1645,7 +1654,7 @@ impl Mapper {
             sc.l2[o].clear();
             for s in low {
                 if let Some(id) = ix.l2_id(s.label) {
-                    let (qs, qe, q_in, q_out, runs) = coords(s.start, s.end);
+                    let (qs, qe, q_in, q_out, runs) = coords(&h, &ascii, s.start, s.end);
                     sc.l2[o].push(L2Seed {
                         q: qs,
                         ql: (qe - qs) as u16,
