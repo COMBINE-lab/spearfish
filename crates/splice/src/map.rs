@@ -313,6 +313,79 @@ pub(crate) const INS_EXT: u16 = GAP_EXT + 2;
 /// other `NONCANON`. The two ends of an AT..AC intron cost `ATAC` each: sites are priced one
 /// at a time, so a cheap AT or AC would also make GT..AC and AT..AG cheap, which are not
 /// introns, and AT..AC itself is rare.
+/// Per-read trace to stderr (`SF_TRACE=1`, one thread), for the analysis scripts.
+fn trace() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var_os("SF_TRACE").is_some())
+}
+
+/// Prototype knobs, read once from the environment (`SF_<NAME>`), for experiments only.
+struct Knobs {
+    max_chains: usize,
+    further: usize,
+    split: f32,
+    extra: usize,
+    max_loci: usize,
+    wcut: f32,
+    wcut_few: f32,
+    cut_few: f32,
+    cut_many: f32,
+    /// Rank the candidate chains by matched bases along their anchors' diagonals when more
+    /// than this many pass the build cut (0: never).
+    cheap: usize,
+    /// Read bases looked at past the outermost anchors by that count.
+    cheap_end: u32,
+    cheap_dp: bool,
+    cheap_mix: f32,
+    cheap_any: bool,
+    /// A lone hit on fewer anchors than this is scored by aligning its blocks.
+    lone_align: u32,
+    /// ... and dropped when that score is under this many 16ths per covered read base.
+    lone_min_x16: i32,
+    lone_spliced: bool,
+    /// A best hit on four anchors or fewer is dropped when the read bases it covers hold
+    /// fewer than this share (in 100ths) of the 3-mers they could.
+    simple_x100: u32,
+    /// Mapping quality cap for a hit on 3-4 anchors that covers under a quarter of the read
+    /// and under 200 bases (0: no cap).
+    short_cap: u32,
+    screen_m: u32,
+    screen_one: u32,
+    screen_far: u32,
+    screen_keep: usize,
+}
+fn knobs() -> &'static Knobs {
+    static K: std::sync::OnceLock<Knobs> = std::sync::OnceLock::new();
+    fn get<T: std::str::FromStr>(n: &str, d: T) -> T {
+        std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+    }
+    K.get_or_init(|| Knobs {
+        max_chains: get("SF_MAXCHAINS", 8),
+        further: get("SF_FURTHER", 4),
+        split: get("SF_SPLIT", 0.9),
+        extra: get("SF_EXTRA", 8),
+        max_loci: get("SF_MAXLOCI", 0),
+        wcut: get("SF_WCUT", 0.4),
+        wcut_few: get("SF_WCUT_FEW", 0.4),
+        cut_few: get("SF_CUT_FEW", 0.5),
+        cut_many: get("SF_CUT_MANY", 0.7),
+        cheap: get("SF_CHEAP", 0),
+        cheap_end: get("SF_CHEAP_END", 300),
+        cheap_dp: get("SF_CHEAP_DP", 0) > 0,
+        cheap_mix: get("SF_CHEAP_MIX", 0.0),
+        cheap_any: get("SF_CHEAP_ANY", 0) > 0,
+        lone_align: get("SF_LONE_ALIGN", 0),
+        lone_min_x16: get("SF_LONE_MIN_X16", -1000),
+        lone_spliced: get("SF_LONE_SPLICED", 0) > 0,
+        simple_x100: get("SF_SIMPLE", 0),
+        short_cap: get("SF_SHORT_CAP", 0),
+        screen_m: get("SF_SCREEN_M", 24),
+        screen_one: get("SF_SCREEN_ONE", 14),
+        screen_far: get("SF_FAR", 30),
+        screen_keep: get("SF_SCREEN_KEEP", 16),
+    })
+}
+
 const SEMI: u16 = 11;
 const NONCANON: u16 = 26;
 const ATAC: u16 = 14;
@@ -1511,7 +1584,21 @@ impl Mapper {
     /// Hits of `read` (ASCII bases), best first. Empty when the read does not map.
     pub fn map(&self, read: &[u8], sc: &mut Scratch) -> Vec<SplicedHit> {
         UNKNOWN.set((UNKNOWN_SITE, false));
-        let hits = self.map_inner(read, sc);
+        let mut hits = self.map_inner(read, sc);
+        let kn = knobs();
+        if kn.simple_x100 > 0 && hits.first().is_some_and(|h| h.anchors <= 4) {
+            let h = &hits[0];
+            let codes = &sc.codes[h.reverse as usize];
+            let (a, b) = (h.blocks[0].qs as usize, h.blocks[h.blocks.len() - 1].qe as usize);
+            let mut seen = 0u64;
+            for w in codes[a..b].windows(3) {
+                seen |= 1 << (w[0] as u32 * 16 + w[1] as u32 * 4 + w[2] as u32);
+            }
+            let room = (b - a).saturating_sub(2).clamp(1, 64) as u32;
+            if 100 * seen.count_ones() < kn.simple_x100 * room {
+                hits.clear();
+            }
+        }
         sc.stats.solves += std::mem::take(&mut sc.gap.calls);
         sc.stats.prefix_cells += std::mem::take(&mut sc.gap.prefix_cells);
         sc.stats.window_cells += std::mem::take(&mut sc.gap.window_cells);
@@ -1527,6 +1614,9 @@ impl Mapper {
             return Vec::new();
         }
         self.seed(read, sc);
+        if trace() {
+            eprintln!("READ {} {}", read.len(), String::from_utf8_lossy(&read[..24]));
+        }
         let mut hits = self.map_with(read, self.opt.cap, false, sc);
         // A read that level 3 anchors weakly (no hit, three anchors or fewer, or under 60% of
         // the read covered) is seeded again with pairs of level-2 cores as well.
@@ -1851,14 +1941,38 @@ impl Mapper {
                 }
             }
             let best = loci.iter().map(|l| l.0).fold(0.0, f32::max);
+            if trace() {
+                eprintln!(
+                    "PASS pairs={pairs} o={o} cap={cap} found={} l3={} loci={} best={best:.1} maxloci={}",
+                    found[o],
+                    sc.l3[o].len(),
+                    loci.len(),
+                    self.opt.max_loci
+                );
+                for l in &loci {
+                    let (rid, ts) = ix.locate(sc.hits[l.1].t);
+                    let te = ts + (sc.hits[l.2 - 1].t - sc.hits[l.1].t);
+                    eprintln!(
+                        "LOCUS o={o} w={:.1} {} {ts} {te} n={}",
+                        l.0,
+                        ix.names()[rid],
+                        l.2 - l.1
+                    );
+                }
+            }
             let marks_used = loci.len() as u32 + 1;
             // (a read whose best locus is one or two seeds deep cannot rank its loci by
             // weight: all of them are looked at, and screened below)
             // (only for a read with a few of its level-3 cores in the genome; one with next to
             // none is not from this genome)
             let of_genome = sc.found_best >= 3 && 25 * sc.found_best >= sc.l3_best.max(1);
+            let kn = knobs();
             let limit = if best >= 80.0 {
-                self.opt.max_loci
+                if kn.max_loci > 0 {
+                    kn.max_loci
+                } else {
+                    self.opt.max_loci
+                }
             } else if of_genome {
                 400
             } else {
@@ -1867,7 +1981,11 @@ impl Mapper {
             // The heaviest `limit` loci among those of at least 0.4 of the best, heaviest
             // first (a read of chance hits has thousands of loci of one hit each: they are
             // not all sorted).
-            loci.retain(|l| l.0 >= 0.4 * best);
+            let wcut = if best >= 80.0 { kn.wcut } else { kn.wcut_few };
+            loci.retain(|l| l.0 >= wcut * best);
+            if trace() {
+                eprintln!("LIMIT o={o} limit={limit} kept={}", loci.len());
+            }
             if loci.len() > limit {
                 unseen += (loci.len() - limit) as u32;
                 loci.select_nth_unstable_by(limit, |a, b| b.0.total_cmp(&a.0));
@@ -1881,7 +1999,7 @@ impl Mapper {
             // to be a locus of their own (a few times at most).
             let mut next_id = marks_used;
             let mut work: Vec<(usize, usize)> = loci.iter().map(|l| (l.1, l.2)).collect();
-            let mut extra = if self.off(ablation::SECOND) { 0 } else { 8 };
+            let mut extra = if self.off(ablation::SECOND) { 0 } else { kn.extra };
             let mut k = 0;
             while k < work.len() {
                 let (s, e) = work[k];
@@ -1908,11 +2026,21 @@ impl Mapper {
                                 w += h.w;
                             }
                         }
-                        if w >= 0.4 * best && w >= 0.8 * cw {
+                        if w >= wcut * best && w >= 0.8 * cw {
                             work.push((a, b));
                             extra -= 1;
                         }
                     }
+                }
+                if trace() {
+                    let (rid, ts) = ix.locate(chain[0].t);
+                    let te = ts + (chain[chain.len() - 1].t - chain[0].t);
+                    eprintln!(
+                        "CHAIN o={o} score={score:.1} {} {ts} {te} n={} split={}",
+                        ix.names()[rid],
+                        chain.len(),
+                        k > loci.len()
+                    );
                 }
                 cands.push((score, o == 1, chain, k > loci.len()));
             }
@@ -1935,7 +2063,7 @@ impl Mapper {
                 let m = ml + mr;
                 // (chance gives 6-10 a side; a true anchor of a read with 10% errors about 14-20;
                 // an anchor at a read end has one side only)
-                if m >= 24 || ml.max(mr) >= 14 {
+                if m >= knobs().screen_m || ml.max(mr) >= knobs().screen_one {
                     screened.push((m, score, reverse, chain));
                 }
             }
@@ -1944,7 +2072,7 @@ impl Mapper {
                     .partial_cmp(&(a.0, a.1))
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
-            screened.truncate(16);
+            screened.truncate(knobs().screen_keep);
             // Among those, the ones the read really continues from: each is extended a little
             // way to both sides (the extension stops as soon as the score drops), and the
             // candidates are ranked by how far that got. A chance hit gets a few bases.
@@ -1957,7 +2085,7 @@ impl Mapper {
                         .extend(&read, l.q + l.ql as u32, l.t + l.tl as u32, false, sc)
                         .0;
                 sc.codes[reverse as usize] = read;
-                if far >= 30 {
+                if far >= knobs().screen_far {
                     reached.push((far, reverse, chain));
                 }
             }
@@ -1969,16 +2097,56 @@ impl Mapper {
                 .collect();
         }
         let top = cands.first().map_or(0.0, |c| c.0);
+        if trace() {
+            eprintln!("CANDS n={} top={top:.1} screened={screened_ok}", cands.len());
+        }
         // Chains close to the best are built. With few anchors in the best chain, one anchor
         // more or less decides a chain's score, so "close" is then wider.
+        let kn = knobs();
         let build_cut = if cands.first().is_some_and(|c| c.2.len() < 25) && !self.off(ablation::CUT) {
-            0.5
+            kn.cut_few
         } else {
-            0.7
+            kn.cut_many
         };
         // The best eight chains; and, past those, up to two that cross an intron: a gene with
         // many processed pseudogenes has more unspliced look-alikes than that, and each scores
         // above the gene itself, whose chain pays for its introns.
+        // (only for a read with a few of its level-3 cores in the genome: among the chance
+        // chains of a read from elsewhere, the ranking brings forward degenerate ones)
+        if kn.cheap > 0 && (kn.cheap_any || (sc.found_best >= 3 && 25 * sc.found_best >= sc.l3_best.max(1))) {
+            let ncut = cands
+                .iter()
+                .take_while(|c| c.0 >= build_cut * top)
+                .count()
+                .min(96);
+            if ncut > kn.cheap {
+                sc.stats.retried += 0;
+                let mut keyed: Vec<(u32, (f32, bool, Vec<Anchor>, bool))> = cands
+                    .drain(..ncut)
+                    .map(|c| {
+                        (
+                            self.diag_score(&sc.codes[c.1 as usize], &c.2, kn.cheap_end)
+                                + (kn.cheap_mix * c.0) as u32,
+                            c,
+                        )
+                    })
+                    .collect();
+                keyed.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.0.total_cmp(&a.1.0)));
+                if trace() {
+                    for (key, c) in &keyed {
+                        let (rid, ts) = ix.locate(c.2[0].t);
+                        eprintln!(
+                            "RANK key={key} chain={:.1} {} {ts} n={}",
+                            c.0,
+                            ix.names()[rid],
+                            c.2.len()
+                        );
+                    }
+                }
+                let rest: Vec<_> = cands.drain(..).collect();
+                cands = keyed.into_iter().map(|k| k.1).chain(rest).collect();
+            }
+        }
         let crosses = |chain: &[Anchor]| {
             chain
                 .windows(2)
@@ -1989,30 +2157,45 @@ impl Mapper {
         // eight: at most four of them are built besides)
         let (mut k, mut further) = (0, 0);
         for (score, reverse, chain, split) in cands {
+            let why = |w: &str| {
+                if trace() {
+                    let (rid, ts) = ix.locate(chain[0].t);
+                    let te = ts + (chain[chain.len() - 1].t - chain[0].t);
+                    eprintln!(
+                        "SKIP {w} score={score:.1} {} {ts} {te} n={}",
+                        ix.names()[rid],
+                        chain.len()
+                    );
+                }
+            };
             if score < build_cut * top {
                 break;
             }
-            if k >= 8 && more == 0 {
+            if k >= kn.max_chains && more == 0 {
                 unseen += 1;
+                why("eight");
                 continue;
             }
             if split {
                 // (a copy worth comparing chains nearly as well as the best: building costs
                 // far more than chaining)
-                if score < 0.9 * top {
+                if score < kn.split * top {
+                    why("split09");
                     continue;
                 }
-                if further == 4 {
+                if further == kn.further {
                     unseen += 1;
+                    why("further4");
                     continue;
                 }
                 further += 1;
             } else {
                 k += 1;
             }
-            if k > 8 {
+            if k > kn.max_chains {
                 if !crosses(&chain) {
                     unseen += 1;
+                    why("eight");
                     continue;
                 }
                 more -= 1;
@@ -2021,6 +2204,26 @@ impl Mapper {
             sc.gap.reset(); // another chain, possibly the other orientation of the read
             let mut hit = self.build(reverse, &chain, &read, n as u32, score, screened_ok, sc);
             self.known_pairs(&read, &mut hit);
+            if hit.blocks.is_empty() {
+                // (a chain that built to nothing: with the best hit kept whatever its score,
+                // such a hit would reach code that reads its first block)
+                if trace() {
+                    eprintln!("EMPTY chain={score:.1} n={}", chain.len());
+                }
+                sc.codes[reverse as usize] = read;
+                continue;
+            }
+            if trace() && !hit.blocks.is_empty() {
+                let (rid, ts) = ix.locate(hit.blocks[0].ts);
+                let te = ts + (hit.blocks[hit.blocks.len() - 1].te - hit.blocks[0].ts);
+                eprintln!(
+                    "BUILT chain={score:.1} score={} {} {ts} {te} anchors={} cov={}",
+                    hit.score,
+                    ix.names()[rid],
+                    hit.anchors,
+                    hit.blocks.iter().map(|b| b.qe - b.qs).sum::<u32>()
+                );
+            }
             out.push(hit);
             sc.codes[reverse as usize] = read;
         }
@@ -2028,7 +2231,13 @@ impl Mapper {
         // anchors than they are worth, are scored by aligning their blocks; a lone well-anchored
         // hit keeps its chain score and is never aligned inside its exons.
         sc.scored = false;
-        if out.len() > 1 || out.first().is_some_and(|h| h.anchors <= 3 || h.score <= 0) {
+        if out.len() > 1
+            || out.first().is_some_and(|h| {
+                h.anchors <= 3
+                    || h.score <= 0
+                    || (h.anchors < kn.lone_align && (!kn.lone_spliced || h.blocks.len() > 1))
+            })
+        {
             sc.scored = true;
             sc.stats.scored_reads += 1;
             for h in out.iter_mut() {
@@ -2040,6 +2249,15 @@ impl Mapper {
                     eprintln!("scored {} blocks={:?}", h.score, h.blocks);
                 }
                 sc.stats.scored += 1;
+                if trace() && !h.blocks.is_empty() {
+                    let (rid, ts) = ix.locate(h.blocks[0].ts);
+                    eprintln!(
+                        "SCORED {} {} {ts} anchors={}",
+                        h.score,
+                        ix.names()[rid],
+                        h.anchors
+                    );
+                }
             }
             // (the least score is for hits on few anchors and for rivals. The best hit, when
             // it rests on more than three anchors, would have been reported had it been alone,
@@ -2049,6 +2267,12 @@ impl Mapper {
             out.retain(|h| {
                 !h.blocks.is_empty() && (h.score >= self.opt.min_score || (h.score == top && h.anchors > 3))
             });
+            if out.len() == 1 && out[0].anchors < kn.lone_align {
+                let covered: u32 = out[0].blocks.iter().map(|b| b.qe - b.qs).sum();
+                if 16 * out[0].score < kn.lone_min_x16 * covered as i32 {
+                    out.clear();
+                }
+            }
             // A spliced read also aligns, unspliced, to a processed pseudogene of its gene, and
             // there it can cover a few more bases: no read ends lost at junctions, and the
             // read's poly(A) tail matches the one the pseudogene was copied with. When a
@@ -3899,6 +4123,112 @@ impl Mapper {
     /// Score change of chaining anchor `a` after `p`: the read bases `a` adds, minus the price of
     /// the gap between them.
     #[inline]
+    /// Read bases a chain matches without any alignment: its anchors, the bases between two
+    /// anchors compared along the diagonal of the left one and of the right one (the best
+    /// place to change over), and the bases past the outermost anchors along their diagonals.
+    fn diag_score(&self, read: &[u8], chain: &[Anchor], end: u32) -> u32 {
+        let ix = &*self.index;
+        let n = read.len() as u32;
+        let mut m = 0u32;
+        let (f, l) = (chain[0], chain[chain.len() - 1]);
+        // (ends: matches minus mismatches of the best prefix, so that a clipped end costs nothing)
+        let run = |q: u32, t: u32, left: bool, len: u32| -> u32 {
+            let (mut s, mut best) = (0i32, 0i32);
+            for i in 0..len {
+                let (rq, rt) = if left {
+                    (q - 1 - i, t.wrapping_sub(1 + i))
+                } else {
+                    (q + i, t + i)
+                };
+                if left && t < 1 + i {
+                    break;
+                }
+                s += if read[rq as usize] == ix.base(rt) { 1 } else { -2 };
+                best = best.max(s);
+                if s < best - 12 {
+                    break;
+                }
+            }
+            best as u32
+        };
+        m += run(f.q, f.t, true, f.q.min(end));
+        let (lq, lt) = (l.q + l.ql as u32, l.t + l.tl as u32);
+        m += run(lq, lt, false, (n - lq.min(n)).min(end));
+        let mut pre: Vec<u32> = Vec::new();
+        let mut pay = 0f32;
+        let mut row: Vec<u32> = Vec::new();
+        for (k, a) in chain.iter().enumerate() {
+            m += (a.ql as u32).min(a.tl as u32);
+            let Some(b) = chain.get(k + 1) else { break };
+            let (q0, t0) = (a.q + a.ql as u32, a.t + a.tl as u32);
+            if b.q <= q0 || b.t <= t0 {
+                // (overlapping anchors: the overlap was counted twice)
+                m = m.saturating_sub(
+                    q0.saturating_sub(b.q)
+                        .max(t0.saturating_sub(b.t).min(a.tl as u32)),
+                );
+                // (the step is paid for all the same: anchors stacked on a few genome bases
+                // are a long insertion)
+                let d = (b.t as i64 - a.t as i64) - (b.q as i64 - a.q as i64);
+                pay += 0.5 * d.abs() as f32;
+                continue;
+            }
+            let (qg, tg) = (b.q - q0, b.t - t0);
+            let g = qg.min(tg).min(4000);
+            // (what the chain pays for the step: an intron or an indel)
+            let d = tg as i64 - qg as i64;
+            pay += if d >= self.opt.min_intron as i64 {
+                6.0 + 0.5 * (d as f32).log2()
+            } else {
+                0.5 * d.abs() as f32
+            };
+            if knobs().cheap_dp && qg as u64 * tg as u64 <= 60_000 && d.unsigned_abs() <= 40 {
+                // a short stretch: its edit distance
+                let (a_len, b_len) = (qg as usize, tg as usize);
+                row.clear();
+                row.extend(0..=b_len as u32);
+                for i in 1..=a_len {
+                    let mut diag = row[0];
+                    row[0] = i as u32;
+                    let r = read[q0 as usize + i - 1];
+                    for j in 1..=b_len {
+                        let up = row[j];
+                        let v = (diag + (r != ix.base(t0 + j as u32 - 1)) as u32)
+                            .min(up + 1)
+                            .min(row[j - 1] + 1);
+                        diag = up;
+                        row[j] = v;
+                    }
+                }
+                m += qg.saturating_sub(row[b_len]);
+                if d.abs() < self.opt.min_intron as i64 {
+                    pay -= 0.5 * d.abs() as f32;
+                }
+                continue;
+            }
+            if qg == tg {
+                m += (0..g)
+                    .filter(|&i| read[(q0 + i) as usize] == ix.base(t0 + i))
+                    .count() as u32;
+                continue;
+            }
+            // matches of the first i bases on the left diagonal, and of the rest on the right one
+            pre.clear();
+            pre.push(0);
+            for i in 0..g {
+                let x = pre[i as usize] + (read[(q0 + i) as usize] == ix.base(t0 + i)) as u32;
+                pre.push(x);
+            }
+            let (mut suf, mut best) = (0u32, pre[g as usize]);
+            for i in (0..g).rev() {
+                suf += (read[(b.q - (g - i)) as usize] == ix.base(b.t - (g - i))) as u32;
+                best = best.max(pre[i as usize] + suf);
+            }
+            m += best;
+        }
+        m.saturating_sub(pay as u32)
+    }
+
     fn step(&self, p: Anchor, a: Anchor) -> f32 {
         let (dq, dt) = ((a.q - p.q) as i64, (a.t - p.t) as i64);
         let d = dt - dq;
@@ -4391,6 +4721,12 @@ pub fn mapq(hits: &[SplicedHit], read_len: u32) -> u8 {
         3.0
     } else {
         13.0 + 7.0 * (a.anchors.max(1) as f32).log2()
+    };
+    let cap = knobs().short_cap;
+    let by_anchors = if cap > 0 && a.anchors <= 4 && 4 * covered < read_len && covered < 200 {
+        by_anchors.min(cap as f32)
+    } else {
+        by_anchors
     };
     let q = match hits.get(1) {
         Some(b) => {
