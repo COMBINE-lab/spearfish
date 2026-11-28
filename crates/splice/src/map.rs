@@ -132,6 +132,8 @@ pub struct Scratch {
     l3_best: usize,
     /// Whether the last mapping pass had any seed hit to chain.
     had_hits: bool,
+    /// The hits of the last pass carry scores from aligning their blocks.
+    scored: bool,
     /// Marks the level-2 label ids wanted by the rescue under way (indexed by id).
     want: Vec<u32>,
     /// Short-word search of a gap: per word, the last read offset with it (plus one); per
@@ -1289,9 +1291,42 @@ impl Mapper {
             } else {
                 self.opt.cap
             };
-            let again = self.map_with(read, cap, true, sc);
-            if covered(&again) > covered(&hits) {
-                hits = again;
+            let first_scored = sc.scored;
+            let mut again = self.map_with(read, cap, true, sc);
+            let same_place = |a: &SplicedHit, b: &SplicedHit| {
+                a.reverse == b.reverse
+                    && a.blocks[0].ts < b.blocks[b.blocks.len() - 1].te
+                    && b.blocks[0].ts < a.blocks[a.blocks.len() - 1].te
+            };
+            if hits.is_empty() || again.first().is_some_and(|a| same_place(a, &hits[0])) {
+                // (the same place seeded better: the fuller of the two)
+                if covered(&again) > covered(&hits) {
+                    hits = again;
+                }
+            } else if !again.is_empty() {
+                // The two passes disagree on where the read goes. Which pass covers more of
+                // the read does not say which is right: the hits of both are scored by
+                // aligning their blocks, where that was not done, and ranked together.
+                let (unseen_a, unseen_b) = (hits[0].unseen, again[0].unseen);
+                for (list, scored) in [(&mut hits, first_scored), (&mut again, sc.scored)] {
+                    if !scored {
+                        for h in list.iter_mut() {
+                            let codes = std::mem::take(&mut sc.codes[h.reverse as usize]);
+                            h.score = self.align_score(&codes, h, sc);
+                            sc.codes[h.reverse as usize] = codes;
+                        }
+                    }
+                }
+                for h in again {
+                    if !hits.iter().any(|o| same_place(o, &h)) {
+                        hits.push(h);
+                    }
+                }
+                hits.sort_by_key(|h| std::cmp::Reverse(h.score));
+                for (k, h) in hits.iter_mut().enumerate() {
+                    h.primary = k == 0;
+                    h.unseen = if k == 0 { unseen_a.max(unseen_b) } else { 0 };
+                }
             }
         }
         // Still nothing, and nothing even to chain: allow the repetitive seeds too. (A read whose
@@ -1669,6 +1704,13 @@ impl Mapper {
                 .collect();
         }
         let top = cands.first().map_or(0.0, |c| c.0);
+        // Chains close to the best are built. With few anchors in the best chain, one anchor
+        // more or less decides a chain's score, so "close" is then wider.
+        let build_cut = if cands.first().is_some_and(|c| c.2.len() < 25) {
+            0.5
+        } else {
+            0.7
+        };
         // The best eight chains; and, past those, up to two that cross an intron: a gene with
         // many processed pseudogenes has more unspliced look-alikes than that, and each scores
         // above the gene itself, whose chain pays for its introns.
@@ -1682,7 +1724,7 @@ impl Mapper {
         // eight: at most four of them are built besides)
         let (mut k, mut further) = (0, 0);
         for (score, reverse, chain, split) in cands {
-            if score < 0.7 * top {
+            if score < build_cut * top {
                 break;
             }
             if k >= 8 && more == 0 {
@@ -1720,7 +1762,9 @@ impl Mapper {
         // Rival hits, and a lone hit resting on few anchors or with more edits found between its
         // anchors than they are worth, are scored by aligning their blocks; a lone well-anchored
         // hit keeps its chain score and is never aligned inside its exons.
+        sc.scored = false;
         if out.len() > 1 || out.first().is_some_and(|h| h.anchors <= 3 || h.score <= 0) {
+            sc.scored = true;
             sc.stats.scored_reads += 1;
             for h in out.iter_mut() {
                 sc.stats.scored_bases += h.blocks.iter().map(|b| (b.qe - b.qs) as u64).sum::<u64>();
@@ -1732,7 +1776,11 @@ impl Mapper {
                 }
                 sc.stats.scored += 1;
             }
-            out.retain(|h| h.score >= self.opt.min_score);
+            // (the least score is for hits on few anchors and for rivals. The best hit, when
+            // it rests on more than three anchors, would have been reported had it been alone,
+            // and a rival that scores below it is no reason to drop it)
+            let top = out.iter().map(|h| h.score).max().unwrap_or(0);
+            out.retain(|h| h.score >= self.opt.min_score || (h.score == top && h.anchors > 3));
             // A spliced read also aligns, unspliced, to a processed pseudogene of its gene, and
             // there it can cover a few more bases: no read ends lost at junctions, and the
             // read's poly(A) tail matches the one the pseudogene was copied with. When a
@@ -4024,56 +4072,62 @@ impl Mapper {
     }
 }
 
-/// Anchors from which a hit's mapping quality is no longer scaled down.
+/// Anchors from which a lone hit has the top mapping quality.
 const MAPQ_ANCHORS: u32 = 25;
-/// Mapping quality of a hit with a rival, from the lead of its score: the value at a lead
-/// of 1 and what each doubling of the lead adds.
-const MAPQ_LEAD: (f32, f32) = (-7.0, 5.2);
 /// The most for a hit when places that passed the cuts for a candidate were not looked at.
 const MAPQ_UNSEEN: f32 = 35.0;
+/// The most for a hit with a rival.
+const MAPQ_RIVAL: f32 = 32.0;
 
 /// Mapping quality of a read's best hit: how sure it is that the read came from there, as
-/// -10 log10 of the chance it did not, fitted to simulated reads of three species so that the
-/// hits given a value are right at least that often.
+/// -10 log10 of the chance it did not. The scale is fitted to simulated reads of three species
+/// (human, mouse, fly; several error models), and set so that the hits given a value are right
+/// at least that often on each.
+///
+/// A hit can be alone and wrong: a read that is not from this genome, or whose true locus was
+/// never seeded, still finds a chance match of a few dozen bases somewhere. So a lone hit is
+/// rated by what it rests on: 13 + 7 log2(anchors) below [`MAPQ_ANCHORS`] anchors (one anchor
+/// 13, four 27, ten 36), and 60 from there. It has at most [`MAPQ_UNSEEN`] when the limits on
+/// loci and chains per read left candidates unexamined ([`SplicedHit::unseen`]): one of them
+/// may be the true one.
 ///
 /// With a rival hit, the quality follows the lead of the best score over the second, in score
-/// units (a mismatch more or less is 8): 0 for a tie, 9 at a lead of 8, 19 at 32, 29 at 128.
-/// The lead itself, not its share of the score, is what tells: two copies of a gene differ at
-/// so many bases whatever the read's length. Without a rival it is 60.
+/// units (a mismatch more or less is 8). The lead itself, not its share of the score, is what
+/// tells: two copies of a gene differ at so many bases whatever the read's length. Up to a
+/// lead of 10, which one error in the read can undo, the quality is the lead; beyond, it is
+/// 2 + 4 log2(lead) (18 at a lead of 16, 26 at 64), and at most [`MAPQ_RIVAL`]: with a rival
+/// in sight, about one read in 2000 is misplaced whatever the lead. A best hit on few anchors
+/// is scaled down further.
 ///
-/// Either value is then scaled by how much the hit rests on, since a hit can be alone and
-/// wrong: a read that is not from this genome, or whose true locus was never seeded, still
-/// finds a chance match of a few dozen bases somewhere. A lone hit on one anchor is the true
-/// locus about nine times in ten, on four anchors 199 in 200, on ten 999 in 1000: the scale is
-/// 11 + 6 log2(anchors) out of 60 below [`MAPQ_ANCHORS`] anchors. A hit on one or two anchors
-/// that covers under a quarter of the read is wrong about half the time, and is what a read
-/// from elsewhere produces: at most 3. And when the limits on loci and chains per read left
-/// candidates unexamined ([`SplicedHit::unseen`]), one of them may be the true one: at most
-/// [`MAPQ_UNSEEN`].
+/// A hit on one or two anchors that covers under a quarter of the read is wrong about half the
+/// time, and is what a read from elsewhere produces: at most 3.
 pub fn mapq(hits: &[SplicedHit], read_len: u32) -> u8 {
     let Some(a) = hits.first() else { return 60 };
-    let mut by_lead = match hits.get(1) {
-        Some(b) => {
-            let lead = a.score - b.score.max(0);
-            if lead <= 0 {
-                return 0;
-            }
-            (MAPQ_LEAD.0 + MAPQ_LEAD.1 * (lead as f32).log2()).clamp(1.0, 60.0)
-        }
-        None => 60.0,
-    };
-    if a.unseen > 0 {
-        by_lead = by_lead.min(MAPQ_UNSEEN);
-    }
     let covered: u32 = a.blocks.iter().map(|b| b.qe - b.qs).sum();
     let by_anchors = if a.anchors >= MAPQ_ANCHORS {
         60.0
     } else if a.anchors <= 2 && 4 * covered < read_len {
         3.0
     } else {
-        11.0 + 6.0 * (a.anchors.max(1) as f32).log2()
+        13.0 + 7.0 * (a.anchors.max(1) as f32).log2()
     };
-    (by_lead * by_anchors / 60.0).round().clamp(1.0, 60.0) as u8
+    let q = match hits.get(1) {
+        Some(b) => {
+            let lead = a.score - b.score.max(0);
+            if lead <= 0 {
+                return 0;
+            }
+            let by_lead = if lead <= 10 {
+                lead as f32
+            } else {
+                (2.0 + 4.0 * (lead as f32).log2()).min(MAPQ_RIVAL)
+            };
+            by_lead * (by_anchors / 50.0).min(1.0)
+        }
+        None if a.unseen > 0 => by_anchors.min(MAPQ_UNSEEN),
+        None => by_anchors,
+    };
+    q.round().clamp(1.0, 60.0) as u8
 }
 
 /// PAF line of a hit (with a block-level `cg` tag: `M` per block, `I`/`D` for a length
@@ -4499,17 +4553,18 @@ mod tests {
         // two anchors on a small part of the read.
         assert_eq!(mapq(&[hit(40, 900, 800)], 1000), 60);
         assert_eq!(mapq(&[hit(25, 900, 800)], 1000), 60);
-        assert_eq!(mapq(&[hit(10, 900, 800)], 1000), 31);
-        assert_eq!(mapq(&[hit(4, 900, 800)], 1000), 23);
-        assert_eq!(mapq(&[hit(1, 900, 800)], 1000), 11);
+        assert_eq!(mapq(&[hit(10, 900, 800)], 1000), 36);
+        assert_eq!(mapq(&[hit(4, 900, 800)], 1000), 27);
+        assert_eq!(mapq(&[hit(1, 900, 800)], 1000), 13);
         assert_eq!(mapq(&[hit(2, 240, 300)], 1000), 3);
-        assert_eq!(mapq(&[hit(3, 240, 300)], 1000), 21);
+        assert_eq!(mapq(&[hit(3, 240, 300)], 1000), 24);
         // With a rival: a tie is 0, the lead in score units decides, and few anchors scale it.
         assert_eq!(mapq(&[hit(40, 900, 800), hit(40, 900, 800)], 1000), 0);
-        assert_eq!(mapq(&[hit(40, 900, 808), hit(40, 900, 800)], 1000), 9);
-        assert_eq!(mapq(&[hit(40, 900, 1000), hit(40, 900, 872)], 1000), 29);
-        assert_eq!(mapq(&[hit(4, 900, 1000), hit(4, 900, 872)], 1000), 11);
-        // Candidates that were never examined cap it.
+        assert_eq!(mapq(&[hit(40, 900, 808), hit(40, 900, 800)], 1000), 8);
+        assert_eq!(mapq(&[hit(40, 900, 1000), hit(40, 900, 936)], 1000), 26);
+        assert_eq!(mapq(&[hit(40, 900, 2000), hit(40, 900, 1000)], 1000), 32);
+        assert_eq!(mapq(&[hit(4, 900, 1000), hit(4, 900, 936)], 1000), 14);
+        // Candidates that were never examined cap a lone hit.
         let mut h = hit(40, 900, 800);
         h.unseen = 3;
         assert_eq!(mapq(&[h], 1000), 35);
