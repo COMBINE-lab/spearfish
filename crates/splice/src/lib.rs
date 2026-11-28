@@ -43,11 +43,23 @@ macro_rules! avx2_variant {
 /// processor has, lowered by `SPEARFISH_SIMD` if set). Tests force a level on their thread.
 #[inline]
 pub(crate) fn simd_level() -> lcp_core::simd::Level {
+    use lcp_core::simd::Level;
+    use std::sync::atomic::{AtomicU8, Ordering};
     #[cfg(test)]
     if let Some(l) = FORCE_LEVEL.with(|f| f.get()) {
         return l;
     }
-    lcp_core::simd::active()
+    // (kept here as a number: the kernels ask once a row, and this is one load)
+    static LEVEL: AtomicU8 = AtomicU8::new(u8::MAX);
+    match Level::ALL.get(LEVEL.load(Ordering::Relaxed) as usize) {
+        Some(&l) => l,
+        None => {
+            let l = lcp_core::simd::active();
+            let at = Level::ALL.iter().position(|&x| x == l).unwrap_or(0);
+            LEVEL.store(at as u8, Ordering::Relaxed);
+            l
+        }
+    }
 }
 
 #[cfg(test)]
