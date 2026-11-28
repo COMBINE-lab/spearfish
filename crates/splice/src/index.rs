@@ -754,8 +754,33 @@ impl GenomeIndex {
 
     /// Base codes of `[start, end)` into `out` (cleared first).
     pub fn bases(&self, start: u32, end: u32, out: &mut Vec<u8>) {
+        // (32 bases at a time, four per byte of the packed word from a table: one base at
+        // a time cost several times more, and the solver asks for every stretch it prices)
+        static QUADS: [[u8; 4]; 256] = {
+            let mut t = [[0u8; 4]; 256];
+            let mut b = 0;
+            while b < 256 {
+                let mut k = 0;
+                while k < 4 {
+                    t[b][k] = ((b >> (2 * k)) & 3) as u8;
+                    k += 1;
+                }
+                b += 1;
+            }
+            t
+        };
         out.clear();
-        out.extend((start..end).map(|p| self.base(p)));
+        let n = end.saturating_sub(start) as usize;
+        out.reserve(n + 32);
+        while out.len() < n {
+            let w = self.word(start + out.len() as u32).to_le_bytes();
+            let mut quads = [0u8; 32];
+            for (q, &b) in quads.chunks_exact_mut(4).zip(&w) {
+                q.copy_from_slice(&QUADS[b as usize]);
+            }
+            out.extend_from_slice(&quads);
+        }
+        out.truncate(n);
     }
 
     /// The 32 bases from `p` on, packed two bits each with the first base lowest (bases past
@@ -1082,5 +1107,34 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A stretch of bases unpacked at once is its bases one by one.
+    #[test]
+    fn bases_of_a_stretch() {
+        let (text, ..) = fasta();
+        let opt = BuildOptions {
+            max_occ: 1000,
+            hpc: false,
+        };
+        let ix = GenomeIndex::build_from_reader(text.as_bytes(), &opt).unwrap();
+        let total = ix.total_len();
+        let mut out = vec![9u8; 5];
+        let mut st = 0x9E37_79B9_7F4A_7C15u64;
+        for round in 0..2000 {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            let start = (st % total as u64) as u32;
+            let len = ((st >> 32) % 200) as u32;
+            let end = if round % 50 == 0 {
+                total
+            } else {
+                (start + len).min(total)
+            };
+            ix.bases(start, end, &mut out);
+            let one_by_one: Vec<u8> = (start..end).map(|p| ix.base(p)).collect();
+            assert_eq!(out, one_by_one, "{start}..{end}");
+        }
     }
 }

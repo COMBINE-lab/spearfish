@@ -3204,13 +3204,10 @@ impl Mapper {
                 // is its alignment, and no table is needed
                 let (q, t) = (b.qs as usize, b.ts);
                 let allowed = 2 + m / 64;
-                let mut mm = 0;
-                for i in 0..m {
-                    mm += (read[q + i] != ix.base(t + i as u32)) as usize;
-                    if mm > allowed {
-                        break;
-                    }
-                }
+                // (all of the block's mismatches are counted, many bases at a time: stopping
+                // at the first one too many meant looking at one base at a time)
+                ix.bases(t, b.te, &mut sc.g1);
+                let mm = read[q..q + m].iter().zip(&sc.g1).filter(|(x, y)| x != y).count();
                 if mm <= allowed {
                     score += 2 * m as i32 - (mm as u16 * MISMATCH) as i32;
                     if k > 0 && h.tx_strand != b'.' {
