@@ -841,8 +841,8 @@ pub(crate) fn solve(
             let base_j = i as i64 - i0 - wb;
             let k_lo = (-base_j).max(0) as usize;
             let k_hi = (vl as i64 - base_j).min(ww as i64 - 1);
-            here.fill(BIGP);
             if k_hi < k_lo as i64 {
+                here.fill(BIGP);
                 up.fill(BIGP);
                 std::mem::swap(prev, here);
                 alive = false;
@@ -872,6 +872,9 @@ pub(crate) fn solve(
                 j_lo,
                 j_min,
             );
+            // (the row's own cells were all written; only those beside them are cleared)
+            here[..k_lo].fill(BIGP);
+            here[k_hi + 1..].fill(BIGP);
             up2[..k_lo].fill(BIGP);
             up2[k_hi + 1..].fill(BIGP);
             std::mem::swap(up, up2);
