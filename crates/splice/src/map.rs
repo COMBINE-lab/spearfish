@@ -488,8 +488,8 @@ unsafe fn band_rows_avx512<const TABLE: bool>(
     let open_del = GAP_OPEN + GAP_EXT;
     let mut hi_prev = (n + band).min(w - 1);
     h[band] = 0;
-    for k in band + 1..=hi_prev {
-        h[k] = (open_del as usize + (k - band - 1) * GAP_EXT as usize).min(INF as usize) as u16;
+    for (gap, cell) in h[band + 1..=hi_prev].iter_mut().enumerate() {
+        *cell = (open_del as usize + gap * GAP_EXT as usize).min(INF as usize) as u16;
     }
     if TABLE {
         e[..w].copy_from_slice(&h[..w]);
