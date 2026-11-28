@@ -1935,8 +1935,14 @@ impl Mapper {
             sc.gap.reset(); // another chain, possibly the other orientation of the read
             let mut hit = self.build(reverse, &chain, &read, n as u32, score, screened_ok, sc);
             self.known_pairs(&read, &mut hit);
-            if trace() && hit.blocks.is_empty() {
-                eprintln!("EMPTY chain={score:.1} n={}", chain.len());
+            if hit.blocks.is_empty() {
+                // (a chain that built to nothing: with the best hit kept whatever its score,
+                // such a hit would reach code that reads its first block)
+                if trace() {
+                    eprintln!("EMPTY chain={score:.1} n={}", chain.len());
+                }
+                sc.codes[reverse as usize] = read;
+                continue;
             }
             if trace() && !hit.blocks.is_empty() {
                 let (rid, ts) = ix.locate(hit.blocks[0].ts);
