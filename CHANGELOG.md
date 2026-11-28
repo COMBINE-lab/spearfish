@@ -55,6 +55,13 @@
   for a tie, 60 for a lone hit, and in between rises by 3 each time that share doubles (9 at a
   twentieth of a percent, 22 at one percent), a scale fitted to how often such hits are the
   true one on simulated reads. Placements do not change.
+- **Mapping quality of a hit that rests on little.** A read with one reported hit had
+  quality 60 whatever the hit rested on. A read that is not from the genome, or whose own
+  locus was never seeded, can still find a chance match of a few dozen bases, and that hit
+  was reported as certain. The quality is now scaled down below ten seed matches, to the
+  share of such hits that are right on simulated reads (a lone hit: 11 on one match, 20 on
+  four, 60 from ten), and a hit on one or two matches that covers under a quarter of the read
+  has at most 3. Which hits are reported does not change.
 - **Two known sites that no known intron joins.** A known splice site costs nothing, so
   where two known introns end a few bases apart, one read error next to the junction could
   join the start of one to the end of the other, an intron that no transcript has. Such a

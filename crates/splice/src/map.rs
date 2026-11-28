@@ -3951,23 +3951,40 @@ impl Mapper {
     }
 }
 
-/// Mapping quality of a read's best hit, from the scores of the best two: 60 for a lone hit,
-/// 0 for a tie, and in between a value that rises by 3 each time the share of the best score by
-/// which the second falls short doubles (9 at a twentieth of a percent, 22 at one percent).
-/// The scale follows simulated reads, on which a best hit ahead by a twentieth of a percent is
-/// the true one about nine times in ten, and one ahead by one percent about 99 times in 100.
-pub fn mapq(hits: &[SplicedHit]) -> u8 {
-    match (hits.first(), hits.get(1)) {
-        (Some(a), Some(b)) => {
+/// Anchors from which a hit's mapping quality is no longer scaled down.
+const MAPQ_ANCHORS: u32 = 10;
+
+/// Mapping quality of a read's best hit. First from the scores of the best two: 60 for a lone
+/// hit, 0 for a tie, and in between a value that rises by 3 each time the share of the best
+/// score by which the second falls short doubles (9 at a twentieth of a percent, 22 at one
+/// percent). Then scaled by how much the hit rests on, since a hit can be alone and wrong: a
+/// read that is not from this genome, or whose true locus was never seeded, still finds a
+/// chance match of a few dozen bases somewhere. On simulated reads a lone hit on one anchor
+/// is the true locus about nine times in ten, on two anchors 98 in 100, on four 99 in 100, and
+/// from ten anchors on at least 998 in 1000; the scale is 11 + 4.5 log2(anchors) out of 60
+/// below [`MAPQ_ANCHORS`] anchors. A hit on one or two anchors that covers under a quarter of
+/// the read is wrong about half the time, and is what a read from elsewhere produces: at most 3.
+pub fn mapq(hits: &[SplicedHit], read_len: u32) -> u8 {
+    let Some(a) = hits.first() else { return 60 };
+    let raw = match hits.get(1) {
+        Some(b) => {
             let gap = 1.0 - b.score.max(0) as f32 / a.score.max(1) as f32;
             if gap <= 0.0 {
-                0
-            } else {
-                (9.0 + 3.0 * (gap / 0.0005).log2()).round().clamp(1.0, 60.0) as u8
+                return 0;
             }
+            (9.0 + 3.0 * (gap / 0.0005).log2()).clamp(1.0, 60.0)
         }
-        _ => 60,
-    }
+        None => 60.0,
+    };
+    let covered: u32 = a.blocks.iter().map(|b| b.qe - b.qs).sum();
+    let scale = if a.anchors >= MAPQ_ANCHORS {
+        60.0
+    } else if a.anchors <= 2 && 4 * covered < read_len {
+        3.0
+    } else {
+        11.0 + 4.5 * (a.anchors.max(1) as f32).log2()
+    };
+    (raw * scale / 60.0).round().clamp(1.0, 60.0) as u8
 }
 
 /// PAF line of a hit (with a block-level `cg` tag: `M` per block, `I`/`D` for a length
@@ -4364,5 +4381,42 @@ mod tests {
             assert_eq!(x, y, "cells, round {round} {row:?}");
             assert_eq!(lx, ly, "lowest, round {round} {row:?}");
         }
+    }
+
+    /// A hit of `bases` read bases on `anchors` seed matches, with a score.
+    fn hit(anchors: u32, bases: u32, score: i32) -> SplicedHit {
+        SplicedHit {
+            reverse: false,
+            blocks: vec![Block {
+                qs: 0,
+                qe: bases,
+                ts: 1000,
+                te: 1000 + bases,
+            }],
+            tx_strand: b'.',
+            score,
+            anchors,
+            edits: 0,
+            primary: true,
+            origins: Vec::new(),
+            seeds: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn mapping_quality_follows_what_the_hit_rests_on() {
+        // A lone hit: certain from ten anchors on, less below, and next to nothing for one or
+        // two anchors on a small part of the read.
+        assert_eq!(mapq(&[hit(40, 900, 800)], 1000), 60);
+        assert_eq!(mapq(&[hit(10, 900, 800)], 1000), 60);
+        assert_eq!(mapq(&[hit(4, 900, 800)], 1000), 20);
+        assert_eq!(mapq(&[hit(1, 900, 800)], 1000), 11);
+        assert_eq!(mapq(&[hit(2, 240, 300)], 1000), 3);
+        assert_eq!(mapq(&[hit(3, 240, 300)], 1000), 18);
+        // With a rival: a tie is 0, a lead of one percent is 22, and few anchors scale it too.
+        assert_eq!(mapq(&[hit(40, 900, 800), hit(40, 900, 800)], 1000), 0);
+        assert_eq!(mapq(&[hit(40, 900, 1000), hit(40, 900, 990)], 1000), 22);
+        assert_eq!(mapq(&[hit(4, 900, 1000), hit(4, 900, 990)], 1000), 7);
+        assert_eq!(mapq(&[], 1000), 60);
     }
 }

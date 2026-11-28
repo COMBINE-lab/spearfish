@@ -107,8 +107,12 @@ that did not map.
 | `tp:A` | PAF: `P` primary, `S` secondary |
 | `jo:Z` | PAF: one letter per junction for how it was found, for diagnosis |
 
-Mapping quality runs from 0 to 60. It is 60 for a read with one candidate locus and falls as
-the second-best locus approaches the best.
+Mapping quality runs from 0 to 60. It falls as the second-best locus approaches the best, and
+it is scaled down for a hit that rests on fewer than ten seed matches (the `cm` tag): a read
+with one candidate locus has quality 60 from ten matches on, 20 on four, 11 on one. A hit on one
+or two matches that covers under a quarter of the read has at most 3. Such hits are what a read
+that is not from this genome produces when it maps at all, so a filter on mapping quality
+removes them.
 
 Each run writes a record next to its first output file (`reads.bam.meta.json`, or `--meta`):
 the build, the command line, the index, the annotation, every parameter, and the counts of

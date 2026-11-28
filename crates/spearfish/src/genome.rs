@@ -602,8 +602,9 @@ pub struct SplicedAlignment {
     pub reverse: bool,
     /// The transcript's strand, from the splice sites.
     pub transcript_strand: TranscriptStrand,
-    /// Mapping quality, 0 to 60: 60 for a read with one hit, less as the second-best
-    /// approaches the best. The same for every alignment of a read.
+    /// Mapping quality, 0 to 60: less as the second-best hit approaches the best, and less
+    /// for a best hit on fewer than ten seed matches (60 for a lone hit on ten or more). The
+    /// same for every alignment of a read.
     pub mapq: u8,
     /// Score; higher is better. Comparable between the alignments of one read.
     pub score: i32,
@@ -744,8 +745,8 @@ impl SplicedMapper {
     pub fn map_with(&self, seq: &[u8], w: &mut Workspace) -> SplicedRead {
         let ix = &*self.index.inner;
         let hits = self.inner.map(seq, &mut w.scratch);
-        let mapq = splice::map::mapq(&hits);
         let len = seq.len() as u32;
+        let mapq = splice::map::mapq(&hits, len);
         w.aligner.mode = match self.opts.base_level {
             BaseLevel::Affine => Mode::Affine,
             _ => Mode::Edits,

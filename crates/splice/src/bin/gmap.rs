@@ -143,7 +143,7 @@ fn main() -> anyhow::Result<()> {
                             let mut mapped = 0u64;
                             for (name, seq) in group {
                                 let hits = mapper.map(seq, sc);
-                                let mapq = spearfish_splice::map::mapq(&hits);
+                                let mapq = spearfish_splice::map::mapq(&hits, seq.len() as u32);
                                 mapped += !hits.is_empty() as u64;
                                 for h in hits.iter().take(if secondary { 5 } else { 1 }) {
                                     al.mode = mode;
