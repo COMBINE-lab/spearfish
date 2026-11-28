@@ -45,6 +45,8 @@ pub struct MapOptions {
     /// Keep each hit's chained seed matches (for the base-level alignment, which then only has
     /// to align between them).
     pub keep_seeds: bool,
+    /// A wider search: more loci and chains per read, lower cuts for weak candidates. Slower.
+    pub sensitive: bool,
 }
 
 impl Default for MapOptions {
@@ -54,12 +56,13 @@ impl Default for MapOptions {
             cap_retry: 1000,
             max_intron: 200_000,
             min_intron: 40,
-            max_loci: 6,
+            max_loci: 8,
             forward_only: false,
             pairs: true,
             trigger_x64: 16,
             min_score: 100,
             keep_seeds: false,
+            sensitive: false,
         }
     }
 }
@@ -97,6 +100,10 @@ pub struct SplicedHit {
     /// looked at, because of the limits on loci and chains per read. One of them may be where
     /// the read came from.
     pub unseen: u32,
+    /// The model's own estimate of the mapping quality (-10 log10 of the chance that the hit
+    /// is misplaced), set on the best hit of a read; the reported quality is this value
+    /// compressed below 26.
+    pub calibrated: u8,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -364,39 +371,41 @@ struct Knobs {
     screen_far: u32,
     screen_keep: usize,
     tags: bool,
-    mapq_fit: bool,
 }
+/// Set by the last [`Mapper`] made: its `sensitive` option (interim: the settings below are
+/// per process until they move into the mapper).
+static SENSITIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 fn knobs() -> &'static Knobs {
-    static K: std::sync::OnceLock<Knobs> = std::sync::OnceLock::new();
+    static K: [std::sync::OnceLock<Knobs>; 2] = [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
     fn get<T: std::str::FromStr>(n: &str, d: T) -> T {
         std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
     }
-    K.get_or_init(|| Knobs {
-        max_chains: get("SF_MAXCHAINS", 8),
-        further: get("SF_FURTHER", 4),
-        split: get("SF_SPLIT", 0.9),
-        extra: get("SF_EXTRA", 8),
-        max_loci: get("SF_MAXLOCI", 0),
+    let s = SENSITIVE.load(std::sync::atomic::Ordering::Relaxed);
+    K[s as usize].get_or_init(|| Knobs {
+        max_chains: get("SF_MAXCHAINS", if s { 32 } else { 12 }),
+        further: get("SF_FURTHER", if s { 32 } else { 8 }),
+        split: get("SF_SPLIT", if s { 0.7 } else { 0.8 }),
+        extra: get("SF_EXTRA", if s { 64 } else { 16 }),
+        max_loci: get("SF_MAXLOCI", if s { 16 } else { 0 }),
         wcut: get("SF_WCUT", 0.4),
-        wcut_few: get("SF_WCUT_FEW", 0.4),
-        cut_few: get("SF_CUT_FEW", 0.5),
-        cut_many: get("SF_CUT_MANY", 0.7),
-        cheap: get("SF_CHEAP", 0),
+        wcut_few: get("SF_WCUT_FEW", if s { 0.1 } else { 0.4 }),
+        cut_few: get("SF_CUT_FEW", if s { 0.3 } else { 0.5 }),
+        cut_many: get("SF_CUT_MANY", if s { 0.5 } else { 0.7 }),
+        cheap: get("SF_CHEAP", 8),
         cheap_end: get("SF_CHEAP_END", 300),
         cheap_dp: get("SF_CHEAP_DP", 0) > 0,
         cheap_mix: get("SF_CHEAP_MIX", 0.0),
         cheap_any: get("SF_CHEAP_ANY", 0) > 0,
-        lone_align: get("SF_LONE_ALIGN", 0),
-        lone_min_x16: get("SF_LONE_MIN_X16", -1000),
-        lone_spliced: get("SF_LONE_SPLICED", 0) > 0,
-        simple_x100: get("SF_SIMPLE", 0),
-        short_cap: get("SF_SHORT_CAP", 0),
-        screen_m: get("SF_SCREEN_M", 24),
-        screen_one: get("SF_SCREEN_ONE", 14),
-        screen_far: get("SF_FAR", 30),
-        screen_keep: get("SF_SCREEN_KEEP", 16),
+        lone_align: get("SF_LONE_ALIGN", 25),
+        lone_min_x16: get("SF_LONE_MIN_X16", 4),
+        lone_spliced: get("SF_LONE_SPLICED", 1) > 0,
+        simple_x100: get("SF_SIMPLE", 35),
+        short_cap: get("SF_SHORT_CAP", 3),
+        screen_m: get("SF_SCREEN_M", if s { 20 } else { 24 }),
+        screen_one: get("SF_SCREEN_ONE", if s { 12 } else { 14 }),
+        screen_far: get("SF_FAR", if s { 20 } else { 30 }),
+        screen_keep: get("SF_SCREEN_KEEP", if s { 64 } else { 16 }),
         tags: get("SF_TAGS", 0) > 0,
-        mapq_fit: get("SF_MAPQ_FIT", 0) > 0,
     })
 }
 
@@ -1588,6 +1597,7 @@ fn windows_of(
 
 impl Mapper {
     pub fn new(index: std::sync::Arc<GenomeIndex>, opt: MapOptions) -> Self {
+        SENSITIVE.store(opt.sensitive, std::sync::atomic::Ordering::Relaxed);
         let hpc = index.hpc();
         // Whether introns under `MIN_INTRON_REPORTED` are common is a property of the genome:
         // a sixth of the fly's are, and four in ten thousand of the human's. An annotation
@@ -1633,6 +1643,9 @@ impl Mapper {
         sc.stats.solves += std::mem::take(&mut sc.gap.calls);
         sc.stats.prefix_cells += std::mem::take(&mut sc.gap.prefix_cells);
         sc.stats.window_cells += std::mem::take(&mut sc.gap.window_cells);
+        if !hits.is_empty() {
+            hits[0].calibrated = quality(&hits, read.len() as u32).1;
+        }
         hits
     }
 
@@ -2152,6 +2165,7 @@ impl Mapper {
                 .min(96);
             if ncut > kn.cheap {
                 sc.stats.retried += 0;
+                #[allow(clippy::type_complexity)]
                 let mut keyed: Vec<(u32, (f32, bool, Vec<Anchor>, bool))> = cands
                     .drain(..ncut)
                     .map(|c| {
@@ -2174,7 +2188,7 @@ impl Mapper {
                         );
                     }
                 }
-                let rest: Vec<_> = cands.drain(..).collect();
+                let rest = std::mem::take(&mut cands);
                 cands = keyed.into_iter().map(|k| k.1).chain(rest).collect();
             }
         }
@@ -3093,6 +3107,7 @@ impl Mapper {
                 Vec::new()
             },
             unseen: 0,
+            calibrated: 0,
         }
     }
 
@@ -4711,80 +4726,27 @@ impl Mapper {
     }
 }
 
-/// Anchors from which a lone hit has the top mapping quality.
-const MAPQ_ANCHORS: u32 = 25;
-/// The most for a hit when places that passed the cuts for a candidate were not looked at.
-const MAPQ_UNSEEN: f32 = 35.0;
-/// The most for a hit with a rival.
-const MAPQ_RIVAL: f32 = 32.0;
-
-/// Mapping quality of a read's best hit: how sure it is that the read came from there, as
-/// -10 log10 of the chance it did not. The scale is fitted to simulated reads of three species
-/// (human, mouse, fly; several error models), and set so that the hits given a value are right
-/// at least that often on each.
-///
-/// A hit can be alone and wrong: a read that is not from this genome, or whose true locus was
-/// never seeded, still finds a chance match of a few dozen bases somewhere. So a lone hit is
-/// rated by what it rests on: 13 + 7 log2(anchors) below [`MAPQ_ANCHORS`] anchors (one anchor
-/// 13, four 27, ten 36), and 60 from there. It has at most [`MAPQ_UNSEEN`] when the limits on
-/// loci and chains per read left candidates unexamined ([`SplicedHit::unseen`]): one of them
-/// may be the true one.
-///
-/// With a rival hit, the quality follows the lead of the best score over the second, in score
-/// units (a mismatch more or less is 8). The lead itself, not its share of the score, is what
-/// tells: two copies of a gene differ at so many bases whatever the read's length. Up to a
-/// lead of 10, which one error in the read can undo, the quality is the lead; beyond, it is
-/// 2 + 4 log2(lead) (18 at a lead of 16, 26 at 64), and at most [`MAPQ_RIVAL`]: with a rival
-/// in sight, about one read in 2000 is misplaced whatever the lead. A best hit on few anchors
-/// is scaled down further.
-///
-/// A hit on one or two anchors that covers under a quarter of the read is wrong about half the
-/// time, and is what a read from elsewhere produces: at most 3.
+/// Mapping quality of a read's best hit (`hits` are the read's, best first). See [`quality`].
 pub fn mapq(hits: &[SplicedHit], read_len: u32) -> u8 {
-    let Some(a) = hits.first() else { return 60 };
-    let covered: u32 = a.blocks.iter().map(|b| b.qe - b.qs).sum();
-    if knobs().mapq_fit {
-        return mapq_fit(hits, read_len, covered);
-    }
-    let by_anchors = if a.anchors >= MAPQ_ANCHORS {
-        60.0
-    } else if a.anchors <= 2 && 4 * covered < read_len {
-        3.0
-    } else {
-        13.0 + 7.0 * (a.anchors.max(1) as f32).log2()
-    };
-    let cap = knobs().short_cap;
-    let by_anchors = if cap > 0 && a.anchors <= 4 && 4 * covered < read_len && covered < 200 {
-        by_anchors.min(cap as f32)
-    } else {
-        by_anchors
-    };
-    let q = match hits.get(1) {
-        Some(b) => {
-            let lead = a.score - b.score.max(0);
-            if lead <= 0 {
-                return 0;
-            }
-            let by_lead = if lead <= 10 {
-                lead as f32
-            } else {
-                (2.0 + 4.0 * (lead as f32).log2()).min(MAPQ_RIVAL)
-            };
-            by_lead * (by_anchors / 50.0).min(1.0)
-        }
-        None if a.unseen > 0 => by_anchors.min(MAPQ_UNSEEN),
-        None => by_anchors,
-    };
-    q.round().clamp(1.0, 60.0) as u8
+    quality(hits, read_len).0
 }
 
-/// Mapping quality from a logistic model of the chance that the best hit is misplaced, fitted
-/// on simulated reads of three species (experimental; `SF_MAPQ_FIT=1`). The model's own
-/// quality (-10 log10 of that chance) is reported as is from 26 up; below, it is compressed
-/// (16 -> 5, 19 -> 10, 23 -> 20) so that a threshold of 5, 10 or 20 is as strict as users of
-/// other mappers expect.
-fn mapq_fit(hits: &[SplicedHit], read_len: u32, covered: u32) -> u8 {
-    let a = &hits[0];
+/// Mapping quality of a read's best hit, as reported and as estimated.
+///
+/// The estimate is -10 log10 of the chance that the hit is misplaced, from a logistic model
+/// fitted on simulated reads of three species: one fit for a hit that stands alone (what it
+/// rests on: anchors, bases covered, how much of the read) and one for a hit with a rival
+/// (also the lead in score, alone and as a share of the score, the score per covered base,
+/// and how many rivals there are). A rival that scores the same makes it 0.
+///
+/// The reported value is the estimate from 26 up. Below, it is compressed (16 -> 5, 19 -> 10,
+/// 23 -> 20), so that a threshold of 5, 10 or 20 keeps about what it keeps with other
+/// mappers: a reported value is never above the estimate. A hit on four anchors or fewer
+/// that covers under a quarter of the read and under 200 bases is what a read from elsewhere
+/// produces, and is reported as 3 at most.
+pub fn quality(hits: &[SplicedHit], read_len: u32) -> (u8, u8) {
+    let Some(a) = hits.first() else { return (60, 60) };
+    let covered: u32 = a.blocks.iter().map(|b| b.qe - b.qs).sum();
     let l2 = |x: f32| x.max(1.0).log2();
     let (cm, cv, len) = (a.anchors as f32, covered.max(1) as f32, read_len.max(1) as f32);
     let per = a.score as f32 / cv;
@@ -4799,27 +4761,27 @@ fn mapq_fit(hits: &[SplicedHit], read_len: u32, covered: u32) -> u8 {
     let unseen = if a.unseen > 0 { 1.0 } else { 0.0 };
     let z = match hits.get(1) {
         None => {
-            -0.0694 - 0.7187 * l2(cm) - 0.0654 * many + 0.0062 * thin + 0.0480 * unseen
-                - 0.0601 * per
-                - 0.0908 * frac
-                + 0.1395 * uncov
-                - 0.7523 * l2(cv)
+            -0.0686 - 0.8945 * l2(cm) - 0.0646 * many + 0.0135 * thin + 0.0307 * unseen
+                - 0.0732 * per
+                - 0.0955 * frac
+                + 0.1885 * uncov
+                - 0.7233 * l2(cv)
         }
         Some(b) => {
             let lead = a.score - b.score.max(0);
             if lead <= 0 {
-                return 0;
+                return (0, 0);
             }
             let lead = lead as f32;
-            -0.1143 - 1.0386 * l2(cm) + 0.2632 * many + 0.2275 * thin + 0.7128 * unseen
-                - 1.1054 * per
-                - 1.3908 * frac
-                + 0.0163 * uncov
-                + 0.8352 * l2(cv)
-                - 0.7891 * l2(lead)
-                - 0.2002 * lead.min(10.0)
-                + 0.3003 * l2(hits.len().min(21) as f32)
-                + 1.0915 * lead / (a.score.max(1) as f32)
+            -0.0919 - 1.0917 * l2(cm) + 0.2028 * many + 0.5917 * thin + 0.8858 * unseen
+                - 1.0862 * per
+                - 1.8019 * frac
+                + 0.0102 * uncov
+                + 0.9126 * l2(cv)
+                - 0.7571 * l2(lead)
+                - 0.2173 * lead.min(10.0)
+                + 0.2421 * l2(hits.len().min(21) as f32)
+                + 1.6932 * lead / (a.score.max(1) as f32)
         }
     };
     // -10 log10 of the logistic of z
@@ -4843,7 +4805,7 @@ fn mapq_fit(hits: &[SplicedHit], read_len: u32, covered: u32) -> u8 {
     if cap > 0 && a.anchors <= 4 && 4 * covered < read_len && covered < 200 {
         q = q.min(cap as f32);
     }
-    q.round().clamp(1.0, 60.0) as u8
+    (q.round().clamp(1.0, 60.0) as u8, honest.round() as u8)
 }
 
 /// PAF line of a hit (with a block-level `cg` tag: `M` per block, `I`/`D` for a length
@@ -4897,6 +4859,9 @@ pub fn paf_line(
         }
         matches = aligned.saturating_sub(edits);
         let _ = write!(nm, "\tNM:i:{edits}");
+    }
+    if h.primary {
+        let _ = write!(nm, "\tcq:i:{}", h.calibrated);
     }
     if knobs().tags {
         let covered: u32 = h.blocks.iter().map(|b| b.qe - b.qs).sum();
@@ -5010,6 +4975,9 @@ pub fn sam_line(
         None => out.push(b'*'),
     }
     let _ = write!(out, "\tAS:i:{}\tcm:i:{}", h.score, h.anchors);
+    if h.primary {
+        let _ = write!(out, "\tcq:i:{}", h.calibrated);
+    }
     if let Some((_, edits)) = base {
         let _ = write!(out, "\tNM:i:{edits}");
     }
@@ -5344,30 +5312,43 @@ mod tests {
             origins: Vec::new(),
             seeds: Vec::new(),
             unseen: 0,
+            calibrated: 0,
         }
     }
 
     #[test]
     fn mapping_quality_follows_what_the_hit_rests_on() {
-        // A lone hit: certain from 25 anchors on, less below, and next to nothing for one or
-        // two anchors on a small part of the read.
-        assert_eq!(mapq(&[hit(40, 900, 800)], 1000), 60);
-        assert_eq!(mapq(&[hit(25, 900, 800)], 1000), 60);
-        assert_eq!(mapq(&[hit(10, 900, 800)], 1000), 36);
-        assert_eq!(mapq(&[hit(4, 900, 800)], 1000), 27);
-        assert_eq!(mapq(&[hit(1, 900, 800)], 1000), 13);
-        assert_eq!(mapq(&[hit(2, 240, 300)], 1000), 3);
-        assert_eq!(mapq(&[hit(3, 240, 300)], 1000), 24);
-        // With a rival: a tie is 0, the lead in score units decides, and few anchors scale it.
-        assert_eq!(mapq(&[hit(40, 900, 800), hit(40, 900, 800)], 1000), 0);
-        assert_eq!(mapq(&[hit(40, 900, 808), hit(40, 900, 800)], 1000), 8);
-        assert_eq!(mapq(&[hit(40, 900, 1000), hit(40, 900, 936)], 1000), 26);
-        assert_eq!(mapq(&[hit(40, 900, 2000), hit(40, 900, 1000)], 1000), 32);
-        assert_eq!(mapq(&[hit(4, 900, 1000), hit(4, 900, 936)], 1000), 14);
-        // Candidates that were never examined cap a lone hit.
-        let mut h = hit(40, 900, 800);
+        let q = |hits: &[SplicedHit]| mapq(hits, 1000);
+        // A lone hit: more anchors and more of the read covered, more quality; next to
+        // nothing for a few anchors on a small part of the read.
+        let lone: Vec<u8> = [1, 4, 10, 25, 40]
+            .iter()
+            .map(|&n| q(&[hit(n, 900, 800)]))
+            .collect();
+        assert!(lone.windows(2).all(|w| w[0] <= w[1]), "{lone:?}");
+        assert!(lone[0] < 30 && lone[4] >= 40, "{lone:?}");
+        assert!(q(&[hit(2, 150, 100)]) <= 3);
+        assert!(q(&[hit(4, 150, 100)]) <= 3);
+        // With a rival: a tie is 0, and the quality grows with the lead.
+        assert_eq!(quality(&[hit(40, 900, 800), hit(40, 900, 800)], 1000), (0, 0));
+        let rival: Vec<u8> = [808, 864, 1000, 1600]
+            .iter()
+            .map(|&s| q(&[hit(40, 900, s), hit(40, 900, 800)]))
+            .collect();
+        assert!(rival.windows(2).all(|w| w[0] <= w[1]), "{rival:?}");
+        assert!(rival[0] < 20 && rival[3] >= 30, "{rival:?}");
+        // Few anchors under the same lead: less.
+        assert!(q(&[hit(4, 900, 1000), hit(4, 900, 936)]) < q(&[hit(40, 900, 1000), hit(40, 900, 936)]));
+        // Candidates that were never examined lower it.
+        let mut h = hit(10, 900, 800);
+        let seen = quality(std::slice::from_ref(&h), 1000).1;
         h.unseen = 3;
-        assert_eq!(mapq(&[h], 1000), 35);
+        assert!(quality(std::slice::from_ref(&h), 1000).1 <= seen);
+        // The reported value is never above the estimate.
+        for n in [1, 3, 8, 20, 60] {
+            let (r, e) = quality(&[hit(n, 900, 800)], 1000);
+            assert!(r <= e.max(1), "{n}: {r} {e}");
+        }
         assert_eq!(mapq(&[], 1000), 60);
     }
 }

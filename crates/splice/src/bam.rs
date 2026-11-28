@@ -269,6 +269,10 @@ pub fn record(
     out.extend_from_slice(&h.score.to_le_bytes());
     out.extend_from_slice(b"cmi");
     out.extend_from_slice(&(h.anchors as i32).to_le_bytes());
+    if h.primary {
+        out.extend_from_slice(b"cqC");
+        out.push(h.calibrated);
+    }
     if h.tx_strand != b'.' {
         out.extend_from_slice(b"XSA");
         out.push(h.tx_strand);

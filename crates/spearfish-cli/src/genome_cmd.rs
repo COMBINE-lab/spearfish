@@ -177,8 +177,12 @@ pub struct GenomeArgs {
     #[arg(long, value_name = "N", default_value_t = 64, hide_short_help = true, help_heading = HEADING)]
     pub seed_cap: usize,
     /// Loci chained per read.
-    #[arg(long, value_name = "N", default_value_t = 6, hide_short_help = true, help_heading = HEADING)]
+    #[arg(long, value_name = "N", default_value_t = 8, hide_short_help = true, help_heading = HEADING)]
     pub max_loci: usize,
+    /// Search wider for each read's place (more loci and chains per read): more reads placed
+    /// and fewer misplaced, most of all among near-identical copies; slower.
+    #[arg(long, help_heading = HEADING)]
+    pub sensitive: bool,
     /// Use pairs of shorter seeds only for reads the main seeds anchor weakly (faster on
     /// accurate reads, loses a little on noisy ones).
     #[arg(long, hide_short_help = true, help_heading = HEADING)]
@@ -200,6 +204,7 @@ impl GenomeArgs {
         o.min_score = self.min_splice_score;
         o.seed_cap = self.seed_cap;
         o.max_loci = self.max_loci;
+        o.sensitive = self.sensitive;
         o.pair_seeds = !self.no_pair_seeds;
         o
     }

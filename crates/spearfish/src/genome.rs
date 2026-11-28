@@ -475,8 +475,13 @@ pub struct SpliceOptions {
     #[builder(default = 1000)]
     pub seed_cap_retry: usize,
     /// Loci chained per read.
-    #[builder(default = 6)]
+    #[builder(default = 8)]
     pub max_loci: usize,
+    /// A wider search for a read's place: more loci and chains are examined per read and
+    /// weak candidates are kept longer. More reads placed and fewer misplaced, most of all
+    /// in genomes with many near-identical copies; slower.
+    #[builder(default)]
+    pub sensitive: bool,
     /// Seed every read with pairs of shorter (level-2) seeds as well, which reads with many
     /// errors need; otherwise only reads the main seeds anchor weakly get them.
     #[builder(default = true)]
@@ -515,6 +520,7 @@ impl SpliceOptions {
             trigger_x64: self.exon_search_trigger,
             min_score: self.min_score,
             keep_seeds: self.base_level != BaseLevel::Blocks,
+            sensitive: self.sensitive,
         }
     }
 }
