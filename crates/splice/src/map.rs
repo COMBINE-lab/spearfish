@@ -2043,7 +2043,10 @@ impl Mapper {
             // it rests on more than three anchors, would have been reported had it been alone,
             // and a rival that scores below it is no reason to drop it)
             let top = out.iter().map(|h| h.score).max().unwrap_or(0);
-            out.retain(|h| h.score >= self.opt.min_score || (h.score == top && h.anchors > 3));
+            // (a hit left with no block has nothing to report or to compare by)
+            out.retain(|h| {
+                !h.blocks.is_empty() && (h.score >= self.opt.min_score || (h.score == top && h.anchors > 3))
+            });
             // A spliced read also aligns, unspliced, to a processed pseudogene of its gene, and
             // there it can cover a few more bases: no read ends lost at junctions, and the
             // read's poly(A) tail matches the one the pseudogene was copied with. When a
