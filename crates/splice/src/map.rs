@@ -353,6 +353,8 @@ struct Knobs {
     screen_one: u32,
     screen_far: u32,
     screen_keep: usize,
+    tags: bool,
+    mapq_fit: bool,
 }
 fn knobs() -> &'static Knobs {
     static K: std::sync::OnceLock<Knobs> = std::sync::OnceLock::new();
@@ -383,6 +385,8 @@ fn knobs() -> &'static Knobs {
         screen_one: get("SF_SCREEN_ONE", 14),
         screen_far: get("SF_FAR", 30),
         screen_keep: get("SF_SCREEN_KEEP", 16),
+        tags: get("SF_TAGS", 0) > 0,
+        mapq_fit: get("SF_MAPQ_FIT", 0) > 0,
     })
 }
 
@@ -4715,6 +4719,9 @@ const MAPQ_RIVAL: f32 = 32.0;
 pub fn mapq(hits: &[SplicedHit], read_len: u32) -> u8 {
     let Some(a) = hits.first() else { return 60 };
     let covered: u32 = a.blocks.iter().map(|b| b.qe - b.qs).sum();
+    if knobs().mapq_fit {
+        return mapq_fit(hits, read_len, covered);
+    }
     let by_anchors = if a.anchors >= MAPQ_ANCHORS {
         60.0
     } else if a.anchors <= 2 && 4 * covered < read_len {
@@ -4744,6 +4751,74 @@ pub fn mapq(hits: &[SplicedHit], read_len: u32) -> u8 {
         None if a.unseen > 0 => by_anchors.min(MAPQ_UNSEEN),
         None => by_anchors,
     };
+    q.round().clamp(1.0, 60.0) as u8
+}
+
+/// Mapping quality from a logistic model of the chance that the best hit is misplaced, fitted
+/// on simulated reads of three species (experimental; `SF_MAPQ_FIT=1`). The model's own
+/// quality (-10 log10 of that chance) is reported as is from 26 up; below, it is compressed
+/// (16 -> 5, 19 -> 10, 23 -> 20) so that a threshold of 5, 10 or 20 is as strict as users of
+/// other mappers expect.
+fn mapq_fit(hits: &[SplicedHit], read_len: u32, covered: u32) -> u8 {
+    let a = &hits[0];
+    let l2 = |x: f32| x.max(1.0).log2();
+    let (cm, cv, len) = (a.anchors as f32, covered.max(1) as f32, read_len.max(1) as f32);
+    let per = a.score as f32 / cv;
+    let frac = cv / len;
+    let uncov = l2((len - cv).max(0.0) + 1.0);
+    let many = if a.anchors >= 25 { 1.0 } else { 0.0 };
+    let thin = if a.anchors <= 2 && 4 * covered < read_len {
+        1.0
+    } else {
+        0.0
+    };
+    let unseen = if a.unseen > 0 { 1.0 } else { 0.0 };
+    let z = match hits.get(1) {
+        None => {
+            -0.0694 - 0.7187 * l2(cm) - 0.0654 * many + 0.0062 * thin + 0.0480 * unseen
+                - 0.0601 * per
+                - 0.0908 * frac
+                + 0.1395 * uncov
+                - 0.7523 * l2(cv)
+        }
+        Some(b) => {
+            let lead = a.score - b.score.max(0);
+            if lead <= 0 {
+                return 0;
+            }
+            let lead = lead as f32;
+            -0.1143 - 1.0386 * l2(cm) + 0.2632 * many + 0.2275 * thin + 0.7128 * unseen
+                - 1.1054 * per
+                - 1.3908 * frac
+                + 0.0163 * uncov
+                + 0.8352 * l2(cv)
+                - 0.7891 * l2(lead)
+                - 0.2002 * lead.min(10.0)
+                + 0.3003 * l2(hits.len().min(21) as f32)
+                + 1.0915 * lead / (a.score.max(1) as f32)
+        }
+    };
+    // -10 log10 of the logistic of z
+    let honest = (10.0 * (1.0 + (-z).exp()).log10()).clamp(0.0, 60.0);
+    const KNOTS: [(f32, f32); 6] = [
+        (0.0, 0.0),
+        (16.0, 5.0),
+        (19.0, 10.0),
+        (23.0, 20.0),
+        (26.0, 26.0),
+        (60.0, 60.0),
+    ];
+    let mut q = honest;
+    for w in KNOTS.windows(2) {
+        if honest >= w[0].0 && honest <= w[1].0 {
+            q = w[0].1 + (honest - w[0].0) * (w[1].1 - w[0].1) / (w[1].0 - w[0].0);
+            break;
+        }
+    }
+    let cap = knobs().short_cap;
+    if cap > 0 && a.anchors <= 4 && 4 * covered < read_len && covered < 200 {
+        q = q.min(cap as f32);
+    }
     q.round().clamp(1.0, 60.0) as u8
 }
 
@@ -4798,6 +4873,10 @@ pub fn paf_line(
         }
         matches = aligned.saturating_sub(edits);
         let _ = write!(nm, "\tNM:i:{edits}");
+    }
+    if knobs().tags {
+        let covered: u32 = h.blocks.iter().map(|b| b.qe - b.qs).sum();
+        let _ = write!(nm, "\tus:i:{}\tcv:i:{covered}", h.unseen);
     }
     let _ = writeln!(
         out,
