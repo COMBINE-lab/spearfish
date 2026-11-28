@@ -121,6 +121,9 @@ pub struct Scratch {
     e1: Vec<u16>,
     e2: Vec<u16>,
     etmp: Vec<u16>,
+    /// The two rows and the padded genome bases of [`band_cost`].
+    rows: [Vec<u16>; 2],
+    bpad: Vec<u8>,
     gap: crate::gap::Bufs,
     /// Level-2 cores of the read, per orientation, in read order.
     l2: [Vec<L2Seed>; 2],
@@ -238,6 +241,9 @@ pub struct Mapper {
     /// Whether a skip under `MIN_INTRON_REPORTED` with intron ends is taken for an intron
     /// when it is not a known one.
     short_introns: bool,
+    /// Print what is tried for each chain and junction (the environment variable `GMAP_DEBUG`,
+    /// read once: looking it up at every junction cost more than it seems).
+    debug: bool,
 }
 
 /// Parts of the method that the environment variable `SPEARFISH_ABLATE` (names separated by
@@ -602,6 +608,167 @@ unsafe fn prefix_left_avx512(here: &mut [u16]) -> u16 {
         let l = _mm_min_epu16(_mm256_castsi256_si128(l), _mm256_extracti128_si256::<1>(l));
         (_mm_extract_epi16::<0>(_mm_minpos_epu16(l)) as u16).min(INF)
     }
+}
+
+/// The cost in the last cell of [`band_prefix`]'s table (all of `a` against all of `b`, with
+/// `drop` 0), without the table: `None` where this processor has no kernel for it.
+///
+/// Only the row above is kept, in registers where it can be. `band_prefix` writes a row to
+/// memory in one pass and reads it back in the next with loads of another width, and each such
+/// load waits until the writes have left the store buffer: for the block alignments, which use
+/// nothing but the last cell, that wait was most of the time.
+pub(crate) fn band_cost(
+    a: &[u8],
+    b: &[u8],
+    band: usize,
+    bufs: &mut [Vec<u16>; 2],
+    bpad: &mut Vec<u8>,
+) -> Option<u16> {
+    #[cfg(target_arch = "x86_64")]
+    if 2 * band + 1 < 20_000
+        && a.len() <= b.len() + band
+        && std::is_x86_feature_detected!("avx512bw")
+        && std::is_x86_feature_detected!("avx512vl")
+    {
+        // SAFETY: the features were just detected.
+        return Some(unsafe { band_cost_avx512(a, b, band, bufs, bpad) });
+    }
+    let _ = (a, b, band, bufs, bpad);
+    None
+}
+
+/// [`band_cost`], 32 cells at a time. A row is laid out as in `band_prefix` (cell k of row i
+/// is column i + k - band), padded with unreachable cells to whole 32s and one 32 more, so
+/// that the cells of a row that do not exist read as INF and need no case of their own: the
+/// first column has no diagonal neighbour, the band's last cell none above. Each 32 is
+/// computed from the row above (its own cells and, for the cell above, the next one's first),
+/// then gets its gaps along the row as in `prefix_left_avx512`, and is written once, in place.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+unsafe fn band_cost_avx512(
+    a: &[u8],
+    b: &[u8],
+    band: usize,
+    bufs: &mut [Vec<u16>; 2],
+    bpad: &mut Vec<u8>,
+) -> u16 {
+    use std::arch::x86_64::*;
+    static IOTA: [u16; 32] = {
+        let mut a = [0u16; 32];
+        let mut i = 0;
+        while i < 32 {
+            a[i] = i as u16;
+            i += 1;
+        }
+        a
+    };
+    let (m, n) = (a.len(), b.len());
+    let w = 2 * band + 1;
+    // the row's cells in whole 32s
+    let wp = w.div_ceil(32) * 32;
+    let [h, g] = bufs;
+    h.clear();
+    h.resize(wp + 32, INF);
+    g.clear();
+    g.resize(wp + 32, INF);
+    // The base of `b` that cell k of row i compares with is b[i + k - band - 1]: with
+    // band + 1 bytes in front, that is byte i + k here, for every cell of the padded row.
+    bpad.clear();
+    bpad.resize(band + 1, 4);
+    bpad.extend_from_slice(b);
+    bpad.resize(band + 1 + n.max(m) + wp + 32, 4);
+    // row 0: the corner, and a gap along the row from it
+    let open_del = GAP_OPEN + GAP_EXT;
+    h[band] = 0;
+    let mut hi_prev = (n + band).min(w - 1);
+    for k in band + 1..=hi_prev {
+        h[k] = (open_del as usize + (k - band - 1) * GAP_EXT as usize).min(INF as usize) as u16;
+    }
+    // SAFETY (all of it): every load and store is of 32 cells (or 32 bytes) of a slice that
+    // was just taken with its bounds checked.
+    unsafe {
+        let iota = _mm512_loadu_si512(IOTA.as_ptr() as *const _);
+        let ramp = _mm512_mullo_epi16(iota, _mm512_set1_epi16(GAP_EXT as i16));
+        let next = _mm512_add_epi16(iota, _mm512_set1_epi16(1));
+        let none = _mm512_set1_epi16(-1);
+        let zero = _mm512_setzero_si512();
+        let inf = _mm512_set1_epi16(INF as i16);
+        let ins_ext = _mm512_set1_epi16(INS_EXT as i16);
+        let open_ins = _mm512_set1_epi16((GAP_OPEN + INS_EXT) as i16);
+        let mismatch = _mm512_set1_epi16(MISMATCH as i16);
+        let tops = _mm512_set1_epi16(0x0f0e);
+        let last = _mm512_set1_epi16(31);
+        // the cells of a 32 from `x0` on that lie in lo..=hi
+        let within = |x0: usize, lo: usize, hi: usize| -> __mmask32 {
+            let from: u32 = if lo <= x0 {
+                !0
+            } else if lo >= x0 + 32 {
+                0
+            } else {
+                !0 << (lo - x0)
+            };
+            let to: u32 = if hi >= x0 + 31 {
+                !0
+            } else if hi < x0 {
+                0
+            } else {
+                !0 >> (x0 + 31 - hi)
+            };
+            from & to
+        };
+        for i in 1..=m {
+            let k_lo = band.saturating_sub(i);
+            let k_hi = (n + band - i).min(w - 1);
+            let ai = _mm256_set1_epi8(a[i - 1] as i8);
+            let mut x = k_lo / 32 * 32;
+            let mut carry = _mm512_set1_epi16((INF + wp as u16 * GAP_EXT) as i16);
+            let mut p = _mm512_loadu_si512(h[x..x + 32].as_ptr() as *const _);
+            let mut gp = _mm512_loadu_si512(g[x..x + 32].as_ptr() as *const _);
+            // (as far as the row above reached: its cells past this row's end are cleared)
+            while x <= hi_prev {
+                let pn = _mm512_loadu_si512(h[x + 32..x + 64].as_ptr() as *const _);
+                let gn = _mm512_loadu_si512(g[x + 32..x + 64].as_ptr() as *const _);
+                let bases = _mm256_loadu_si256(bpad[i + x..i + x + 32].as_ptr() as *const _);
+                let k = within(x, k_lo, k_hi);
+                // the cell above is k + 1 in the row above, the diagonal one the same k
+                let above = _mm512_permutex2var_epi16(p, next, pn);
+                let gap = _mm512_permutex2var_epi16(gp, next, gn);
+                let up = _mm512_min_epu16(
+                    _mm512_min_epu16(_mm512_add_epi16(gap, ins_ext), _mm512_add_epi16(above, open_ins)),
+                    inf,
+                );
+                let d = _mm512_mask_add_epi16(p, _mm256_cmpneq_epi8_mask(bases, ai), p, mismatch);
+                let up = _mm512_mask_blend_epi16(k, inf, up);
+                let c = _mm512_mask_blend_epi16(k, inf, _mm512_min_epu16(d, up));
+                // along the row (see `prefix_left_avx512`; here over the padded row)
+                let a0 = open_del + (wp - 1 - x) as u16 * GAP_EXT;
+                let pm = _mm512_sub_epi16(_mm512_add_epi16(c, _mm512_set1_epi16(a0 as i16)), ramp);
+                let mut q = _mm512_xor_si512(pm, none);
+                q = _mm512_max_epu16(q, _mm512_bslli_epi128::<2>(q));
+                q = _mm512_max_epu16(q, _mm512_bslli_epi128::<4>(q));
+                q = _mm512_max_epu16(q, _mm512_bslli_epi128::<8>(q));
+                let t = _mm512_shuffle_epi8(q, tops);
+                let e = _mm512_max_epu16(
+                    _mm512_max_epu16(
+                        _mm512_alignr_epi64::<6>(t, zero),
+                        _mm512_alignr_epi64::<4>(t, zero),
+                    ),
+                    _mm512_alignr_epi64::<2>(t, zero),
+                );
+                let run = _mm512_xor_si512(_mm512_max_epu16(q, e), none);
+                let back = _mm512_set1_epi16(((wp - x) as u16 * GAP_EXT) as i16);
+                let left = _mm512_add_epi16(_mm512_sub_epi16(_mm512_min_epu16(carry, run), back), ramp);
+                let v = _mm512_mask_blend_epi16(k, inf, _mm512_min_epu16(c, left));
+                carry = _mm512_min_epu16(carry, _mm512_permutexvar_epi16(last, run));
+                _mm512_storeu_si512(h[x..x + 32].as_mut_ptr() as *mut _, v);
+                _mm512_storeu_si512(g[x..x + 32].as_mut_ptr() as *mut _, up);
+                (p, gp) = (pn, gn);
+                x += 32;
+            }
+            hi_prev = k_hi;
+        }
+    }
+    h[n + band - m].min(INF)
 }
 
 /// Calls `f` with every index of `ids` whose value is one of `want` (at most eight values), in order.
@@ -1247,6 +1414,7 @@ impl Mapper {
             seeder: BaseSeeder::new(L3_SPEC, hpc).expect("valid seed spec"),
             seeder2: BaseSeeder::new(L2_SPEC, hpc).expect("valid seed spec"),
             ablate: ablation::from_env(),
+            debug: std::env::var_os("GMAP_DEBUG").is_some(),
         }
     }
 
@@ -1771,7 +1939,7 @@ impl Mapper {
                 let read = std::mem::take(&mut sc.codes[h.reverse as usize]);
                 h.score = self.align_score(&read, h, sc);
                 sc.codes[h.reverse as usize] = read;
-                if std::env::var_os("GMAP_DEBUG").is_some() {
+                if self.debug {
                     eprintln!("scored {} blocks={:?}", h.score, h.blocks);
                 }
                 sc.stats.scored += 1;
@@ -2021,7 +2189,7 @@ impl Mapper {
                     / (CLEAN_COVER - NOISY_COVER)) as u16;
             UNKNOWN.set((price, true));
         }
-        if std::env::var_os("GMAP_DEBUG").is_some() {
+        if self.debug {
             let v: Vec<_> = chain.iter().map(|a| (a.q, a.ql, a.t, a.w)).collect();
             eprintln!("chain reverse={reverse} score={score} solid={solid} {v:?}");
         }
@@ -2123,7 +2291,7 @@ impl Mapper {
                                 &mut sc.gap,
                             );
                             sc.gap.known_only = false;
-                            if std::env::var_os("GMAP_DEBUG").is_some() {
+                            if self.debug {
                                 eprintln!(
                                     "  micro q0={q0} t0={t0} m={m} windows={vw:?} cost={} hops={:?} direct={direct:?}",
                                     t.cost, t.hops
@@ -2243,7 +2411,7 @@ impl Mapper {
                         } else {
                             (direct.cost as u32).min(1 << 20)
                         };
-                        if std::env::var_os("GMAP_DEBUG").is_some() {
+                        if self.debug {
                             eprintln!(
                                 "  try min_hits={min_hits} known={from_known} windows={vw:?} cost={} hops={:?} limit={limit} fine={fine} hard={hard}",
                                 t.cost, t.hops
@@ -2315,7 +2483,7 @@ impl Mapper {
                         let limit = sol
                             .as_ref()
                             .map_or((direct.cost as u32).min(1 << 20), |x| x.0.cost);
-                        if std::env::var_os("GMAP_DEBUG").is_some() {
+                        if self.debug {
                             eprintln!(
                                 "  seedless windows={vw:?} cost={} hops={:?} limit={limit}",
                                 s.cost, s.hops
@@ -2338,7 +2506,7 @@ impl Mapper {
                     }));
                     done = true;
                 }
-                if std::env::var_os("GMAP_DEBUG").is_some() {
+                if self.debug {
                     eprintln!(
                         "gap q0={q0} q1={q1} t0={t0} t1={t1} minus={minus} direct={} windows={wins:?} done={done}",
                         direct.cost
@@ -2852,7 +3020,7 @@ impl Mapper {
                     if s.cost == u32::MAX {
                         continue;
                     }
-                    if std::env::var_os("GMAP_DEBUG").is_some() {
+                    if self.debug {
                         eprintln!(
                             "end left={left} q={q} t={t} m={m} minus={mi} reached={reached} hits={} windows={:?} plain={} cost={} hops={:?} end={:?}",
                             hits.len(),
@@ -2977,17 +3145,25 @@ impl Mapper {
             let band = (8 + m / 16).min(48) + m.abs_diff(n);
             let w = 2 * band + 1;
             let (q, t) = (b.qs as usize, b.ts);
-            band_prefix(
-                |i| read[q + i],
-                m,
-                |j| ix.base(t + j as u32),
-                n,
-                band,
-                &mut sc.e1,
-                &mut sc.etmp,
-                0,
-            );
-            let cost = sc.e1[m * w + (n + band - m)];
+            // (only the last cell of the table is used: where it can be had without the
+            // table, it is)
+            ix.bases(t, b.te, &mut sc.g1);
+            let cost = match band_cost(&read[q..q + m], &sc.g1, band, &mut sc.rows, &mut sc.bpad) {
+                Some(cost) => cost,
+                None => {
+                    band_prefix(
+                        |i| read[q + i],
+                        m,
+                        |j| ix.base(t + j as u32),
+                        n,
+                        band,
+                        &mut sc.e1,
+                        &mut sc.etmp,
+                        0,
+                    );
+                    sc.e1[m * w + (n + band - m)]
+                }
+            };
             score += 2 * m as i32 - cost.min(2 * m as u16 + 20) as i32;
             if k > 0 && h.tx_strand != b'.' {
                 score -=
@@ -4440,6 +4616,44 @@ mod tests {
                 e1[..rows * w],
                 e2[..rows * w],
                 "cells, round {round} m {m} n {n} band {band}"
+            );
+        }
+    }
+
+    /// The last cell without the table against the table's last cell.
+    #[test]
+    fn band_cost_matches_table() {
+        let mut st = 0x2545_F491_4F6C_DD1Du64;
+        let (mut rows, mut bpad): ([Vec<u16>; 2], Vec<u8>) = Default::default();
+        for round in 0..3000 {
+            let m = 1 + (rng(&mut st) % if round % 10 == 0 { 900 } else { 120 }) as usize;
+            let a: Vec<u8> = (0..m).map(|_| (rng(&mut st) % 4) as u8).collect();
+            // related sequences, with more or fewer differences
+            let rate = [6, 12, 40][round % 3];
+            let mut b: Vec<u8> = Vec::new();
+            for &x in &a {
+                match rng(&mut st) % rate {
+                    0 => {}
+                    1 => b.extend([x, (rng(&mut st) % 4) as u8]),
+                    2 => b.push((rng(&mut st) % 4) as u8),
+                    _ => b.push(x),
+                }
+            }
+            if round % 7 == 0 {
+                b.truncate(m / 2 + (rng(&mut st) % (m as u64 + 1)) as usize);
+            }
+            let n = b.len();
+            let band = (1 + (rng(&mut st) % 60) as usize + m.abs_diff(n)).max(1);
+            let Some(cost) = band_cost(&a, &b, band, &mut rows, &mut bpad) else {
+                return;
+            };
+            let (mut e, mut t) = (Vec::new(), Vec::new());
+            band_prefix(|i| a[i], m, |j| b[j], n, band, &mut e, &mut t, 0);
+            let w = 2 * band + 1;
+            assert_eq!(
+                cost,
+                e[m * w + (n + band - m)],
+                "round {round} m {m} n {n} band {band}"
             );
         }
     }
