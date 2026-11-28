@@ -266,6 +266,11 @@ pub mod ablation {
     pub const KNOWN_PAIRS: u32 = 128;
     /// Further chains of a locus: the hits to either side of its best chain, chained too.
     pub const SECOND: u32 = 256;
+    /// The wider cut on which chains are built when the best one has few anchors.
+    pub const CUT: u32 = 512;
+    /// The two seeding passes ranked together by aligned score where they disagree (off: the
+    /// pass that covers more of the read is taken).
+    pub const MERGE: u32 = 1024;
 
     pub(super) fn from_env() -> u32 {
         let Ok(v) = std::env::var("SPEARFISH_ABLATE") else {
@@ -282,8 +287,10 @@ pub mod ablation {
                 "repeats" => REPEATS,
                 "knownpairs" => KNOWN_PAIRS,
                 "second" => SECOND,
+                "cut" => CUT,
+                "merge" => MERGE,
                 _ => panic!(
-                    "SPEARFISH_ABLATE: unknown part `{name}` (l2, sites, scan, ends, copy, pairs, repeats, knownpairs, second)"
+                    "SPEARFISH_ABLATE: unknown part `{name}` (l2, sites, scan, ends, copy, pairs, repeats, knownpairs, second, cut, merge)"
                 ),
             }
         })
@@ -1542,7 +1549,10 @@ impl Mapper {
                     && a.blocks[0].ts < b.blocks[b.blocks.len() - 1].te
                     && b.blocks[0].ts < a.blocks[a.blocks.len() - 1].te
             };
-            if hits.is_empty() || again.first().is_some_and(|a| same_place(a, &hits[0])) {
+            if hits.is_empty()
+                || again.first().is_some_and(|a| same_place(a, &hits[0]))
+                || self.off(ablation::MERGE)
+            {
                 // (the same place seeded better: the fuller of the two)
                 if covered(&again) > covered(&hits) {
                     hits = again;
@@ -1959,7 +1969,7 @@ impl Mapper {
         let top = cands.first().map_or(0.0, |c| c.0);
         // Chains close to the best are built. With few anchors in the best chain, one anchor
         // more or less decides a chain's score, so "close" is then wider.
-        let build_cut = if cands.first().is_some_and(|c| c.2.len() < 25) {
+        let build_cut = if cands.first().is_some_and(|c| c.2.len() < 25) && !self.off(ablation::CUT) {
             0.5
         } else {
             0.7
