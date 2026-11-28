@@ -102,19 +102,27 @@ that did not map.
 | --- | --- |
 | `AS:i` | score; comparable between the alignments of one read |
 | `cm:i` | seed matches in the chain |
+| `cq:i` | primary records: the estimated mapping quality before it is compressed (see below) |
 | `ts:A` (PAF), `XS:A` (SAM, BAM) | transcript strand from the splice sites: `+`, `-`, or `.` in PAF when unknown |
 | `NM:i` | edits, with `--base-level edits` or `affine` |
 | `tp:A` | PAF: `P` primary, `S` secondary |
 | `jo:Z` | PAF: one letter per junction for how it was found, for diagnosis |
 
-Mapping quality runs from 0 to 60 and estimates how sure the locus is: a value of 20 means
-at least 99 such hits in 100 are right on simulated reads, 30 means 999 in 1000. With a second
-candidate locus it follows the lead of the best score over the second (0 for a tie, 9 when the
-lead is one mismatch, 29 at sixteen). It is scaled down for a hit that rests on fewer than 25
-seed matches (the `cm` tag): a read with one candidate locus has quality 60 from 25 matches
-on, 31 on ten, 23 on four, 11 on one. A hit on one or two matches that covers under a quarter
-of the read has at most 3. Such hits are what a read that is not from this genome produces
-when it maps at all, so a filter on mapping quality removes them.
+Mapping quality runs from 0 to 60 and says how sure the locus is. It comes from a model of
+the chance that the hit is misplaced, fitted on simulated reads of three species. For a read
+with one candidate locus the model uses the seed matches (the `cm` tag) and the bases the hit
+covers; with a second candidate it also uses the lead of the best score over the second and
+the number of candidates. A tie is 0. The `cq` tag holds the model's own estimate: 20 means
+about 99 such hits in 100 are right, 30 means 999 in 1000. The mapping quality field equals
+`cq` from 26 up. Below that it is compressed (a `cq` of 16 is reported as 5, 19 as 10, 23 as
+20), so that a filter at 5, 10 or 20 keeps about what the same filter keeps with other
+spliced mappers. A hit on four seed matches or fewer that covers under a quarter of the read
+and under 200 bases has at most 3. Such hits are what a read that is not from this genome
+produces when it maps at all, so a filter on mapping quality removes them.
+
+`--sensitive` examines more loci and chains per read and keeps weak candidates longer. It
+places a few more reads and misplaces fewer, most of all in genomes with many near-identical
+copies, and takes more time.
 
 Each run writes a record next to its first output file (`reads.bam.meta.json`, or `--meta`):
 the build, the command line, the index, the annotation, every parameter, and the counts of

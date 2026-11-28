@@ -61,14 +61,31 @@
   The hits to either side of a locus's best chain are now chained too when they weigh enough
   to be a locus themselves, so both copies are built and compared.
 - **Mapping quality.** A read with one reported hit had quality 60 whatever the hit rested
-  on, and a hit with a rival was rated by the share of its score by which it led. Three
-  changes, fitted to simulated reads of three species so that hits given a value are right at
-  least that often. With a rival, the quality follows the lead in score units, which is what
-  separates two copies of a gene whatever the read's length. It is scaled down below 25 seed
-  matches (a lone hit: 11 on one match, 23 on four, 31 on ten, 60 from 25), and a hit on one or
-  two matches that covers under a quarter of the read has at most 3: that is the chance match
-  of a read that is not from the genome. And a hit has at most 35 when the limits on loci and
-  chains per read left candidates unexamined.
+  on, and a hit with a rival was rated by the share of its score by which it led. The quality
+  now comes from a model of the chance that the hit is misplaced, fitted on simulated reads
+  of three species: for a hit that stands alone, from the seed matches and the bases it
+  covers; with a rival, also from the lead in score and the number of rivals. The model's
+  own estimate is written to a new `cq:i` tag on primary records. The mapping quality field
+  is that estimate from 26 up and is compressed below (an estimate of 16 is reported as 5,
+  19 as 10, 23 as 20), so that the usual thresholds keep about what they keep with other
+  mappers. A reported value is never above the estimate.
+- **More candidates per read.** Up to 12 chains are built per read (8 before) and 8 loci
+  chained (6), with more chains of one locus. When more chains qualify than are built, they
+  are ranked first by the read bases that match along their seed matches' diagonals, so that
+  among many copies of a repeat family the ones built are the likeliest.
+- **`map-spliced --sensitive`** (`SpliceOptions::sensitive`) widens the search further: more
+  loci and chains per read, and lower cuts for weak candidates and for reads with few seed
+  matches. More reads are placed and fewer misplaced, most of all among near-identical
+  copies, at a higher cost in time.
+- **Reads that are not from the genome.** A lone hit on fewer than 25 seed matches is now
+  aligned like a hit with a rival and dropped when it scores under a quarter of a point per
+  covered base; a hit on four matches or fewer is dropped when the read bases it covers are
+  of low complexity; and one that covers under a quarter of the read and under 200 bases has
+  mapping quality 3 at most. A hit left with no aligned block, which stopped the run, is
+  dropped.
+- **Row kernels for AVX2 and NEON.** The banded tables of the gap solver and of block
+  scoring are filled a row at a time in registers on AVX-512, AVX2 and NEON processors.
+  Output is the same at every level; `SPEARFISH_SIMD` selects one.
 - **An exon window cut past its first seed hit.** A candidate exon is cut to stay clear of
   the anchors next to it; when that put its start past its first seed hit, or its end before
   its last, the offset handed to the gap solver was computed in unsigned arithmetic and came

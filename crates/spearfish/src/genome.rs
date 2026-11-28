@@ -608,9 +608,10 @@ pub struct SplicedAlignment {
     pub reverse: bool,
     /// The transcript's strand, from the splice sites.
     pub transcript_strand: TranscriptStrand,
-    /// Mapping quality, 0 to 60: less as the second-best hit approaches the best, and less
-    /// for a best hit on fewer than 25 seed matches (60 for a lone hit on 25 or more). The
-    /// same for every alignment of a read.
+    /// Mapping quality, 0 to 60, from a model of the chance that the best hit is misplaced:
+    /// less as the second-best hit approaches the best, and less for a best hit on few seed
+    /// matches. Compressed below 26; `hit.calibrated` of the primary alignment holds the
+    /// model's own estimate. The same for every alignment of a read.
     pub mapq: u8,
     /// Score; higher is better. Comparable between the alignments of one read.
     pub score: i32,
@@ -1072,7 +1073,8 @@ pub mod output {
     /// PAF lines of one read's alignments (none if unmapped). The `cg:Z` tag holds the CIGAR
     /// with introns as `N`: per block (`M`, and `I` or `D` for a length difference), or base
     /// by base when the alignment has one, then with `NM:i`. Other tags: `tp:A` P or S,
-    /// `AS:i` the score, `cm:i` the seed matches chained, `ts:A` the transcript strand (`+`,
+    /// `AS:i` the score, `cm:i` the seed matches chained, `cq:i` (primary) the estimated
+    /// mapping quality before compression, `ts:A` the transcript strand (`+`,
     /// `-` or `.`), and `jo:Z` one letter per junction for how it was found (for diagnosis).
     pub fn paf_lines(buf: &mut Vec<u8>, name: &str, r: &SplicedRead, idx: &GenomeIndex) {
         for a in &r.alignments {
@@ -1089,7 +1091,7 @@ pub mod output {
     /// SAM records of one read's alignments (none if unmapped; see [`sam_unmapped`]). `seq`
     /// is the read as sequenced and `qual` its base qualities (Phred+33, as in FASTQ), if it
     /// has them; the primary record carries both, secondary records neither. Tags: `AS:i`,
-    /// `cm:i`, `XS:A` (the transcript strand, when known) and `NM:i` with a base-level
+    /// `cm:i`, `cq:i` (primary: the estimated mapping quality before compression), `XS:A` (the transcript strand, when known) and `NM:i` with a base-level
     /// alignment.
     pub fn sam_records(
         buf: &mut Vec<u8>,
