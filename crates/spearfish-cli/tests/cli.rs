@@ -1387,7 +1387,9 @@ fn genome_index_and_spliced_map_on_toy() {
         .lines()
         .map(|l| {
             let f: Vec<&str> = l.split('\t').collect();
-            assert_eq!((f[4], f[5], f[11]), ("+", "toy", "60"), "{l}");
+            assert_eq!((f[4], f[5]), ("+", "toy"), "{l}");
+            // (60 for a read with one place to go; the gene with a paralog has a rival hit)
+            assert!(f[11].parse::<u8>().unwrap() >= 20, "{l}");
             (f[0].split('|').next().unwrap(), l.rsplit("cg:Z:").next().unwrap())
         })
         .collect();

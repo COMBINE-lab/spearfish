@@ -603,7 +603,7 @@ pub struct SplicedAlignment {
     /// The transcript's strand, from the splice sites.
     pub transcript_strand: TranscriptStrand,
     /// Mapping quality, 0 to 60: less as the second-best hit approaches the best, and less
-    /// for a best hit on fewer than ten seed matches (60 for a lone hit on ten or more). The
+    /// for a best hit on fewer than 25 seed matches (60 for a lone hit on 25 or more). The
     /// same for every alignment of a read.
     pub mapq: u8,
     /// Score; higher is better. Comparable between the alignments of one read.

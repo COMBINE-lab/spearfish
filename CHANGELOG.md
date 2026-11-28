@@ -55,13 +55,24 @@
   for a tie, 60 for a lone hit, and in between rises by 3 each time that share doubles (9 at a
   twentieth of a percent, 22 at one percent), a scale fitted to how often such hits are the
   true one on simulated reads. Placements do not change.
-- **Mapping quality of a hit that rests on little.** A read with one reported hit had
-  quality 60 whatever the hit rested on. A read that is not from the genome, or whose own
-  locus was never seeded, can still find a chance match of a few dozen bases, and that hit
-  was reported as certain. The quality is now scaled down below ten seed matches, to the
-  share of such hits that are right on simulated reads (a lone hit: 11 on one match, 20 on
-  four, 60 from ten), and a hit on one or two matches that covers under a quarter of the read
-  has at most 3. Which hits are reported does not change.
+- **A second place in the same stretch of the genome.** Seed hits within an intron's length
+  of each other form one locus, and a locus gave one chain. Where a gene and a copy of it lie
+  that close, only one of the two was ever built, and it was reported as the read's only hit.
+  The hits to either side of a locus's best chain are now chained too when they weigh enough
+  to be a locus themselves, so both copies are built and compared.
+- **Mapping quality.** A read with one reported hit had quality 60 whatever the hit rested
+  on, and a hit with a rival was rated by the share of its score by which it led. Three
+  changes, fitted to simulated reads of three species so that hits given a value are right at
+  least that often. With a rival, the quality follows the lead in score units, which is what
+  separates two copies of a gene whatever the read's length. It is scaled down below 25 seed
+  matches (a lone hit: 11 on one match, 23 on four, 31 on ten, 60 from 25), and a hit on one or
+  two matches that covers under a quarter of the read has at most 3: that is the chance match
+  of a read that is not from the genome. And a hit has at most 35 when the limits on loci and
+  chains per read left candidates unexamined.
+- **An exon window cut past its first seed hit.** A candidate exon is cut to stay clear of
+  the anchors next to it; when that put its start past its first seed hit, or its end before
+  its last, the offset handed to the gap solver was computed in unsigned arithmetic and came
+  out wrong. A handful of reads in a million change.
 - **Two known sites that no known intron joins.** A known splice site costs nothing, so
   where two known introns end a few bases apart, one read error next to the junction could
   join the start of one to the end of the other, an intron that no transcript has. Such a
