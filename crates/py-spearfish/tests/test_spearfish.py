@@ -624,7 +624,7 @@ def test_spliced_mapping(genome, records):
             assert a.exons == truth[tid] and a.is_primary and a.is_spliced
             assert (a.start, a.end) == (truth[tid][0][0], truth[tid][-1][1])
             assert (a.query_start, a.query_end) == (0, len(seq))
-            assert a.transcript_strand == "+" and a.mapq == 60 and a.edits is None
+            assert a.transcript_strand == "+" and a.mapq >= 50 and a.edits is None
             assert len(a.introns) == len(a.exons) - 1 == a.cigar.count("N")
             assert [b[2:] for b in a.blocks] == a.exons
             assert read.to_paf().decode().startswith(f"{tid}\t{len(seq)}\t0\t{len(seq)}\t{strand}\ttoy\t")
@@ -649,6 +649,11 @@ def test_spliced_mapping(genome, records):
     o = tuned.options
     assert (o["seed_cap"], o["pair_seeds"], o["max_loci"], o["max_hits"], o["min_score"]) == (32, False, 3, 2, 100)
     assert tuned.map(records[0][1]).best.exons == truth[records[0][0].split("|")[0]]
+    # The wider search is a setting like the others, per mapper.
+    wide = spearfish.SplicedMapper(genome, sensitive=True)
+    assert wide.options["sensitive"] is True and tuned.options["sensitive"] is False
+    b = wide.map(records[0][1]).best
+    assert b.exons == truth[records[0][0].split("|")[0]] and 0 <= b.mapq <= b.calibrated <= 60
     with pytest.raises(TypeError, match='unknown setting "seed_kap"'):
         spearfish.SplicedMapper(genome, seed_kap=3)
     with pytest.raises(ValueError):

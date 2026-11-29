@@ -610,9 +610,13 @@ pub struct SplicedAlignment {
     pub transcript_strand: TranscriptStrand,
     /// Mapping quality, 0 to 60, from a model of the chance that the best hit is misplaced:
     /// less as the second-best hit approaches the best, and less for a best hit on few seed
-    /// matches. Compressed below 26; `hit.calibrated` of the primary alignment holds the
-    /// model's own estimate. The same for every alignment of a read.
+    /// matches. Compressed below 26; [`Self::calibrated`] holds the model's own estimate.
+    /// The same for every alignment of a read.
     pub mapq: u8,
+    /// The model's own estimate behind [`Self::mapq`], 0 to 60, before it is compressed (the
+    /// `cq` tag of the primary record): 20 is one chance in a hundred of a misplaced read.
+    /// The same for every alignment of a read.
+    pub calibrated: u8,
     /// Score; higher is better. Comparable between the alignments of one read.
     pub score: i32,
     /// The best alignment of the read (the others are secondary).
@@ -754,6 +758,7 @@ impl SplicedMapper {
         let hits = self.inner.map(seq, &mut w.scratch);
         let len = seq.len() as u32;
         let mapq = splice::map::mapq(&hits, len);
+        let calibrated = hits.first().map_or(0, |h| h.calibrated);
         w.aligner.mode = match self.opts.base_level {
             BaseLevel::Affine => Mode::Affine,
             _ => Mode::Edits,
@@ -791,6 +796,7 @@ impl SplicedMapper {
                         _ => TranscriptStrand::Unknown,
                     },
                     mapq,
+                    calibrated,
                     score: hit.score,
                     primary: hit.primary,
                     anchors: hit.anchors,

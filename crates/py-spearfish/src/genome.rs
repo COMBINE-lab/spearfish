@@ -209,6 +209,10 @@ pub struct PySplicedAlignment {
     /// Mapping quality, 0 to 60.
     #[pyo3(get)]
     mapq: u8,
+    /// The estimate behind ``mapq`` before it is compressed, 0 to 60 (the ``cq`` tag): 20 is
+    /// one chance in a hundred that the read is misplaced.
+    #[pyo3(get)]
+    calibrated: u8,
     /// Score; higher is better, comparable between the alignments of one read.
     #[pyo3(get)]
     score: i32,
@@ -343,6 +347,7 @@ fn to_py(
                         TranscriptStrand::Unknown => ".",
                     },
                     mapq: a.mapq,
+                    calibrated: a.calibrated,
                     score: a.score,
                     is_primary: a.primary,
                     anchors: a.anchors,
@@ -392,7 +397,8 @@ impl PySplicedMapper {
     ///     (secondary alignments reported per read, at most; the same as ``max_hits`` minus
     ///     one), ``base_level`` (``"blocks"``, the default: exon blocks only; ``"edits"``:
     ///     each block aligned with the fewest edits; ``"affine"``: with affine gap costs),
-    ///     ``max_intron`` and ``min_score``.
+    ///     ``max_intron``, ``min_score`` and ``sensitive`` (``True``: a wider search for each
+    ///     read's place, as ``map-spliced --sensitive``; slower).
     /// :raises TypeError: For an unknown setting.
     /// :raises ValueError: For an unknown preset or an invalid value.
     #[new]

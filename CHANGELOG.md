@@ -65,7 +65,8 @@
   now comes from a model of the chance that the hit is misplaced, fitted on simulated reads
   of three species: for a hit that stands alone, from the seed matches and the bases it
   covers; with a rival, also from the lead in score and the number of rivals. The model's
-  own estimate is written to a new `cq:i` tag on primary records. The mapping quality field
+  own estimate is written to a new `cq:i` tag on primary records
+  (`SplicedAlignment::calibrated` in the library, `calibrated` in Python). The mapping quality field
   is that estimate from 26 up and is compressed below (an estimate of 16 is reported as 5,
   19 as 10, 23 as 20), so that the usual thresholds keep about what they keep with other
   mappers. A reported value is never above the estimate.
@@ -73,7 +74,7 @@
   chained (6), with more chains of one locus. When more chains qualify than are built, they
   are ranked first by the read bases that match along their seed matches' diagonals, so that
   among many copies of a repeat family the ones built are the likeliest.
-- **`map-spliced --sensitive`** (`SpliceOptions::sensitive`) widens the search further: more
+- **`map-spliced --sensitive`** (`SpliceOptions::sensitive`, Python `sensitive=True`) widens the search further: more
   chains per read, and lower cuts for weak candidates and for reads with few seed
   matches. More reads are placed and fewer misplaced, most of all among near-identical
   copies, at a higher cost in time.

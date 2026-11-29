@@ -394,15 +394,18 @@ struct Knobs {
     /// others without the searches past their read ends (0: all in full).
     screen2_full: usize,
 }
-/// Set by the last [`Mapper`] made: its `sensitive` option (interim: the settings below are
-/// per process until they move into the mapper).
-static SENSITIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-fn knobs() -> &'static Knobs {
+/// The settings of a search: those of `--sensitive` when `s`, else the default ones (the
+/// `SF_*` environment variables are for experiments and override either).
+///
+/// A wider setting was measured and left out: 12 loci per read in the sensitive search
+/// (`SF_MAXLOCI=12`) places nearly all the reads that 16 loci place, most of them in genomes
+/// with many near-identical copies, for about a fifth more time there. It is the first
+/// thing to try should a still more sensitive level be wanted.
+fn knobs(s: bool) -> &'static Knobs {
     static K: [std::sync::OnceLock<Knobs>; 2] = [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
     fn get<T: std::str::FromStr>(n: &str, d: T) -> T {
         std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
     }
-    let s = SENSITIVE.load(std::sync::atomic::Ordering::Relaxed);
     K[s as usize].get_or_init(|| Knobs {
         max_chains: get("SF_MAXCHAINS", if s { 32 } else { 12 }),
         further: get("SF_FURTHER", 8),
@@ -1628,7 +1631,6 @@ fn windows_of(
 
 impl Mapper {
     pub fn new(index: std::sync::Arc<GenomeIndex>, opt: MapOptions) -> Self {
-        SENSITIVE.store(opt.sensitive, std::sync::atomic::Ordering::Relaxed);
         let hpc = index.hpc();
         // Whether introns under `MIN_INTRON_REPORTED` are common is a property of the genome:
         // a sixth of the fly's are, and four in ten thousand of the human's. An annotation
@@ -1657,7 +1659,7 @@ impl Mapper {
     pub fn map(&self, read: &[u8], sc: &mut Scratch) -> Vec<SplicedHit> {
         UNKNOWN.set((UNKNOWN_SITE, false));
         let mut hits = self.map_inner(read, sc);
-        let kn = knobs();
+        let kn = knobs(self.opt.sensitive);
         if kn.simple_x100 > 0 && hits.first().is_some_and(|h| h.anchors <= 4) {
             let h = &hits[0];
             let codes = &sc.codes[h.reverse as usize];
@@ -2041,7 +2043,7 @@ impl Mapper {
             // (only for a read with a few of its level-3 cores in the genome; one with next to
             // none is not from this genome)
             let of_genome = sc.found_best >= 3 && 25 * sc.found_best >= sc.l3_best.max(1);
-            let kn = knobs();
+            let kn = knobs(self.opt.sensitive);
             let limit = if best >= 80.0 {
                 if kn.max_loci > 0 {
                     kn.max_loci
@@ -2132,7 +2134,7 @@ impl Mapper {
         let mut screened_ok = false;
         if cands.first().is_some_and(|c| c.2.len() <= 2) && cands.len() > 1 {
             screened_ok = true;
-            let kn = knobs();
+            let kn = knobs(self.opt.sensitive);
             let pick = |late: u32, first: u32| if pairs && late > 0 { late } else { first };
             let (screen_m, screen_one, screen_far) = (
                 pick(kn.screen2_m, kn.screen_m),
@@ -2198,7 +2200,7 @@ impl Mapper {
         }
         // Chains close to the best are built. With few anchors in the best chain, one anchor
         // more or less decides a chain's score, so "close" is then wider.
-        let kn = knobs();
+        let kn = knobs(self.opt.sensitive);
         let build_cut = if cands.first().is_some_and(|c| c.2.len() < 25) && !self.off(ablation::CUT) {
             kn.cut_few
         } else {
@@ -4332,7 +4334,7 @@ impl Mapper {
             } else {
                 0.5 * d.abs() as f32
             };
-            if knobs().cheap_dp && qg as u64 * tg as u64 <= 60_000 && d.unsigned_abs() <= 40 {
+            if knobs(false).cheap_dp && qg as u64 * tg as u64 <= 60_000 && d.unsigned_abs() <= 40 {
                 // a short stretch: its edit distance
                 let (a_len, b_len) = (qg as usize, tg as usize);
                 row.clear();
@@ -4905,7 +4907,7 @@ pub fn quality(hits: &[SplicedHit], read_len: u32) -> (u8, u8) {
             break;
         }
     }
-    let cap = knobs().short_cap;
+    let cap = knobs(false).short_cap;
     if cap > 0 && a.anchors <= 4 && 4 * covered < read_len && covered < 200 {
         q = q.min(cap as f32);
     }
@@ -4967,7 +4969,7 @@ pub fn paf_line(
     if h.primary {
         let _ = write!(nm, "\tcq:i:{}", h.calibrated);
     }
-    if knobs().tags {
+    if knobs(false).tags {
         let covered: u32 = h.blocks.iter().map(|b| b.qe - b.qs).sum();
         let _ = write!(nm, "\tus:i:{}\tcv:i:{covered}", h.unseen);
     }

@@ -217,6 +217,7 @@ class SplicedAlignment:
     strand: Literal["+", "-"]
     transcript_strand: Literal["+", "-", "."]
     mapq: int
+    calibrated: int
     score: int
     is_primary: bool
     is_spliced: bool
