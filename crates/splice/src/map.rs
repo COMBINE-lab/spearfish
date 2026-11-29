@@ -214,6 +214,8 @@ pub struct Stats {
     pub solves: u64,
     pub prefix_cells: u64,
     pub window_cells: u64,
+    /// Window cells filled as narrow cells (of `window_cells`).
+    pub narrow_cells: u64,
 }
 
 impl Stats {
@@ -242,6 +244,7 @@ impl Stats {
         self.solves += o.solves;
         self.prefix_cells += o.prefix_cells;
         self.window_cells += o.window_cells;
+        self.narrow_cells += o.narrow_cells;
     }
 }
 
@@ -1676,6 +1679,7 @@ impl Mapper {
         sc.stats.solves += std::mem::take(&mut sc.gap.calls);
         sc.stats.prefix_cells += std::mem::take(&mut sc.gap.prefix_cells);
         sc.stats.window_cells += std::mem::take(&mut sc.gap.window_cells);
+        sc.stats.narrow_cells += std::mem::take(&mut sc.gap.narrow_cells);
         if !hits.is_empty() {
             hits[0].calibrated = quality(&hits, read.len() as u32).1;
         }

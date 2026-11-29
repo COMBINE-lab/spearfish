@@ -248,6 +248,11 @@ struct Work {
     lev_p: Vec<u32>,
     via: Vec<(u32, u32)>,
     rows: [Vec<u64>; 4],
+    /// The rows of a window's table in narrow cells, and the window's entering and leaving
+    /// costs prepared for them (see [`Narrow`]).
+    rows32: [Vec<u32>; 4],
+    en32: Vec<u32>,
+    lv32: Vec<u32>,
 }
 const NO_VIA: (u32, u32) = (u32::MAX, 0);
 
@@ -286,6 +291,8 @@ pub(crate) struct Bufs {
     pub calls: u64,
     pub prefix_cells: u64,
     pub window_cells: u64,
+    /// Window cells filled as narrow cells (of `window_cells`).
+    pub narrow_cells: u64,
 }
 
 /// A copy of the prefix tables of one gap, to solve it again later without recomputing them.
@@ -345,6 +352,12 @@ impl Bufs {
 /// that goes with the window's start, half-width of the band around that diagonal or 0 for the
 /// usual one), in travel order; they may overlap. `minus` is the transcript strand.
 const SH: u32 = 32;
+
+/// Narrow cells are used unless `SPEARFISH_WIDE_ROWS` is set (for comparing the two).
+fn narrow_rows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SPEARFISH_WIDE_ROWS").is_none())
+}
 const BIGP: u64 = (BIG as u64) << SH;
 
 /// One row of a candidate exon's table. A cell is one word: its cost above, and below it where
@@ -517,6 +530,435 @@ unsafe fn row_gap_avx512(hr: &mut [u64]) {
             x += 8;
         }
     }
+}
+
+/// How the cells of one window's table are packed into 32 bits. From the top: the cost, in
+/// as many bits as the window can need; then which cell the path entered the window in, as
+/// its number counted row by row from the window's first row (so that the order of two entries
+/// is the order of their read positions and then their window positions, as in the wide
+/// cell); and in the lowest bit whether the path has used a base of the window. One unsigned
+/// comparison of two cells is then the comparison the wide cells make, and twice as many
+/// cells fit a vector.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Narrow {
+    /// Bits below the cost.
+    sh: u32,
+    /// The cost that stands for "no path" (a power of two; real costs are below it).
+    big: u32,
+}
+
+/// A leaving cost that stands for "no site" in a narrow row.
+const NO_LEAVE: u32 = 1 << 23;
+
+impl Narrow {
+    /// The packing for a window of `rows` rows of `ww` cells whose entry costs are `cur` and
+    /// whose sites cost `enter` and `leave`, or `None` when a cell could not hold every cost
+    /// and entry the window can produce (the wide cells are used then).
+    fn of(rows: usize, ww: usize, cur: &[u32], enter: &[u32], leave: &[u32]) -> Option<Narrow> {
+        if ww > 256 || rows > 1 << 20 {
+            return None;
+        }
+        let most = |v: &[u32]| v.iter().copied().filter(|&c| c < BIG).max().unwrap_or(0) as u64;
+        // (a path gains a row by a match, a mismatch or a read base left out, and a cell along
+        // the row by a genome base left out, of which a band allows `ww` more than rows)
+        let step = (MISMATCH as u64).max((GAP_OPEN + INS_EXT) as u64);
+        let along = (GAP_OPEN + GAP_EXT) as u64;
+        let reach =
+            most(cur) + most(enter) + most(leave) + rows as u64 * step + (rows + ww) as u64 * along + 16;
+        if reach >= 1 << 22 {
+            return None;
+        }
+        let k = 64 - reach.max(1023).leading_zeros();
+        let sh = 32 - (k + 1);
+        (((rows * ww) as u64) <= 1 << (sh - 1)).then_some(Narrow { sh, big: 1 << k })
+    }
+    /// Where the path of cell `c` entered the window: rows after the window's first, and cell
+    /// of that row.
+    #[inline]
+    fn entry(&self, c: u32, ww: usize) -> (usize, usize) {
+        let id = ((c & ((1 << self.sh) - 1)) >> 1) as usize;
+        (id / ww, id % ww)
+    }
+}
+
+/// [`window_row_body`] on narrow cells. `en`, `lv` are the window's costs as prepared by
+/// `solve` (`en` shifted, and both with their own "none"); `entry` is the entry cost shifted,
+/// `id0` the number of the row's first cell (shifted past the low bit), `x_min` the first cell
+/// the window may be entered in. Returns the cheapest way to leave and the cheapest cell to
+/// end the read in, each as cost above and offset in the low 8 bits (`u32::MAX`: none; a cost
+/// of `NO_LEAVE` or more: none), and the row's lowest cost.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn window_row32_body(
+    pd: &[u32],
+    pu: &[u32],
+    ur: &[u32],
+    hr: &mut [u32],
+    nu: &mut [u32],
+    en: &[u32],
+    lv: &[u32],
+    g: &[u8],
+    ri: u8,
+    entry: u32,
+    id0: u32,
+    x_min: usize,
+    nw: Narrow,
+) -> (u32, u32, u32) {
+    let sh = nw.sh;
+    let bigp = nw.big << sh;
+    let open_ins = ((GAP_OPEN + INS_EXT) as u32) << sh;
+    let ins_ext = (INS_EXT as u32) << sh;
+    let mismatch = (MISMATCH as u32) << sh;
+    let len = hr.len();
+    let (pd, pu, ur, nu) = (&pd[..len], &pu[..len], &ur[..len], &mut nu[..len]);
+    let (en, lv, g) = (&en[..len], &lv[..len], &g[..len]);
+    let enter = entry.wrapping_add(id0);
+    for x in 0..len {
+        let may = ((x >= x_min) as u32).wrapping_neg();
+        let e = (enter.wrapping_add(en[x]).wrapping_add(2 * x as u32) & may) | (bigp & !may);
+        let f = (ur[x] + ins_ext).min(pu[x] + open_ins).min(bigp);
+        // (a step along the diagonal uses a base of the window)
+        let d = (pd[x] + ((ri != g[x]) as u32) * mismatch) | 1;
+        nu[x] = f;
+        hr[x] = e.min(d).min(f).min(bigp);
+    }
+    row_gap32(hr, sh, bigp);
+    let (mut bl, mut be, mut low) = (u32::MAX, u32::MAX, u32::MAX);
+    for x in 0..len {
+        let c = hr[x];
+        low = low.min(c);
+        let unused = (((c < bigp) & (c & 1 == 1)) as u32).wrapping_sub(1);
+        let cost = c >> sh;
+        let l = (((cost + lv[x]) << 8) | x as u32) | unused;
+        let t = ((cost << 8) | x as u32) | unused;
+        bl = bl.min(l);
+        be = be.min(t);
+    }
+    (bl, be, low >> sh)
+}
+
+/// [`row_gap`] on narrow cells (a gap along the row uses a base of the window).
+#[inline(always)]
+fn row_gap32(hr: &mut [u32], sh: u32, bigp: u32) {
+    let open_del = ((GAP_OPEN + GAP_EXT) as u32) << sh;
+    let del_ext = (GAP_EXT as u32) << sh;
+    let mut left = bigp;
+    for c in hr.iter_mut() {
+        let open = (*c | 1) + open_del;
+        *c = (*c).min(left);
+        left = (left + del_ext).min(open);
+    }
+}
+
+/// [`window_row32_body`] by vectors of sixteen cells, in one pass: each sixteen is taken from
+/// the rows above, sent along the row and searched for the row's best cells while it is in
+/// registers. The gap along the row is the running minimum of [`row_gap_avx512`]: with
+/// a[y] = cell y + open + (len - 1 - y) * ext, the cheapest gap into x is the least a[y] before
+/// x, less (len - x) * ext. A row has at most 256 cells and "no path" is at least 1024, so
+/// those sums stay inside the cost's bits. The results are those of the plain code exactly.
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+unsafe fn window_row32_avx512(
+    pd: &[u32],
+    pu: &[u32],
+    ur: &[u32],
+    hr: &mut [u32],
+    nu: &mut [u32],
+    en: &[u32],
+    lv: &[u32],
+    g: &[u8],
+    ri: u8,
+    entry: u32,
+    id0: u32,
+    x_min: usize,
+    nw: Narrow,
+) -> (u32, u32, u32) {
+    use std::arch::x86_64::*;
+    let sh = nw.sh;
+    let bigp = nw.big << sh;
+    let len = hr.len();
+    assert!(
+        pd.len() >= len
+            && pu.len() >= len
+            && ur.len() >= len
+            && nu.len() >= len
+            && en.len() >= len
+            && lv.len() >= len
+            && g.len() >= len
+    );
+    let open_del = ((GAP_OPEN + GAP_EXT) as u32) << sh;
+    let del_ext = (GAP_EXT as u32) << sh;
+    // SAFETY (all of it): every load and store is of sixteen cells inside the slices, whose
+    // lengths were just checked, or masked to the cells that remain.
+    unsafe {
+        let iota = _mm512_set_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+        let ramp = _mm512_mullo_epi32(iota, _mm512_set1_epi32(del_ext as i32));
+        let none = _mm512_set1_epi32(-1);
+        let one = _mm512_set1_epi32(1);
+        let last = _mm512_set1_epi32(15);
+        let bigv = _mm512_set1_epi32(bigp as i32);
+        let open_ins = _mm512_set1_epi32((((GAP_OPEN + INS_EXT) as u32) << sh) as i32);
+        let ins_ext = _mm512_set1_epi32(((INS_EXT as u32) << sh) as i32);
+        let mismatch = _mm512_set1_epi32(((MISMATCH as u32) << sh) as i32);
+        let enter = _mm512_set1_epi32(entry.wrapping_add(id0) as i32);
+        let first_in = _mm512_set1_epi32(x_min.min(1 << 30) as i32);
+        let read = _mm_set1_epi8(ri as i8);
+        let count = _mm_cvtsi32_si128(sh as i32);
+        let mut carry = _mm512_set1_epi32((bigp + len as u32 * del_ext) as i32);
+        let (mut blv, mut bev, mut lowv) = (none, none, none);
+        let mut x = 0;
+        while x < len {
+            let rem = len - x;
+            let k: __mmask16 = if rem >= 16 { 0xffff } else { (1u16 << rem) - 1 };
+            let xs = _mm512_add_epi32(iota, _mm512_set1_epi32(x as i32));
+            // every way into a cell but along the row
+            let may = _mm512_cmpge_epu32_mask(xs, first_in);
+            let e = _mm512_add_epi32(
+                _mm512_add_epi32(
+                    enter,
+                    _mm512_maskz_loadu_epi32(k, en.as_ptr().add(x) as *const i32),
+                ),
+                _mm512_add_epi32(xs, xs),
+            );
+            let e = _mm512_mask_blend_epi32(may, bigv, e);
+            let f = _mm512_min_epu32(
+                _mm512_add_epi32(
+                    _mm512_maskz_loadu_epi32(k, ur.as_ptr().add(x) as *const i32),
+                    ins_ext,
+                ),
+                _mm512_add_epi32(
+                    _mm512_maskz_loadu_epi32(k, pu.as_ptr().add(x) as *const i32),
+                    open_ins,
+                ),
+            );
+            let f = _mm512_min_epu32(f, bigv);
+            let differ = _mm_cmpneq_epi8_mask(_mm_maskz_loadu_epi8(k, g.as_ptr().add(x) as *const i8), read);
+            let d = _mm512_maskz_loadu_epi32(k, pd.as_ptr().add(x) as *const i32);
+            let d = _mm512_or_si512(_mm512_mask_add_epi32(d, differ, d, mismatch), one);
+            _mm512_mask_storeu_epi32(nu.as_mut_ptr().add(x) as *mut i32, k, f);
+            let c = _mm512_min_epu32(_mm512_min_epu32(e, d), f);
+            // along the row (cells past the end count as "none" and are never stored)
+            let a0 = (open_del + (len - 1 - x) as u32 * del_ext) as i32;
+            let p = _mm512_sub_epi32(
+                _mm512_add_epi32(_mm512_or_si512(c, one), _mm512_set1_epi32(a0)),
+                ramp,
+            );
+            let mut p = _mm512_mask_blend_epi32(k, none, p);
+            p = _mm512_min_epu32(p, _mm512_alignr_epi32::<15>(p, none));
+            p = _mm512_min_epu32(p, _mm512_alignr_epi32::<14>(p, none));
+            p = _mm512_min_epu32(p, _mm512_alignr_epi32::<12>(p, none));
+            p = _mm512_min_epu32(p, _mm512_alignr_epi32::<8>(p, none));
+            let before = _mm512_min_epu32(carry, p);
+            let back = _mm512_set1_epi32(((len - x) as u32 * del_ext) as i32);
+            let left = _mm512_add_epi32(_mm512_sub_epi32(before, back), ramp);
+            let c = _mm512_min_epu32(c, left);
+            _mm512_mask_storeu_epi32(hr.as_mut_ptr().add(x) as *mut i32, k, c);
+            carry = _mm512_min_epu32(carry, _mm512_permutexvar_epi32(last, p));
+            // leaving the window in this row, or ending the read
+            lowv = _mm512_mask_min_epu32(lowv, k, lowv, c);
+            let used = k & _mm512_cmplt_epu32_mask(c, bigv) & _mm512_test_epi32_mask(c, one);
+            let cost = _mm512_srl_epi32(c, count);
+            let leave = _mm512_add_epi32(
+                cost,
+                _mm512_maskz_loadu_epi32(k, lv.as_ptr().add(x) as *const i32),
+            );
+            let l = _mm512_or_si512(_mm512_slli_epi32::<8>(leave), xs);
+            let t = _mm512_or_si512(_mm512_slli_epi32::<8>(cost), xs);
+            blv = _mm512_mask_min_epu32(blv, used, blv, l);
+            bev = _mm512_mask_min_epu32(bev, used, bev, t);
+            x += 16;
+        }
+        (
+            _mm512_reduce_min_epu32(blv),
+            _mm512_reduce_min_epu32(bev),
+            _mm512_reduce_min_epu32(lowv) >> sh,
+        )
+    }
+}
+
+/// [`window_row32_avx512`] by vectors of eight cells; the cells left over at the end of the
+/// row are done one by one.
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2")]
+unsafe fn window_row32_avx2(
+    pd: &[u32],
+    pu: &[u32],
+    ur: &[u32],
+    hr: &mut [u32],
+    nu: &mut [u32],
+    en: &[u32],
+    lv: &[u32],
+    g: &[u8],
+    ri: u8,
+    entry: u32,
+    id0: u32,
+    x_min: usize,
+    nw: Narrow,
+) -> (u32, u32, u32) {
+    use std::arch::x86_64::*;
+    let sh = nw.sh;
+    let bigp = nw.big << sh;
+    let len = hr.len();
+    assert!(
+        pd.len() >= len
+            && pu.len() >= len
+            && ur.len() >= len
+            && nu.len() >= len
+            && en.len() >= len
+            && lv.len() >= len
+            && g.len() >= len
+    );
+    let open_del = ((GAP_OPEN + GAP_EXT) as u32) << sh;
+    let del_ext = (GAP_EXT as u32) << sh;
+    let open_ins_s = ((GAP_OPEN + INS_EXT) as u32) << sh;
+    let ins_ext_s = (INS_EXT as u32) << sh;
+    let mismatch_s = (MISMATCH as u32) << sh;
+    let enter_s = entry.wrapping_add(id0);
+    let (mut bl, mut be, mut low) = (u32::MAX, u32::MAX, u32::MAX);
+    let mut carry_s = bigp + len as u32 * del_ext;
+    let mut x = 0;
+    // SAFETY: every load and store is of eight cells inside the slices, whose lengths were
+    // just checked.
+    unsafe {
+        let iota = _mm256_set_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+        let ramp = _mm256_mullo_epi32(iota, _mm256_set1_epi32(del_ext as i32));
+        let none = _mm256_set1_epi32(-1);
+        let one = _mm256_set1_epi32(1);
+        let by1 = _mm256_set_epi32(6, 5, 4, 3, 2, 1, 0, 0);
+        let by2 = _mm256_set_epi32(5, 4, 3, 2, 1, 0, 0, 0);
+        let last = _mm256_set1_epi32(7);
+        let bigv = _mm256_set1_epi32(bigp as i32);
+        let open_ins = _mm256_set1_epi32(open_ins_s as i32);
+        let ins_ext = _mm256_set1_epi32(ins_ext_s as i32);
+        let mismatch = _mm256_set1_epi32(mismatch_s as i32);
+        let enter = _mm256_set1_epi32(enter_s as i32);
+        // (cell numbers are small, so a signed comparison serves)
+        let before_in = _mm256_set1_epi32(x_min.min(1 << 30) as i32 - 1);
+        let read = _mm256_set1_epi32(ri as i32);
+        let count = _mm_cvtsi32_si128(sh as i32);
+        let mut carry = _mm256_set1_epi32(carry_s as i32);
+        let (mut blv, mut bev, mut lowv) = (none, none, none);
+        let ld = |v: &[u32], x: usize| _mm256_loadu_si256(v.as_ptr().add(x) as *const __m256i);
+        while x + 8 <= len {
+            let xs = _mm256_add_epi32(iota, _mm256_set1_epi32(x as i32));
+            let may = _mm256_cmpgt_epi32(xs, before_in);
+            let e = _mm256_add_epi32(_mm256_add_epi32(enter, ld(en, x)), _mm256_add_epi32(xs, xs));
+            let e = _mm256_blendv_epi8(bigv, e, may);
+            let f = _mm256_min_epu32(
+                _mm256_add_epi32(ld(ur, x), ins_ext),
+                _mm256_add_epi32(ld(pu, x), open_ins),
+            );
+            let f = _mm256_min_epu32(f, bigv);
+            let gs = _mm256_cvtepu8_epi32(_mm_loadl_epi64(g.as_ptr().add(x) as *const __m128i));
+            let same = _mm256_cmpeq_epi32(gs, read);
+            let d = _mm256_or_si256(
+                _mm256_add_epi32(ld(pd, x), _mm256_andnot_si256(same, mismatch)),
+                one,
+            );
+            _mm256_storeu_si256(nu.as_mut_ptr().add(x) as *mut __m256i, f);
+            let c = _mm256_min_epu32(_mm256_min_epu32(e, d), f);
+            let a0 = (open_del + (len - 1 - x) as u32 * del_ext) as i32;
+            let mut p = _mm256_sub_epi32(
+                _mm256_add_epi32(_mm256_or_si256(c, one), _mm256_set1_epi32(a0)),
+                ramp,
+            );
+            p = _mm256_min_epu32(
+                p,
+                _mm256_blend_epi32::<0x01>(_mm256_permutevar8x32_epi32(p, by1), none),
+            );
+            p = _mm256_min_epu32(
+                p,
+                _mm256_blend_epi32::<0x03>(_mm256_permutevar8x32_epi32(p, by2), none),
+            );
+            p = _mm256_min_epu32(
+                p,
+                _mm256_blend_epi32::<0x0f>(_mm256_permute2x128_si256::<0x08>(p, p), none),
+            );
+            let before = _mm256_min_epu32(carry, p);
+            let back = _mm256_set1_epi32(((len - x) as u32 * del_ext) as i32);
+            let left = _mm256_add_epi32(_mm256_sub_epi32(before, back), ramp);
+            let c = _mm256_min_epu32(c, left);
+            _mm256_storeu_si256(hr.as_mut_ptr().add(x) as *mut __m256i, c);
+            carry = _mm256_min_epu32(carry, _mm256_permutevar8x32_epi32(p, last));
+            lowv = _mm256_min_epu32(lowv, c);
+            // (a cell is at most "no path", so "below it" is "not it")
+            let unused = _mm256_or_si256(
+                _mm256_cmpeq_epi32(c, bigv),
+                _mm256_cmpeq_epi32(_mm256_and_si256(c, one), _mm256_setzero_si256()),
+            );
+            let cost = _mm256_srl_epi32(c, count);
+            let l = _mm256_or_si256(_mm256_slli_epi32::<8>(_mm256_add_epi32(cost, ld(lv, x))), xs);
+            let t = _mm256_or_si256(_mm256_slli_epi32::<8>(cost), xs);
+            blv = _mm256_min_epu32(blv, _mm256_or_si256(l, unused));
+            bev = _mm256_min_epu32(bev, _mm256_or_si256(t, unused));
+            x += 8;
+        }
+        let least = |v: __m256i| {
+            let m = _mm_min_epu32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+            let m = _mm_min_epu32(m, _mm_shuffle_epi32::<0b01_00_11_10>(m));
+            let m = _mm_min_epu32(m, _mm_shuffle_epi32::<0b00_00_00_01>(m));
+            _mm_cvtsi128_si32(m) as u32
+        };
+        if x > 0 {
+            (bl, be, low) = (least(blv), least(bev), least(lowv));
+            carry_s = _mm256_extract_epi32::<0>(carry) as u32;
+        }
+    }
+    // the cells left over, as in the plain code
+    let mut left = carry_s - (len - x) as u32 * del_ext;
+    while x < len {
+        let may = ((x >= x_min) as u32).wrapping_neg();
+        let e = (enter_s.wrapping_add(en[x]).wrapping_add(2 * x as u32) & may) | (bigp & !may);
+        let f = (ur[x] + ins_ext_s).min(pu[x] + open_ins_s).min(bigp);
+        let d = (pd[x] + ((ri != g[x]) as u32) * mismatch_s) | 1;
+        nu[x] = f;
+        let c0 = e.min(d).min(f).min(bigp);
+        let c = c0.min(left);
+        left = (left + del_ext).min((c0 | 1) + open_del);
+        hr[x] = c;
+        low = low.min(c);
+        let unused = (((c < bigp) & (c & 1 == 1)) as u32).wrapping_sub(1);
+        let cost = c >> sh;
+        bl = bl.min((((cost + lv[x]) << 8) | x as u32) | unused);
+        be = be.min(((cost << 8) | x as u32) | unused);
+        x += 1;
+    }
+    (bl, be, low >> sh)
+}
+
+/// `window_row32_body` built for the instruction set found when the program runs.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn window_row32(
+    pd: &[u32],
+    pu: &[u32],
+    ur: &[u32],
+    hr: &mut [u32],
+    nu: &mut [u32],
+    en: &[u32],
+    lv: &[u32],
+    g: &[u8],
+    ri: u8,
+    entry: u32,
+    id0: u32,
+    x_min: usize,
+    nw: Narrow,
+) -> (u32, u32, u32) {
+    #[cfg(target_arch = "x86_64")]
+    match crate::simd_level() {
+        // SAFETY: the level says AVX-512 F, BW and VL are there.
+        lcp_core::simd::Level::Avx512 => {
+            return unsafe { window_row32_avx512(pd, pu, ur, hr, nu, en, lv, g, ri, entry, id0, x_min, nw) };
+        }
+        // SAFETY: the level includes AVX2.
+        lcp_core::simd::Level::Avx2 => {
+            return unsafe { window_row32_avx2(pd, pu, ur, hr, nu, en, lv, g, ri, entry, id0, x_min, nw) };
+        }
+        _ => {}
+    }
+    window_row32_body(pd, pu, ur, hr, nu, en, lv, g, ri, entry, id0, x_min, nw)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -753,6 +1195,9 @@ pub(crate) fn solve(
         lev_p,
         via,
         rows: [prev, here, up, up2],
+        rows32: [prev32, here32, up32, up232],
+        en32,
+        lv32,
     } = &mut wk;
     cur.clear();
     cur.extend_from_slice(&b.l0_cur);
@@ -862,9 +1307,28 @@ pub(crate) fn solve(
         // position), so the cheapest of several ways is one comparison and no table is walked
         // back. `up` holds, per k, the best cell of the row above that ends in read bases left
         // out. All three rows have one spare cell at the end.
-        for r in [&mut *prev, &mut *here, &mut *up, &mut *up2] {
-            r.clear();
-            r.resize(ww + 1, BIGP);
+        // Narrow cells where the window allows them (the same answers, in half the room).
+        let nw = if narrow_rows() {
+            Narrow::of(rows, ww, &cur[first..=i_hi], enter, leave)
+        } else {
+            None
+        };
+        if let Some(nw) = nw {
+            b.narrow_cells += (rows * ww) as u64;
+            let bigp = nw.big << nw.sh;
+            for r in [&mut *prev32, &mut *here32, &mut *up32, &mut *up232] {
+                r.clear();
+                r.resize(ww + 1, bigp);
+            }
+            en32.clear();
+            en32.extend(enter.iter().map(|&c| c.min(nw.big) << nw.sh));
+            lv32.clear();
+            lv32.extend(leave.iter().map(|&c| if c < BIG { c } else { NO_LEAVE }));
+        } else {
+            for r in [&mut *prev, &mut *here, &mut *up, &mut *up2] {
+                r.clear();
+                r.resize(ww + 1, BIGP);
+            }
         }
         let mut alive = false;
         for i in first..=i_hi {
@@ -883,9 +1347,15 @@ pub(crate) fn solve(
             let k_lo = (-base_j).max(0) as usize;
             let k_hi = (vl as i64 - base_j).min(ww as i64 - 1);
             if k_hi < k_lo as i64 {
-                here.fill(BIGP);
-                up.fill(BIGP);
-                std::mem::swap(prev, here);
+                if let Some(nw) = nw {
+                    here32.fill(nw.big << nw.sh);
+                    up32.fill(nw.big << nw.sh);
+                    std::mem::swap(prev32, here32);
+                } else {
+                    here.fill(BIGP);
+                    up.fill(BIGP);
+                    std::mem::swap(prev, here);
+                }
                 alive = false;
                 continue;
             }
@@ -898,53 +1368,102 @@ pub(crate) fn solve(
             } else {
                 usize::MAX
             };
-            let entry = ((cur[i] as u64) << SH) | ((i as u64) << 16);
-            let (bl, be, low) = window_row(
-                &prev[k_lo..k_lo + len],
-                &prev[k_lo + 1..k_lo + 1 + len],
-                &up[k_lo + 1..k_lo + 1 + len],
-                &mut here[k_lo..k_lo + len],
-                &mut up2[k_lo..k_lo + len],
-                &enter[j_lo..j_lo + len],
-                &leave[j_lo..j_lo + len],
-                &gb[j_lo..j_lo + len],
-                ri,
-                entry,
-                j_lo,
-                j_min,
-            );
-            // (the row's own cells were all written; only those beside them are cleared)
-            here[..k_lo].fill(BIGP);
-            here[k_hi + 1..].fill(BIGP);
-            up2[..k_lo].fill(BIGP);
-            up2[k_hi + 1..].fill(BIGP);
-            std::mem::swap(up, up2);
-            if bl != u64::MAX && ((bl >> 16) as u32) < cur[i] {
-                let x = (bl & 0xffff) as usize;
-                let o = here[k_lo + x] as u32;
-                cur[i] = (bl >> 16) as u32;
-                curp[i] = vs + (j_lo + x) as u32;
-                via[v0 + i] = ((o >> 16) & 0xffff, vs + (o & 0xffff));
+            // The row: the cheapest way to leave the window in it and the cheapest cell to end
+            // the read in, each as (cost, cell of the row), and the row's lowest cost.
+            type Best = Option<(u32, usize)>;
+            let (bl, be, low): (Best, Best, u32);
+            if let Some(nw) = nw {
+                let bigp = nw.big << nw.sh;
+                let x_min = j_min.saturating_sub(j_lo);
+                let (l, e, lo) = window_row32(
+                    &prev32[k_lo..k_lo + len],
+                    &prev32[k_lo + 1..k_lo + 1 + len],
+                    &up32[k_lo + 1..k_lo + 1 + len],
+                    &mut here32[k_lo..k_lo + len],
+                    &mut up232[k_lo..k_lo + len],
+                    &en32[j_lo..j_lo + len],
+                    &lv32[j_lo..j_lo + len],
+                    &gb[j_lo..j_lo + len],
+                    ri,
+                    cur[i].min(nw.big) << nw.sh,
+                    (((i - first) * ww + k_lo) as u32) << 1,
+                    x_min,
+                    nw,
+                );
+                here32[..k_lo].fill(bigp);
+                here32[k_hi + 1..].fill(bigp);
+                up232[..k_lo].fill(bigp);
+                up232[k_hi + 1..].fill(bigp);
+                std::mem::swap(up32, up232);
+                let pick =
+                    |v: u32| (v != u32::MAX && v >> 8 < NO_LEAVE).then_some((v >> 8, (v & 0xff) as usize));
+                (bl, be) = (pick(l), pick(e));
+                low = if lo >= nw.big { BIG } else { lo };
+                std::mem::swap(prev32, here32);
+            } else {
+                let entry = ((cur[i] as u64) << SH) | ((i as u64) << 16);
+                let (l, e, lo) = window_row(
+                    &prev[k_lo..k_lo + len],
+                    &prev[k_lo + 1..k_lo + 1 + len],
+                    &up[k_lo + 1..k_lo + 1 + len],
+                    &mut here[k_lo..k_lo + len],
+                    &mut up2[k_lo..k_lo + len],
+                    &enter[j_lo..j_lo + len],
+                    &leave[j_lo..j_lo + len],
+                    &gb[j_lo..j_lo + len],
+                    ri,
+                    entry,
+                    j_lo,
+                    j_min,
+                );
+                // (the row's own cells were all written; only those beside them are cleared)
+                here[..k_lo].fill(BIGP);
+                here[k_hi + 1..].fill(BIGP);
+                up2[..k_lo].fill(BIGP);
+                up2[k_hi + 1..].fill(BIGP);
+                std::mem::swap(up, up2);
+                let pick = |v: u64| (v != u64::MAX).then_some(((v >> 16) as u32, (v & 0xffff) as usize));
+                (bl, be) = (pick(l), pick(e));
+                low = lo as u32;
+                std::mem::swap(prev, here);
             }
-            if far.is_none() && be != u64::MAX {
-                let x = (be & 0xffff) as usize;
-                let o = here[k_lo + x] as u32;
-                let e = (be >> 16) as u32 + CLIP * (m - i) as u32;
+            // (where the path of cell x of this row, now `prev`, entered the window: read
+            // position and view position)
+            let entered = |x: usize| match nw {
+                Some(nw) => {
+                    let (r, k) = nw.entry(prev32[k_lo + x], ww);
+                    let ie = first + r;
+                    (ie as u32, vs + (ie as i64 - i0 - wb + k as i64) as u32)
+                }
+                None => {
+                    let o = prev[k_lo + x] as u32;
+                    ((o >> 16) & 0xffff, vs + (o & 0xffff))
+                }
+            };
+            if let Some((c, x)) = bl
+                && c < cur[i]
+            {
+                cur[i] = c;
+                curp[i] = vs + (j_lo + x) as u32;
+                via[v0 + i] = entered(x);
+            }
+            if far.is_none()
+                && let Some((c, x)) = be
+            {
+                let e = c + CLIP * (m - i) as u32;
                 if e < best_end.0 {
-                    best_end = (
-                        e,
-                        levels + 1,
-                        i,
-                        vs + (j_lo + x) as u32,
-                        Some(((o >> 16) & 0xffff, vs + (o & 0xffff))),
-                    );
+                    best_end = (e, levels + 1, i, vs + (j_lo + x) as u32, Some(entered(x)));
                 }
             }
-            std::mem::swap(prev, here);
-            alive = ub >= BIG || low <= ub as u64;
+            alive = ub >= BIG || low <= ub;
             if !alive {
-                prev.fill(BIGP);
-                up.fill(BIGP);
+                if let Some(nw) = nw {
+                    prev32.fill(nw.big << nw.sh);
+                    up32.fill(nw.big << nw.sh);
+                } else {
+                    prev.fill(BIGP);
+                    up.fill(BIGP);
+                }
             }
         }
         lev_p.extend_from_slice(curp);
@@ -1035,6 +1554,86 @@ mod tests {
             row_gap(&mut x);
             row_gap_fours(&mut y);
             assert_eq!(x, y, "round {round} {row:?}");
+        }
+    }
+
+    /// A narrow row by vectors against the plain code: random rows above, sites and bases.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn narrow_rows_match() {
+        let mut st = 0x2545_F491_4F6C_DD1Du64;
+        let mut rng = move || {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            st
+        };
+        for round in 0..20000 {
+            let nw = match rng() % 3 {
+                0 => Narrow { sh: 21, big: 1 << 10 },
+                1 => Narrow { sh: 17, big: 1 << 13 },
+                _ => Narrow { sh: 12, big: 1 << 19 },
+            };
+            let (sh, bigp) = (nw.sh, nw.big << nw.sh);
+            let len = (rng() % 100) as usize;
+            let mut cell = |spare: bool| match rng() % 6 {
+                0 => bigp,
+                _ if spare && rng() % 9 == 0 => bigp,
+                1 => (((rng() % nw.big as u64) as u32) << sh) | (rng() as u32 & ((1 << sh) - 1)),
+                _ => (((rng() % 60) as u32) << sh) | (rng() as u32 & ((1 << sh) - 1)),
+            };
+            let above: Vec<u32> = (0..len + 1).map(|_| cell(false)).collect();
+            let ur: Vec<u32> = (0..len + 1).map(|_| cell(true)).collect();
+            let en: Vec<u32> = (0..len)
+                .map(|_| {
+                    if rng() % 5 == 0 {
+                        nw.big << sh
+                    } else {
+                        ((rng() % 30) as u32) << sh
+                    }
+                })
+                .collect();
+            let lv: Vec<u32> = (0..len)
+                .map(|_| {
+                    if rng() % 5 == 0 {
+                        NO_LEAVE
+                    } else {
+                        (rng() % 30) as u32
+                    }
+                })
+                .collect();
+            let g: Vec<u8> = (0..len).map(|_| (rng() % 5) as u8).collect();
+            let ri = (rng() % 4) as u8;
+            let entry = ((rng() % if rng() % 4 == 0 { nw.big as u64 + 1 } else { 200 }) as u32) << sh;
+            let id0 = ((rng() % (1 << (sh - 2))) as u32) << 1;
+            let x_min = match rng() % 4 {
+                0 => usize::MAX,
+                1 => 0,
+                _ => (rng() % 100) as usize,
+            };
+            type Row<'a> = &'a dyn Fn(&mut [u32], &mut [u32]) -> (u32, u32, u32);
+            let run = |f: Row| {
+                let (mut hr, mut nu) = (vec![7u32; len], vec![9u32; len]);
+                let r = f(&mut hr, &mut nu);
+                (hr, nu, r)
+            };
+            let (pd, pu, u) = (&above[..len], &above[1..], &ur[1..]);
+            let plain =
+                run(&|hr, nu| window_row32_body(pd, pu, u, hr, nu, &en, &lv, &g, ri, entry, id0, x_min, nw));
+            if std::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 was just detected.
+                let v = run(&|hr, nu| unsafe {
+                    window_row32_avx2(pd, pu, u, hr, nu, &en, &lv, &g, ri, entry, id0, x_min, nw)
+                });
+                assert_eq!(plain, v, "avx2, round {round}");
+            }
+            if std::is_x86_feature_detected!("avx512bw") && std::is_x86_feature_detected!("avx512vl") {
+                // SAFETY: AVX-512 F, BW and VL were just detected.
+                let v = run(&|hr, nu| unsafe {
+                    window_row32_avx512(pd, pu, u, hr, nu, &en, &lv, &g, ri, entry, id0, x_min, nw)
+                });
+                assert_eq!(plain, v, "avx512, round {round}");
+            }
         }
     }
 
