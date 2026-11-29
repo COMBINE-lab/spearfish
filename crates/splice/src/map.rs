@@ -382,6 +382,17 @@ struct Knobs {
     /// keeps the weight cut of well-seeded reads: the screen ranks its candidates, not their
     /// weights, and the pass with pairs looks at it again.
     wcut_thin: f32,
+    /// A candidate whose chain scores under this share of the best chain's (with few
+    /// anchors in the best chain, and with many; 0: none) is built without the searches
+    /// past its read ends, and built again in full only when that hit scores at least
+    /// `light_redo` of the best hit.
+    light_cut_few: f32,
+    light_cut_many: f32,
+    light_redo: f32,
+    /// Of the screened candidates that only the wider screen of a pass with pairs lets
+    /// through, this many are built in full (the ones the read runs furthest along), the
+    /// others without the searches past their read ends (0: all in full).
+    screen2_full: usize,
 }
 /// Set by the last [`Mapper`] made: its `sensitive` option (interim: the settings below are
 /// per process until they move into the mapper).
@@ -422,6 +433,10 @@ fn knobs() -> &'static Knobs {
         screen2_far: get("SF_FAR2", 0),
         screen2_keep: get("SF_SCREEN2_KEEP", 0),
         wcut_thin: get("SF_WCUT_THIN", 0.0),
+        light_cut_few: get("SF_LIGHT_CUT_FEW", 0.0),
+        light_cut_many: get("SF_LIGHT_CUT_MANY", 0.0),
+        light_redo: get("SF_LIGHT_REDO", 0.9),
+        screen2_full: get("SF_SCREEN2_FULL", 0),
     })
 }
 
@@ -2234,11 +2249,21 @@ impl Mapper {
                 .windows(2)
                 .any(|w| (w[1].t - w[0].t) as i64 - (w[1].q - w[0].q) as i64 >= self.opt.min_intron as i64)
         };
+        // A candidate far below the best chain is built to be a rival, not to win: it is built
+        // without the searches past its read ends, which cost most of a build and find
+        // nothing most of the time. (index in `out` and the chain, to build it in full from
+        // when it scores near the best hit after all)
+        let light_cut = if cands.first().is_some_and(|c| c.2.len() < 25) && !self.off(ablation::CUT) {
+            kn.light_cut_few
+        } else {
+            kn.light_cut_many
+        };
+        let mut lights: Vec<(usize, bool, Vec<Anchor>, f32)> = Vec::new();
         let mut more = 2;
         // (a further chain of a locus does not take the place of another locus among the
         // eight: at most four of them are built besides)
         let (mut k, mut further) = (0, 0);
-        for (score, reverse, chain, split) in cands {
+        for (ci, (score, reverse, chain, split)) in cands.into_iter().enumerate() {
             let why = |w: &str| {
                 if trace() {
                     let (rid, ts) = ix.locate(chain[0].t);
@@ -2284,7 +2309,24 @@ impl Mapper {
             }
             let read = std::mem::take(&mut sc.codes[reverse as usize]);
             sc.gap.reset(); // another chain, possibly the other orientation of the read
-            let mut hit = self.build(reverse, &chain, &read, n as u32, score, screened_ok, sc);
+            let light = !screened_ok && score < light_cut * top;
+            // (after the screen a candidate's score is how far the read ran along the genome
+            // from its anchors, and the candidates come best first)
+            let thin_light = screened_ok
+                && pairs
+                && kn.screen2_full > 0
+                && ci >= kn.screen2_full
+                && score < kn.screen_far as f32;
+            let mut hit = self.build(
+                reverse,
+                &chain,
+                &read,
+                n as u32,
+                score,
+                screened_ok,
+                light || thin_light,
+                sc,
+            );
             self.known_pairs(&read, &mut hit);
             if hit.blocks.is_empty() {
                 // (a chain that built to nothing: with the best hit kept whatever its score,
@@ -2308,6 +2350,9 @@ impl Mapper {
             }
             out.push(hit);
             sc.codes[reverse as usize] = read;
+            if light {
+                lights.push((out.len() - 1, reverse, chain, score));
+            }
         }
         // Rival hits, and a lone hit resting on few anchors or with more edits found between its
         // anchors than they are worth, are scored by aligning their blocks; a lone well-anchored
@@ -2339,6 +2384,25 @@ impl Mapper {
                         ix.names()[rid],
                         h.anchors
                     );
+                }
+            }
+            // A hit built without the searches past its read ends that scores near the best hit
+            // could gain from them: it is built again, in full.
+            if !lights.is_empty() {
+                let top = out.iter().map(|h| h.score).max().unwrap_or(0);
+                for (i, reverse, chain, score) in lights.drain(..) {
+                    if (out[i].score as f32) < kn.light_redo * top as f32 {
+                        continue;
+                    }
+                    let read = std::mem::take(&mut sc.codes[reverse as usize]);
+                    sc.gap.reset();
+                    let mut hit = self.build(reverse, &chain, &read, n as u32, score, screened_ok, false, sc);
+                    self.known_pairs(&read, &mut hit);
+                    if !hit.blocks.is_empty() {
+                        hit.score = self.align_score(&read, &hit, sc);
+                        out[i] = hit;
+                    }
+                    sc.codes[reverse as usize] = read;
                 }
             }
             // (the least score is for hits on few anchors and for rivals. The best hit, when
@@ -2573,7 +2637,8 @@ impl Mapper {
         out
     }
 
-    /// Blocks from a chain: junctions placed, exons without an anchor recovered, read ends solved.
+    /// Blocks from a chain: junctions placed, exons without an anchor recovered, read ends solved
+    /// (`light`: the read ends only run along the genome, with no search for a further exon).
     #[allow(clippy::too_many_arguments)]
     fn build(
         &self,
@@ -2583,6 +2648,7 @@ impl Mapper {
         qlen: u32,
         score: f32,
         screened: bool,
+        light: bool,
         sc: &mut Scratch,
     ) -> SplicedHit {
         // A chain is solid enough to look for more exons from when it has three anchors or more
@@ -2987,7 +3053,8 @@ impl Mapper {
         // read matches the genome base for base and the outermost block reaches.)
         const BACK: u32 = 8;
         let (_, _, mut q1, mut t1) = self.fixed(last, last);
-        let rescue = solid;
+        // (a light build runs each read end along the genome only: no exon is sought past it)
+        let rescue = solid && !light;
         if rescue {
             let bl = blocks[blocks.len() - 1];
             let (rv, gv) = (
