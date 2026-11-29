@@ -92,8 +92,15 @@ struct Raw {
 unsafe impl Send for GenomeIndex {}
 unsafe impl Sync for GenomeIndex {}
 
+/// The code of a base: A, C, G, T (or U) are 0 to 3 in either case, any other symbol is 4.
 #[inline]
 pub fn code(b: u8) -> u8 {
+    // (a table, not a `match`: a match compiles to branches on the base, which the processor
+    // cannot predict, one base after another over a whole read)
+    CODE[b as usize]
+}
+
+const fn code_of(b: u8) -> u8 {
     match b {
         b'A' | b'a' => 0,
         b'C' | b'c' => 1,
@@ -102,6 +109,16 @@ pub fn code(b: u8) -> u8 {
         _ => 4,
     }
 }
+
+static CODE: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut b = 0;
+    while b < 256 {
+        t[b] = code_of(b as u8);
+        b += 1;
+    }
+    t
+};
 
 /// The genome as it is read: packed sequence, sequence names and starts, runs of other
 /// symbols. The sequence is never held unpacked; a FASTA file is packed block by block.
