@@ -881,6 +881,15 @@ impl GenomeIndex {
         prefetch(off.as_ptr().wrapping_add(lo));
     }
 
+    /// Asks the processor for the stretch of the packed sequence around position `p`, ahead
+    /// of a look at the bases there (a hint: it reads nothing).
+    #[inline]
+    pub fn prefetch_seq(&self, p: u32) {
+        // SAFETY: see `Raw`; the address is only passed to the hint, never read.
+        let w = unsafe { &*self.n.seq };
+        prefetch(w.as_ptr().wrapping_add((p >> 5) as usize));
+    }
+
     /// Where a label's occurrences are, for [`Self::occ`] (an empty range: none).
     #[inline]
     pub fn occ_range(&self, label: u64, pairs: bool) -> (u32, u32) {

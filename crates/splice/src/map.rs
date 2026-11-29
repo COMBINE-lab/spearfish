@@ -2098,6 +2098,15 @@ impl Mapper {
         if cands.first().is_some_and(|c| c.2.len() <= 2) && cands.len() > 1 {
             screened_ok = true;
             let mut screened: Vec<(u32, f32, bool, Vec<Anchor>)> = Vec::new();
+            // (a read of chance hits has hundreds of candidates, each somewhere else in the
+            // genome: the bases next to their anchors are asked for ahead of the comparisons)
+            for (_, _, chain, _) in &cands {
+                let (f, l) = (chain[0], chain[chain.len() - 1]);
+                ix.prefetch_seq(f.t.saturating_sub(34));
+                ix.prefetch_seq(f.t);
+                ix.prefetch_seq(l.t + l.tl as u32);
+                ix.prefetch_seq(l.t + l.tl as u32 + 34);
+            }
             for (score, reverse, chain, _) in cands.drain(..) {
                 let read = &sc.codes[reverse as usize];
                 let (f, l) = (chain[0], chain[chain.len() - 1]);
