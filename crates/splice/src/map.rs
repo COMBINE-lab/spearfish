@@ -371,6 +371,17 @@ struct Knobs {
     screen_far: u32,
     screen_keep: usize,
     tags: bool,
+    /// The screen of thin candidates in a pass seeded with pairs as well (0: as in the first
+    /// pass): that pass is the last look at a read, and only a read the first pass left
+    /// weakly mapped gets it.
+    screen2_m: u32,
+    screen2_one: u32,
+    screen2_far: u32,
+    screen2_keep: usize,
+    /// In a first pass, a read whose best locus weighs less than this (one or two seeds)
+    /// keeps the weight cut of well-seeded reads: the screen ranks its candidates, not their
+    /// weights, and the pass with pairs looks at it again.
+    wcut_thin: f32,
 }
 /// Set by the last [`Mapper`] made: its `sensitive` option (interim: the settings below are
 /// per process until they move into the mapper).
@@ -406,6 +417,11 @@ fn knobs() -> &'static Knobs {
         screen_far: get("SF_FAR", if s { 20 } else { 30 }),
         screen_keep: get("SF_SCREEN_KEEP", if s { 64 } else { 16 }),
         tags: get("SF_TAGS", 0) > 0,
+        screen2_m: get("SF_SCREEN2_M", 0),
+        screen2_one: get("SF_SCREEN2_ONE", 0),
+        screen2_far: get("SF_FAR2", 0),
+        screen2_keep: get("SF_SCREEN2_KEEP", 0),
+        wcut_thin: get("SF_WCUT_THIN", 0.0),
     })
 }
 
@@ -2025,7 +2041,11 @@ impl Mapper {
             // The heaviest `limit` loci among those of at least 0.4 of the best, heaviest
             // first (a read of chance hits has thousands of loci of one hit each: they are
             // not all sorted).
-            let wcut = if best >= 80.0 { kn.wcut } else { kn.wcut_few };
+            let wcut = if best >= 80.0 || (!pairs && best < kn.wcut_thin) {
+                kn.wcut
+            } else {
+                kn.wcut_few
+            };
             loci.retain(|l| l.0 >= wcut * best);
             if trace() {
                 eprintln!("LIMIT o={o} limit={limit} kept={}", loci.len());
@@ -2097,6 +2117,14 @@ impl Mapper {
         let mut screened_ok = false;
         if cands.first().is_some_and(|c| c.2.len() <= 2) && cands.len() > 1 {
             screened_ok = true;
+            let kn = knobs();
+            let pick = |late: u32, first: u32| if pairs && late > 0 { late } else { first };
+            let (screen_m, screen_one, screen_far) = (
+                pick(kn.screen2_m, kn.screen_m),
+                pick(kn.screen2_one, kn.screen_one),
+                pick(kn.screen2_far, kn.screen_far),
+            );
+            let screen_keep = pick(kn.screen2_keep as u32, kn.screen_keep as u32) as usize;
             let mut screened: Vec<(u32, f32, bool, Vec<Anchor>)> = Vec::new();
             // (a read of chance hits has hundreds of candidates, each somewhere else in the
             // genome: the bases next to their anchors are asked for ahead of the comparisons)
@@ -2116,7 +2144,7 @@ impl Mapper {
                 let m = ml + mr;
                 // (chance gives 6-10 a side; a true anchor of a read with 10% errors about 14-20;
                 // an anchor at a read end has one side only)
-                if m >= knobs().screen_m || ml.max(mr) >= knobs().screen_one {
+                if m >= screen_m || ml.max(mr) >= screen_one {
                     screened.push((m, score, reverse, chain));
                 }
             }
@@ -2125,7 +2153,7 @@ impl Mapper {
                     .partial_cmp(&(a.0, a.1))
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
-            screened.truncate(knobs().screen_keep);
+            screened.truncate(screen_keep);
             // Among those, the ones the read really continues from: each is extended a little
             // way to both sides (the extension stops as soon as the score drops), and the
             // candidates are ranked by how far that got. A chance hit gets a few bases.
@@ -2138,7 +2166,7 @@ impl Mapper {
                         .extend(&read, l.q + l.ql as u32, l.t + l.tl as u32, false, sc)
                         .0;
                 sc.codes[reverse as usize] = read;
-                if far >= knobs().screen_far {
+                if far >= screen_far {
                     reached.push((far, reverse, chain));
                 }
             }
