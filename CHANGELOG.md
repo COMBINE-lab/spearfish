@@ -74,7 +74,7 @@
   are ranked first by the read bases that match along their seed matches' diagonals, so that
   among many copies of a repeat family the ones built are the likeliest.
 - **`map-spliced --sensitive`** (`SpliceOptions::sensitive`) widens the search further: more
-  loci and chains per read, and lower cuts for weak candidates and for reads with few seed
+  chains per read, and lower cuts for weak candidates and for reads with few seed
   matches. More reads are placed and fewer misplaced, most of all among near-identical
   copies, at a higher cost in time.
 - **Reads that are not from the genome.** A lone hit on fewer than 25 seed matches is now

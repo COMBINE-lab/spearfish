@@ -120,7 +120,7 @@ spliced mappers. A hit on four seed matches or fewer that covers under a quarter
 and under 200 bases has at most 3. Such hits are what a read that is not from this genome
 produces when it maps at all, so a filter on mapping quality removes them.
 
-`--sensitive` examines more loci and chains per read and keeps weak candidates longer. It
+`--sensitive` builds more chains per read and keeps weak candidates longer. It
 places a few more reads and misplaces fewer, most of all in genomes with many near-identical
 copies, and takes more time.
 

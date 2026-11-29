@@ -477,7 +477,7 @@ pub struct SpliceOptions {
     /// Loci chained per read.
     #[builder(default = 8)]
     pub max_loci: usize,
-    /// A wider search for a read's place: more loci and chains are examined per read and
+    /// A wider search for a read's place: more chains are built per read and
     /// weak candidates are kept longer. More reads placed and fewer misplaced, most of all
     /// in genomes with many near-identical copies; slower.
     #[builder(default)]

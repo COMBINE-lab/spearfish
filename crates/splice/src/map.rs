@@ -45,7 +45,7 @@ pub struct MapOptions {
     /// Keep each hit's chained seed matches (for the base-level alignment, which then only has
     /// to align between them).
     pub keep_seeds: bool,
-    /// A wider search: more loci and chains per read, lower cuts for weak candidates. Slower.
+    /// A wider search: more chains per read, lower cuts for weak candidates. Slower.
     pub sensitive: bool,
 }
 

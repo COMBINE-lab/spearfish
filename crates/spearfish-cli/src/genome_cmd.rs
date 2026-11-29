@@ -179,7 +179,7 @@ pub struct GenomeArgs {
     /// Loci chained per read.
     #[arg(long, value_name = "N", default_value_t = 8, hide_short_help = true, help_heading = HEADING)]
     pub max_loci: usize,
-    /// Search wider for each read's place (more loci and chains per read): more reads placed
+    /// Search wider for each read's place (more chains per read, weak candidates kept longer): more reads placed
     /// and fewer misplaced, most of all among near-identical copies; slower.
     #[arg(long, help_heading = HEADING)]
     pub sensitive: bool,
