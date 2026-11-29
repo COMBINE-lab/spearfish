@@ -395,7 +395,9 @@ fn window_row_body<const WIDE: bool>(
     } else {
         row_gap(hr);
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    row_gap_fours(hr);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     row_gap(hr);
     // something of the window is used: it can be left here, or the read can end
     let (mut bl, mut be, mut low) = (u64::MAX, u64::MAX, u64::MAX);
@@ -414,6 +416,7 @@ fn window_row_body<const WIDE: bool>(
 
 /// The gap along a row: every cell becomes the cheaper of itself and a gap from a cell before
 /// it (opening costs GAP_OPEN + GAP_EXT, each further base GAP_EXT).
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline(always)]
 fn row_gap(hr: &mut [u64]) {
     let open_del = ((GAP_OPEN + GAP_EXT) as u64) << SH;
@@ -423,6 +426,46 @@ fn row_gap(hr: &mut [u64]) {
     // enough here and the chain from cell to cell is one addition and one comparison)
     let mut left = BIGP;
     for c in hr.iter_mut() {
+        let open = *c + open_del;
+        *c = (*c).min(left);
+        left = (left + del_ext).min(open);
+    }
+}
+
+/// `row_gap`, four cells at a time and without its chain from cell to cell: as in
+/// `row_gap_avx512`, the cheapest gap into cell x is the least a[y] before x, less
+/// (len - x) * ext, with a[y] = cell y + open + (len - 1 - y) * ext. Inside the four the
+/// running minimum is taken afresh, so one comparison per four cells (the carried minimum) is
+/// all that waits for the cells before; the processor works on several fours at once. Plain
+/// code, for aarch64, where NEON has no 64-bit minimum. The results are those of `row_gap`
+/// exactly.
+#[cfg(any(target_arch = "aarch64", test))]
+#[inline(always)]
+fn row_gap_fours(hr: &mut [u64]) {
+    let open_del = ((GAP_OPEN + GAP_EXT) as u64) << SH;
+    let del_ext = (GAP_EXT as u64) << SH;
+    let len = hr.len();
+    // (a[y] for the first cell of the four, and what brings a minimum back to a cost there)
+    let mut a = open_del + len as u64 * del_ext - del_ext;
+    let mut back = len as u64 * del_ext;
+    let mut carry = BIGP + back;
+    let mut fours = hr.chunks_exact_mut(4);
+    for c in &mut fours {
+        let p0 = c[0] + a;
+        let p1 = (c[1] + (a - del_ext)).min(p0);
+        let p2 = (c[2] + (a - 2 * del_ext)).min(p1);
+        let p3 = (c[3] + (a - 3 * del_ext)).min(p2);
+        c[0] = c[0].min(carry - back);
+        c[1] = c[1].min(carry.min(p0) - (back - del_ext));
+        c[2] = c[2].min(carry.min(p1) - (back - 2 * del_ext));
+        c[3] = c[3].min(carry.min(p2) - (back - 3 * del_ext));
+        carry = carry.min(p3);
+        a -= 4 * del_ext;
+        back -= 4 * del_ext;
+    }
+    // the cells left over, one by one as in `row_gap`
+    let mut left = carry - back;
+    for c in fours.into_remainder() {
         let open = *c + open_del;
         *c = (*c).min(left);
         left = (left + del_ext).min(open);
@@ -962,8 +1005,38 @@ pub(crate) fn solve(
 
 #[cfg(test)]
 mod tests {
-    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_imports))]
     use super::*;
+
+    fn gap_rows() -> impl Iterator<Item = Vec<u64>> {
+        let mut st = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rng = move || {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            st
+        };
+        (0..4000).map(move |_| {
+            let len = (rng() % 71) as usize;
+            (0..len)
+                .map(|_| match rng() % 8 {
+                    0 => BIGP,
+                    1 => ((rng() % (BIG as u64)) << SH) | (rng() & 0xffff_ffff),
+                    _ => ((rng() % 40) << SH) | (rng() & 0xffff_ffff),
+                })
+                .collect()
+        })
+    }
+
+    /// The gap pass of a window's row, four cells at a time, against the cell-by-cell one.
+    #[test]
+    fn row_gaps_by_fours_match() {
+        for (round, row) in gap_rows().enumerate() {
+            let (mut x, mut y) = (row.clone(), row.clone());
+            row_gap(&mut x);
+            row_gap_fours(&mut y);
+            assert_eq!(x, y, "round {round} {row:?}");
+        }
+    }
 
     /// The gap pass of a window's row, eight cells at a time, against the cell-by-cell one.
     #[cfg(target_arch = "x86_64")]
