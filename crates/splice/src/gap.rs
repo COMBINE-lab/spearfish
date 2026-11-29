@@ -928,6 +928,153 @@ unsafe fn window_row32_avx2(
     (bl, be, low >> sh)
 }
 
+/// [`window_row32_avx2`] by vectors of four cells (NEON, which every aarch64 processor has),
+/// in one pass as there; the cells left over at the end of the row are done one by one. The
+/// running minimum inside the four takes two doubling steps, and one register carries the
+/// least of the cells before. The results are those of the plain code exactly.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+fn window_row32_neon(
+    pd: &[u32],
+    pu: &[u32],
+    ur: &[u32],
+    hr: &mut [u32],
+    nu: &mut [u32],
+    en: &[u32],
+    lv: &[u32],
+    g: &[u8],
+    ri: u8,
+    entry: u32,
+    id0: u32,
+    x_min: usize,
+    nw: Narrow,
+) -> (u32, u32, u32) {
+    use std::arch::aarch64::*;
+    let sh = nw.sh;
+    let bigp = nw.big << sh;
+    let len = hr.len();
+    assert!(
+        pd.len() >= len
+            && pu.len() >= len
+            && ur.len() >= len
+            && nu.len() >= len
+            && en.len() >= len
+            && lv.len() >= len
+            && g.len() >= len
+    );
+    let open_del = ((GAP_OPEN + GAP_EXT) as u32) << sh;
+    let del_ext = (GAP_EXT as u32) << sh;
+    let open_ins_s = ((GAP_OPEN + INS_EXT) as u32) << sh;
+    let ins_ext_s = (INS_EXT as u32) << sh;
+    let mismatch_s = (MISMATCH as u32) << sh;
+    let enter_s = entry.wrapping_add(id0);
+    let (mut bl, mut be, mut low) = (u32::MAX, u32::MAX, u32::MAX);
+    let mut carry_s = bigp + len as u32 * del_ext;
+    let mut x = 0;
+    if len >= 4 {
+        // per cell of the four: its number, and what the gap along the row adds to a cell
+        // (a[y] of `window_row32_avx512`) and takes from a minimum; each moves on by four cells
+        let lanes = |f: &dyn Fn(u32) -> u32| [f(0), f(1), f(2), f(3)];
+        let xs0 = lanes(&|k| k);
+        let ex0 = lanes(&|k| enter_s.wrapping_add(2 * k));
+        let a0 = lanes(&|k| open_del + (len as u32 - 1 - k) * del_ext);
+        let back0 = lanes(&|k| (len as u32 - k) * del_ext);
+        // (the bytes of one cell's lane all become that cell's genome base)
+        let spread: [u8; 16] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3];
+        // SAFETY: NEON is part of the aarch64 baseline; every load and store is of four cells
+        // (of `g`, four bytes) inside the slices, whose lengths were just checked, or of the
+        // arrays above.
+        unsafe {
+            let none = vdupq_n_u32(u32::MAX);
+            let one = vdupq_n_u32(1);
+            let four = vdupq_n_u32(4);
+            let eight = vdupq_n_u32(8);
+            let step = vdupq_n_u32(4 * del_ext);
+            let bigv = vdupq_n_u32(bigp);
+            let open_ins = vdupq_n_u32(open_ins_s);
+            let ins_ext = vdupq_n_u32(ins_ext_s);
+            let mismatch = vdupq_n_u32(mismatch_s);
+            let first_in = vdupq_n_u32(x_min.min(1 << 30) as u32);
+            let read = vdupq_n_u8(ri);
+            let spread = vld1q_u8(spread.as_ptr());
+            let down = vdupq_n_s32(-(sh as i32));
+            let mut xs = vld1q_u32(xs0.as_ptr());
+            let mut ex = vld1q_u32(ex0.as_ptr());
+            let mut av = vld1q_u32(a0.as_ptr());
+            let mut backv = vld1q_u32(back0.as_ptr());
+            let mut carry = vdupq_n_u32(carry_s);
+            let (mut blv, mut bev, mut lowv) = (none, none, none);
+            while x + 4 <= len {
+                // every way into a cell but along the row (a cell the window may not be
+                // entered in gets all ones there, which the cell from above undercuts)
+                let e = vorrq_u32(
+                    vaddq_u32(ex, vld1q_u32(en.as_ptr().add(x))),
+                    vcgtq_u32(first_in, xs),
+                );
+                let f = vminq_u32(
+                    vaddq_u32(vld1q_u32(ur.as_ptr().add(x)), ins_ext),
+                    vaddq_u32(vld1q_u32(pu.as_ptr().add(x)), open_ins),
+                );
+                let f = vminq_u32(f, bigv);
+                let gs = vreinterpretq_u8_u32(vld1q_dup_u32(g.as_ptr().add(x) as *const u32));
+                let same = vreinterpretq_u32_u8(vceqq_u8(vqtbl1q_u8(gs, spread), read));
+                let d = vorrq_u32(
+                    vaddq_u32(vld1q_u32(pd.as_ptr().add(x)), vbicq_u32(mismatch, same)),
+                    one,
+                );
+                vst1q_u32(nu.as_mut_ptr().add(x), f);
+                let c = vminq_u32(vminq_u32(e, d), f);
+                // along the row
+                let mut p = vaddq_u32(vorrq_u32(c, one), av);
+                p = vminq_u32(p, vextq_u32::<3>(none, p));
+                p = vminq_u32(p, vextq_u32::<2>(none, p));
+                let c = vminq_u32(c, vsubq_u32(vminq_u32(carry, p), backv));
+                vst1q_u32(hr.as_mut_ptr().add(x), c);
+                carry = vminq_u32(carry, vdupq_laneq_u32::<3>(p));
+                // leaving the window in this row, or ending the read ("no path" has no low
+                // bit, so the low bit alone says a cell is a path that used the window)
+                lowv = vminq_u32(lowv, c);
+                let used = vtstq_u32(c, one);
+                let cost = vshlq_u32(c, down);
+                let l = vorrq_u32(
+                    vshlq_n_u32::<8>(vaddq_u32(cost, vld1q_u32(lv.as_ptr().add(x)))),
+                    xs,
+                );
+                let t = vorrq_u32(vshlq_n_u32::<8>(cost), xs);
+                blv = vminq_u32(blv, vornq_u32(l, used));
+                bev = vminq_u32(bev, vornq_u32(t, used));
+                xs = vaddq_u32(xs, four);
+                ex = vaddq_u32(ex, eight);
+                av = vsubq_u32(av, step);
+                backv = vsubq_u32(backv, step);
+                x += 4;
+            }
+            (bl, be, low) = (vminvq_u32(blv), vminvq_u32(bev), vminvq_u32(lowv));
+            carry_s = vgetq_lane_u32::<0>(carry);
+        }
+    }
+    // the cells left over, as in the plain code
+    let mut left = carry_s - (len - x) as u32 * del_ext;
+    while x < len {
+        let may = ((x >= x_min) as u32).wrapping_neg();
+        let e = (enter_s.wrapping_add(en[x]).wrapping_add(2 * x as u32) & may) | (bigp & !may);
+        let f = (ur[x] + ins_ext_s).min(pu[x] + open_ins_s).min(bigp);
+        let d = (pd[x] + ((ri != g[x]) as u32) * mismatch_s) | 1;
+        nu[x] = f;
+        let c0 = e.min(d).min(f).min(bigp);
+        let c = c0.min(left);
+        left = (left + del_ext).min((c0 | 1) + open_del);
+        hr[x] = c;
+        low = low.min(c);
+        let unused = (((c < bigp) & (c & 1 == 1)) as u32).wrapping_sub(1);
+        let cost = c >> sh;
+        bl = bl.min((((cost + lv[x]) << 8) | x as u32) | unused);
+        be = be.min(((cost << 8) | x as u32) | unused);
+        x += 1;
+    }
+    (bl, be, low >> sh)
+}
+
 /// `window_row32_body` built for the instruction set found when the program runs.
 #[allow(clippy::too_many_arguments)]
 #[inline]
@@ -957,6 +1104,10 @@ fn window_row32(
             return unsafe { window_row32_avx2(pd, pu, ur, hr, nu, en, lv, g, ri, entry, id0, x_min, nw) };
         }
         _ => {}
+    }
+    #[cfg(target_arch = "aarch64")]
+    if crate::simd_level() == lcp_core::simd::Level::Neon {
+        return window_row32_neon(pd, pu, ur, hr, nu, en, lv, g, ri, entry, id0, x_min, nw);
     }
     window_row32_body(pd, pu, ur, hr, nu, en, lv, g, ri, entry, id0, x_min, nw)
 }
@@ -1558,7 +1709,7 @@ mod tests {
     }
 
     /// A narrow row by vectors against the plain code: random rows above, sites and bases.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn narrow_rows_match() {
         let mut st = 0x2545_F491_4F6C_DD1Du64;
@@ -1620,6 +1771,14 @@ mod tests {
             let (pd, pu, u) = (&above[..len], &above[1..], &ur[1..]);
             let plain =
                 run(&|hr, nu| window_row32_body(pd, pu, u, hr, nu, &en, &lv, &g, ri, entry, id0, x_min, nw));
+            #[cfg(target_arch = "aarch64")]
+            {
+                let v = run(&|hr, nu| {
+                    window_row32_neon(pd, pu, u, hr, nu, &en, &lv, &g, ri, entry, id0, x_min, nw)
+                });
+                assert_eq!(plain, v, "neon, round {round}");
+            }
+            #[cfg(target_arch = "x86_64")]
             if std::is_x86_feature_detected!("avx2") {
                 // SAFETY: AVX2 was just detected.
                 let v = run(&|hr, nu| unsafe {
@@ -1627,6 +1786,7 @@ mod tests {
                 });
                 assert_eq!(plain, v, "avx2, round {round}");
             }
+            #[cfg(target_arch = "x86_64")]
             if std::is_x86_feature_detected!("avx512bw") && std::is_x86_feature_detected!("avx512vl") {
                 // SAFETY: AVX-512 F, BW and VL were just detected.
                 let v = run(&|hr, nu| unsafe {
