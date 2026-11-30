@@ -363,6 +363,17 @@ struct Knobs {
     /// ... and dropped when that score is under this many 16ths per covered read base.
     lone_min_x16: i32,
     lone_spliced: bool,
+    /// A best hit under the least score is kept only on few anchors' worth of evidence that it
+    /// is no chance match. On this many anchors at most, its alignment must score what a chance
+    /// match of the read in the genome scores (0: no such floor) ...
+    chance_anchors: u32,
+    /// ... and on this many at most, more than nothing. A hit on more anchors is kept whatever
+    /// its score: a noisy read at its own locus can score below zero.
+    few_anchors: u32,
+    /// A lone hit on this many anchors at most whose chain scores under the least score is
+    /// checked by aligning its blocks even where the rules above would leave it unaligned
+    /// (0: never).
+    lone_low_anchors: u32,
     /// A best hit on four anchors or fewer is dropped when the read bases it covers hold
     /// fewer than this share (in 100ths) of the 3-mers they could.
     simple_x100: u32,
@@ -427,6 +438,9 @@ fn knobs(s: bool) -> &'static Knobs {
         lone_align: get("SF_LONE_ALIGN", 25),
         lone_min_x16: get("SF_LONE_MIN_X16", 4),
         lone_spliced: get("SF_LONE_SPLICED", 1) > 0,
+        chance_anchors: get("SF_CHANCE_ANCHORS", 4),
+        few_anchors: get("SF_FEW_ANCHORS", 8),
+        lone_low_anchors: get("SF_LONE_LOW_ANCHORS", 8),
         simple_x100: get("SF_SIMPLE", 35),
         short_cap: get("SF_SHORT_CAP", 3),
         screen_m: get("SF_SCREEN_M", 24),
@@ -2364,13 +2378,23 @@ impl Mapper {
         // anchors than they are worth, are scored by aligning their blocks; a lone well-anchored
         // hit keeps its chain score and is never aligned inside its exons.
         sc.scored = false;
-        if out.len() > 1
+        let usual = out.len() > 1
             || out.first().is_some_and(|h| {
                 h.anchors <= 3
                     || h.score <= 0
                     || (h.anchors < kn.lone_align && (!kn.lone_spliced || h.blocks.len() > 1))
-            })
-        {
+            });
+        // A lone unspliced hit on a few anchors is otherwise taken at its chain's word. When
+        // that chain scores under the least score, a few anchors are too little to take it
+        // by: a tandem repeat gives collinear anchors to a read that matches nothing between
+        // them. Its blocks are aligned, and the rules below decide by that score whether it
+        // is reported; what is reported of it is as before.
+        let low = !usual
+            && out
+                .first()
+                .is_some_and(|h| h.anchors <= kn.lone_low_anchors && h.score < self.opt.min_score);
+        let chain_score = out.first().map_or(0, |h| h.score);
+        if usual || low {
             sc.scored = true;
             sc.stats.scored_reads += 1;
             for h in out.iter_mut() {
@@ -2417,16 +2441,45 @@ impl Mapper {
             // costs as much as it gains explains nothing of the read, however many anchors it
             // has: it is a few matched bases and the rest of the read as one insertion)
             let top = out.iter().map(|h| h.score).max().unwrap_or(0);
+            // What a chance match scores: with two per matched base, the bits of the address of
+            // a place in the genome on either strand and of a place in the read, and per
+            // junction those of where the next block starts.
+            let genome_bits = (2.0 * ix.total_len() as f32).log2();
+            let floor = |h: &SplicedHit| {
+                if h.anchors <= kn.chance_anchors {
+                    let introns = h
+                        .blocks
+                        .windows(2)
+                        .filter(|w| w[1].ts - w[0].te >= self.opt.min_intron)
+                        .count() as f32;
+                    (genome_bits + (n as f32).log2() + 24.0 * introns) as i32
+                } else if h.anchors <= kn.few_anchors {
+                    1
+                } else {
+                    i32::MIN
+                }
+            };
             // (a hit left with no block has nothing to report or to compare by)
             out.retain(|h| {
                 !h.blocks.is_empty()
-                    && (h.score >= self.opt.min_score || (h.score == top && h.anchors > 3 && h.score > 0))
+                    && (h.score >= self.opt.min_score
+                        || (h.score == top && h.anchors > 3 && h.score >= floor(h)))
             });
-            if out.len() == 1 && out[0].anchors < kn.lone_align {
+            // (a hit aligned only for that check is not held to a score per base: a noisy read
+            // at its own locus scores little per base, and what the check is for, a read that
+            // matches nothing between its anchors, scores nothing at all)
+            if !low && out.len() == 1 && out[0].anchors < kn.lone_align {
                 let covered: u32 = out[0].blocks.iter().map(|b| b.qe - b.qs).sum();
                 if 16 * out[0].score < kn.lone_min_x16 * covered as i32 {
                     out.clear();
                 }
+            }
+            if low {
+                // (the alignment decided whether the hit is reported, no more)
+                if let Some(h) = out.first_mut() {
+                    h.score = chain_score;
+                }
+                sc.scored = false;
             }
             // A spliced read also aligns, unspliced, to a processed pseudogene of its gene, and
             // there it can cover a few more bases: no read ends lost at junctions, and the
