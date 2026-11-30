@@ -562,18 +562,18 @@ pub(crate) fn parse_rules<T: Ord>(s: &[T], mut emit: impl FnMut(usize, usize)) {
 /// Symbols [`parse_spans`] scans, with their vector mask kernels: a block of 64 interior
 /// positions' LMIN/LMAX and run masks in a few vector compares.
 pub(crate) trait Sym: Ord + Copy {
-    /// (core, run) masks of positions `blk..blk + 64`, as the scalar pass computes them.
+    /// (core, run, adjacent change) masks of positions `blk..blk + 64`, as the scalar pass computes them.
     ///
     /// # Safety
     /// The CPU has AVX-512 F/BW, and `s[blk - 1..blk + 67]` is in bounds.
     #[cfg(target_arch = "x86_64")]
-    unsafe fn masks_avx512(s: &[Self], blk: usize) -> (u64, u64);
+    unsafe fn masks_avx512(s: &[Self], blk: usize) -> (u64, u64, u64);
     /// [`Sym::masks_avx512`] with AVX2.
     ///
     /// # Safety
     /// The CPU has AVX2, and `s[blk - 1..blk + 67]` is in bounds.
     #[cfg(target_arch = "x86_64")]
-    unsafe fn masks_avx2(s: &[Self], blk: usize) -> (u64, u64);
+    unsafe fn masks_avx2(s: &[Self], blk: usize) -> (u64, u64, u64);
     /// Whether [`Sym::masks_neon`] has a kernel (else the NEON level scans these symbols in
     /// the scalar loop).
     #[cfg(target_arch = "aarch64")]
@@ -583,19 +583,19 @@ pub(crate) trait Sym: Ord + Copy {
     /// # Safety
     /// [`Sym::NEON`], and `s[blk - 1..blk + 67]` is in bounds.
     #[cfg(target_arch = "aarch64")]
-    unsafe fn masks_neon(s: &[Self], blk: usize) -> (u64, u64);
+    unsafe fn masks_neon(s: &[Self], blk: usize) -> (u64, u64, u64);
 }
 
 impl Sym for u8 {
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    unsafe fn masks_avx512(s: &[u8], blk: usize) -> (u64, u64) {
+    unsafe fn masks_avx512(s: &[u8], blk: usize) -> (u64, u64, u64) {
         // SAFETY: as the caller guarantees.
         unsafe { masks_u8(s, blk) }
     }
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    unsafe fn masks_avx2(s: &[u8], blk: usize) -> (u64, u64) {
+    unsafe fn masks_avx2(s: &[u8], blk: usize) -> (u64, u64, u64) {
         // SAFETY: as the caller guarantees.
         unsafe { masks_u8_avx2(s, blk) }
     }
@@ -603,7 +603,7 @@ impl Sym for u8 {
     const NEON: bool = true;
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
-    unsafe fn masks_neon(s: &[u8], blk: usize) -> (u64, u64) {
+    unsafe fn masks_neon(s: &[u8], blk: usize) -> (u64, u64, u64) {
         // SAFETY: as the caller guarantees (NEON is part of the aarch64 baseline).
         unsafe { masks_u8_neon(s, blk) }
     }
@@ -612,13 +612,13 @@ impl Sym for u8 {
 impl Sym for u64 {
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    unsafe fn masks_avx512(s: &[u64], blk: usize) -> (u64, u64) {
+    unsafe fn masks_avx512(s: &[u64], blk: usize) -> (u64, u64, u64) {
         // SAFETY: as the caller guarantees.
         unsafe { masks_u64(s, blk) }
     }
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    unsafe fn masks_avx2(s: &[u64], blk: usize) -> (u64, u64) {
+    unsafe fn masks_avx2(s: &[u64], blk: usize) -> (u64, u64, u64) {
         // SAFETY: as the caller guarantees.
         unsafe { masks_u64_avx2(s, blk) }
     }
@@ -626,7 +626,7 @@ impl Sym for u64 {
     #[cfg(target_arch = "aarch64")]
     const NEON: bool = false;
     #[cfg(target_arch = "aarch64")]
-    unsafe fn masks_neon(_: &[u64], _: usize) -> (u64, u64) {
+    unsafe fn masks_neon(_: &[u64], _: usize) -> (u64, u64, u64) {
         unreachable!()
     }
 }
@@ -638,7 +638,7 @@ trait Masks {
     /// # Safety
     /// `Self::simd::<T>()`, the CPU has the level's features, and `s[blk - 1..blk + 67]` is in
     /// bounds.
-    unsafe fn masks<T: Sym>(s: &[T], blk: usize) -> (u64, u64);
+    unsafe fn masks<T: Sym>(s: &[T], blk: usize) -> (u64, u64, u64);
 }
 
 struct ScalarMasks;
@@ -653,7 +653,7 @@ impl Masks for Avx2Masks {
         true
     }
     #[inline(always)]
-    unsafe fn masks<T: Sym>(s: &[T], blk: usize) -> (u64, u64) {
+    unsafe fn masks<T: Sym>(s: &[T], blk: usize) -> (u64, u64, u64) {
         // SAFETY: as the caller guarantees.
         unsafe { T::masks_avx2(s, blk) }
     }
@@ -664,7 +664,7 @@ impl Masks for ScalarMasks {
     fn simd<T: Sym>() -> bool {
         false
     }
-    unsafe fn masks<T: Sym>(_: &[T], _: usize) -> (u64, u64) {
+    unsafe fn masks<T: Sym>(_: &[T], _: usize) -> (u64, u64, u64) {
         unreachable!()
     }
 }
@@ -679,7 +679,7 @@ impl Masks for Avx512Masks {
         true
     }
     #[inline(always)]
-    unsafe fn masks<T: Sym>(s: &[T], blk: usize) -> (u64, u64) {
+    unsafe fn masks<T: Sym>(s: &[T], blk: usize) -> (u64, u64, u64) {
         // SAFETY: as the caller guarantees.
         unsafe { T::masks_avx512(s, blk) }
     }
@@ -696,7 +696,7 @@ impl Masks for NeonMasks {
         T::NEON
     }
     #[inline(always)]
-    unsafe fn masks<T: Sym>(s: &[T], blk: usize) -> (u64, u64) {
+    unsafe fn masks<T: Sym>(s: &[T], blk: usize) -> (u64, u64, u64) {
         // SAFETY: as the caller guarantees.
         unsafe { T::masks_neon(s, blk) }
     }
@@ -706,7 +706,7 @@ impl Masks for NeonMasks {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw")]
 #[inline]
-unsafe fn masks_u8(s: &[u8], blk: usize) -> (u64, u64) {
+unsafe fn masks_u8(s: &[u8], blk: usize) -> (u64, u64, u64) {
     use std::arch::x86_64::*;
     // SAFETY: s[blk - 1..blk + 67] is in bounds (caller).
     let ld = |o: usize| unsafe { _mm512_loadu_si512(s.as_ptr().add(blk + o - 1).cast()) };
@@ -717,15 +717,15 @@ unsafe fn masks_u8(s: &[u8], blk: usize) -> (u64, u64) {
         & _mm512_cmpgt_epu8_mask(c, d)
         & _mm512_cmpge_epu8_mask(d, e);
     let run = _mm512_cmpneq_epu8_mask(b, c) & _mm512_cmpeq_epu8_mask(c, d);
-    (lmin | lmax, run)
+    (lmin | lmax, run, !_mm512_cmpeq_epu8_mask(c, d))
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 #[inline]
-unsafe fn masks_u64(s: &[u64], blk: usize) -> (u64, u64) {
+unsafe fn masks_u64(s: &[u64], blk: usize) -> (u64, u64, u64) {
     use std::arch::x86_64::*;
-    let (mut core, mut run) = (0u64, 0u64);
+    let (mut core, mut run, mut changes) = (0u64, 0u64, 0u64);
     for g in 0..8 {
         // SAFETY: s[blk - 1..blk + 67] is in bounds (caller).
         let ld = |o: usize| unsafe { _mm512_loadu_si512(s.as_ptr().add(blk + 8 * g + o - 1).cast()) };
@@ -738,8 +738,9 @@ unsafe fn masks_u64(s: &[u64], blk: usize) -> (u64, u64) {
         let r = _mm512_cmpneq_epu64_mask(b, c) & _mm512_cmpeq_epu64_mask(c, d);
         core |= ((lmin | lmax) as u64) << (8 * g);
         run |= (r as u64) << (8 * g);
+        changes |= (!_mm512_cmpeq_epu64_mask(c, d) as u64) << (8 * g);
     }
-    (core, run)
+    (core, run, changes)
 }
 
 // [`masks_u8`] in two 32-byte halves: unsigned compares are signed ones after flipping the
@@ -747,7 +748,7 @@ unsafe fn masks_u64(s: &[u64], blk: usize) -> (u64, u64) {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn masks_u8_avx2(s: &[u8], blk: usize) -> (u64, u64) {
+unsafe fn masks_u8_avx2(s: &[u8], blk: usize) -> (u64, u64, u64) {
     use std::arch::x86_64::*;
     let bias = _mm256_set1_epi8(i8::MIN);
     let half = |h: usize| {
@@ -768,10 +769,14 @@ unsafe fn masks_u8_avx2(s: &[u8], blk: usize) -> (u64, u64) {
         );
         let run = _mm256_andnot_si256(_mm256_cmpeq_epi8(b, c), _mm256_cmpeq_epi8(c, d));
         let bits = |v| _mm256_movemask_epi8(v) as u32 as u64;
-        (bits(_mm256_or_si256(lmin, lmax)), bits(run))
+        (
+            bits(_mm256_or_si256(lmin, lmax)),
+            bits(run),
+            bits(_mm256_cmpeq_epi8(c, d)),
+        )
     };
-    let ((c0, r0), (c1, r1)) = (half(0), half(1));
-    (c0 | (c1 << 32), r0 | (r1 << 32))
+    let ((c0, r0, e0), (c1, r1, e1)) = (half(0), half(1));
+    (c0 | (c1 << 32), r0 | (r1 << 32), !(e0 | (e1 << 32)))
 }
 
 // [`masks_u64`] in sixteen groups of four 64-bit lanes, unsigned compares as for
@@ -779,10 +784,10 @@ unsafe fn masks_u8_avx2(s: &[u8], blk: usize) -> (u64, u64) {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn masks_u64_avx2(s: &[u64], blk: usize) -> (u64, u64) {
+unsafe fn masks_u64_avx2(s: &[u64], blk: usize) -> (u64, u64, u64) {
     use std::arch::x86_64::*;
     let bias = _mm256_set1_epi64x(i64::MIN);
-    let (mut core, mut run) = (0u64, 0u64);
+    let (mut core, mut run, mut changes) = (0u64, 0u64, 0u64);
     for g in 0..16 {
         // SAFETY: s[blk - 1..blk + 67] is in bounds (caller).
         let ld = |o: usize| unsafe {
@@ -802,8 +807,9 @@ unsafe fn masks_u64_avx2(s: &[u64], blk: usize) -> (u64, u64) {
         let bits = |v| _mm256_movemask_pd(_mm256_castsi256_pd(v)) as u64;
         core |= bits(_mm256_or_si256(lmin, lmax)) << (4 * g);
         run |= bits(r) << (4 * g);
+        changes |= ((!bits(_mm256_cmpeq_epi64(c, d))) & 15) << (4 * g);
     }
-    (core, run)
+    (core, run, changes)
 }
 
 /// [`masks_u8`] in four 16-byte NEON blocks. NEON has no movemask: each compare result
@@ -811,7 +817,7 @@ unsafe fn masks_u64_avx2(s: &[u64], blk: usize) -> (u64, u64) {
 /// rounds of pairwise byte sums pack the 64 lanes into one word, lane i at bit i.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn masks_u8_neon(s: &[u8], blk: usize) -> (u64, u64) {
+unsafe fn masks_u8_neon(s: &[u8], blk: usize) -> (u64, u64, u64) {
     use std::arch::aarch64::*;
     let weights: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
     // SAFETY: 16 bytes.
@@ -836,7 +842,7 @@ unsafe fn masks_u8_neon(s: &[u8], blk: usize) -> (u64, u64) {
         // b != c and c == d.
         run[q] = vbicq_u8(vceqq_u8(c, d), vceqq_u8(b, c));
     }
-    (pack(core), pack(run))
+    (pack(core), pack(run), 0)
 }
 
 /// [`parse_rules`] in two phases per block of 64 positions: a branch-free pass computes which
@@ -892,12 +898,12 @@ fn spans_core<T: Sym, M: Masks>(s: &[T], add: usize, spans: &mut Vec<(usize, usi
     let mut blk = 0;
     while blk < m {
         let end = (blk + 64).min(m);
-        let (mut core, mut run) = (0u64, 0u64);
+        let (mut core, mut run, mut changes) = (0u64, 0u64, 0u64);
         // Whole interior blocks (every position has a symbol on each side) in SIMD.
         let simd = if M::simd::<T>() && blk > 0 && blk + 67 <= n {
             // SAFETY: the CPU has the level's features (the caller's entry point is compiled
             // for them), and s[blk - 1..blk + 67] is in bounds.
-            (core, run) = unsafe { M::masks(s, blk) };
+            (core, run, changes) = unsafe { M::masks(s, blk) };
             true
         } else {
             false
@@ -916,9 +922,14 @@ fn spans_core<T: Sym, M: Masks>(s: &[T], add: usize, spans: &mut Vec<(usize, usi
             let j = bits.trailing_zeros();
             bits &= bits - 1;
             let i = blk + j as usize;
-            let mut hi = i + 3;
-            if (run >> j) & 1 != 0 {
-                // RINT: the run of s[i + 1] must end before the end of `s`.
+            // At a local extremum s[i+1] differs from s[i+2], so the first
+            // change is at bit j itself. For a run it is at the run's end.
+            let after = changes >> j;
+            let hi = if after != 0 {
+                i + after.trailing_zeros() as usize + 3
+            } else if (run >> j) & 1 != 0 {
+                // Without a change in this block (or without a mask), scan
+                // across the boundary. A terminal run has no right flank.
                 let mut t = i + 2;
                 while t < n && s[t - 1] == s[t] {
                     t += 1;
@@ -926,8 +937,10 @@ fn spans_core<T: Sym, M: Masks>(s: &[T], add: usize, spans: &mut Vec<(usize, usi
                 if t == n {
                     continue;
                 }
-                hi = t + 1;
-            }
+                t + 1
+            } else {
+                i + 3
+            };
             out[cnt].write((prev_end.wrapping_sub(1).wrapping_add(add), i + 1 + add));
             cnt += (prev_end < i) as usize;
             out[cnt].write((i + add, hi + add));
@@ -953,7 +966,7 @@ mod tests {
 
     /// The block masks by `level`'s kernel for `T`, called directly (`None` if the level scans
     /// `T` in the scalar loop).
-    fn masks_at<T: Sym>(level: SimdLevel, s: &[T], blk: usize) -> Option<(u64, u64)> {
+    fn masks_at<T: Sym>(level: SimdLevel, s: &[T], blk: usize) -> Option<(u64, u64, u64)> {
         assert!(simd::detected().includes(level) && blk > 0 && blk + 67 <= s.len());
         match level {
             // SAFETY: the CPU supports the level (asserted above), and s[blk - 1..blk + 67] is
@@ -969,14 +982,30 @@ mod tests {
     }
 
     /// The scalar scan's masks of the whole block `blk..blk + 64`.
-    fn masks_scalar<T: Sym>(s: &[T], blk: usize) -> (u64, u64) {
-        let (mut core, mut run) = (0u64, 0u64);
+    fn masks_scalar<T: Sym>(s: &[T], blk: usize, level: SimdLevel) -> (u64, u64, u64) {
+        let (mut core, mut run, mut changes) = (0u64, 0u64, 0u64);
         for i in blk..blk + 64 {
             let (l, a, b, c, r) = (s[i - 1], s[i], s[i + 1], s[i + 2], s[i + 3]);
             core |= ((((a > b) & (b < c)) | ((l <= a) & (a < b) & (b > c) & (c >= r))) as u64) << (i - blk);
+            changes |= ((level != SimdLevel::Neon && b != c) as u64) << (i - blk);
             run |= (((a != b) & (b == c)) as u64) << (i - blk);
         }
-        (core, run)
+        (core, run, changes)
+    }
+
+    #[test]
+    fn runs_ending_across_mask_boundaries() {
+        for end in [126, 127, 128, 129, 130, 191, 200] {
+            let mut bases = vec![1u8; 200];
+            bases[70..end].fill(2);
+            let mut want = Vec::new();
+            parse_rules(&bases, |lo, hi| want.push((lo, hi)));
+            for level in crate::simd::supported() {
+                let mut got = Vec::new();
+                parse_spans(level, &bases, 0, &mut got);
+                assert_eq!(got, want);
+            }
+        }
     }
 
     proptest::proptest! {
@@ -994,10 +1023,10 @@ mod tests {
             let w: Vec<u64> = s.iter().zip(&hi).map(|(&b, &h)| (h & !0xff) | b as u64).collect();
             for level in crate::simd::supported() {
                 if let Some(got) = masks_at(level, &s, blk) {
-                    proptest::prop_assert_eq!(got, masks_scalar(&s, blk), "u8 at {}", level);
+                    proptest::prop_assert_eq!(got, masks_scalar(&s, blk, level), "u8 at {}", level);
                 }
                 if let Some(got) = masks_at(level, &w, blk) {
-                    proptest::prop_assert_eq!(got, masks_scalar(&w, blk), "u64 at {}", level);
+                    proptest::prop_assert_eq!(got, masks_scalar(&w, blk, level), "u64 at {}", level);
                 }
             }
         }
