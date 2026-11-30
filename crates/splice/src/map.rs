@@ -329,6 +329,8 @@ pub(crate) const GAP_OPEN: u16 = 4;
 pub(crate) const GAP_EXT: u16 = 2;
 /// Each read base in a gap also forfeits the match it would have scored.
 pub(crate) const INS_EXT: u16 = GAP_EXT + 2;
+/// Cells of a banded table that is cheap whatever the band (a quarter of a megabyte).
+const SMALL_TABLE: usize = 1 << 17;
 /// Splice-site costs per site: GT and AG are free, a GC left end costs `SEMI` (GC..AG), any
 /// other `NONCANON`. The two ends of an AT..AC intron cost `ATAC` each: sites are priced one
 /// at a time, so a cheap AT or AC would also make GT..AC and AT..AG cheap, which are not
@@ -3686,14 +3688,17 @@ impl Mapper {
                     continue;
                 }
             }
-            if m.abs_diff(n) > 64.max(m / 4) {
-                // lengths too far apart to align in a band: the block scores as unaligned
-                score -= 20;
-                continue;
-            }
             // (a long block of a noisy read drifts: its two ends can agree in length while the
             // middle is tens of bases off the diagonal)
             let band = (8 + m / 16).min(48) + m.abs_diff(n);
+            if m.abs_diff(n) > 64.max(m / 4) && m * (2 * band + 1) > SMALL_TABLE {
+                // lengths too far apart to align in a band of reasonable width: the block
+                // scores as unaligned. (A short block is aligned whatever its lengths, its
+                // table being small: a read with many deletions can be a quarter shorter
+                // than its exon)
+                score -= 20;
+                continue;
+            }
             let (q, t) = (b.qs as usize, b.ts);
             // (only the last cell of the table is used)
             let cost = band_cost(
