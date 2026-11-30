@@ -1016,7 +1016,9 @@ fn window_row32_neon(
                     vaddq_u32(vld1q_u32(pu.as_ptr().add(x)), open_ins),
                 );
                 let f = vminq_u32(f, bigv);
-                let gs = vreinterpretq_u8_u32(vld1q_dup_u32(g.as_ptr().add(x) as *const u32));
+                // (four bases as one word; `g` is bytes, so the read must not assume alignment)
+                let gs =
+                    vreinterpretq_u8_u32(vdupq_n_u32((g.as_ptr().add(x) as *const u32).read_unaligned()));
                 let same = vreinterpretq_u32_u8(vceqq_u8(vqtbl1q_u8(gs, spread), read));
                 let d = vorrq_u32(
                     vaddq_u32(vld1q_u32(pd.as_ptr().add(x)), vbicq_u32(mismatch, same)),
