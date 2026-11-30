@@ -131,6 +131,7 @@ pub struct Scratch {
     pair_seeds: [Vec<L2Seed>; 2],
     pairs_done: [bool; 2],
     hits_sorted: Vec<Anchor>,
+    templates: Vec<Anchor>,
     f: Vec<f32>,
     /// The highest of each eight scores in `f`.
     fmax: Vec<f32>,
@@ -479,6 +480,24 @@ fn sort_hits(hits: &mut Vec<Anchor>, keys: &mut Vec<u64>, sorted: &mut Vec<Ancho
             .enumerate()
             .map(|(i, a)| ((a.t as u64) << 32) | i as u64),
     );
+    sort_positions(keys);
+    sorted.clear();
+    sorted.extend(keys.iter().map(|&k| hits[(k & 0xffff_ffff) as usize]));
+    // hits at one genome position (few): by read position
+    let mut s = 0;
+    for i in 1..=sorted.len() {
+        if i == sorted.len() || sorted[i].t != sorted[s].t {
+            if i - s > 1 {
+                sorted[s..i].sort_unstable_by_key(|a| a.q);
+            }
+            s = i;
+        }
+    }
+    std::mem::swap(hits, sorted);
+}
+
+// The high word is the genomic position. Equal positions retain insertion order.
+fn sort_positions(keys: &mut Vec<u64>) {
     if keys.len() < 512 {
         keys.sort_unstable();
     } else {
@@ -516,19 +535,35 @@ fn sort_hits(hits: &mut Vec<Anchor>, keys: &mut Vec<u64>, sorted: &mut Vec<Ancho
         keys.copy_within(n.., 0);
         keys.truncate(n);
     }
-    sorted.clear();
-    sorted.extend(keys.iter().map(|&k| hits[(k & 0xffff_ffff) as usize]));
-    // hits at one genome position (few): by read position
-    let mut s = 0;
-    for i in 1..=sorted.len() {
-        if i == sorted.len() || sorted[i].t != sorted[s].t {
-            if i - s > 1 {
-                sorted[s..i].sort_unstable_by_key(|a| a.q);
+}
+
+fn loci_by_position(
+    len: usize,
+    position: impl Fn(usize) -> u32,
+    seed: impl Fn(usize) -> (u32, f32),
+    max_intron: u32,
+    single: bool,
+    seen: &mut [u32],
+) -> Vec<(f32, usize, usize)> {
+    let mut loci = Vec::new();
+    let mut start = 0;
+    for i in 1..=len {
+        if i == len || position(i) - position(i - 1) > max_intron {
+            let id = loci.len() as u32 + 1;
+            let mut weight = 0.0;
+            for j in start..i {
+                let (q, w) = seed(j);
+                let mark = &mut seen[q as usize];
+                if *mark != id || single {
+                    *mark = id;
+                    weight += w;
+                }
             }
-            s = i;
+            loci.push((weight, start, i));
+            start = i;
         }
     }
-    std::mem::swap(hits, sorted);
+    loci
 }
 
 /// Banded affine-gap costs of every prefix of `a` against prefixes of `b`.
@@ -1933,7 +1968,7 @@ impl Mapper {
         sc.had_hits = false;
         let mut unseen = 0u32;
         // Level-3 hits of both orientations first: which one the read maps in shows in them.
-        let mut l3_hits: [Vec<Anchor>; 2] = [Vec::new(), Vec::new()];
+        let mut l3_count = [0usize; 2];
         let mut found = [0usize; 2];
         // A read from a repeat family with more copies than the cap on one strand and fewer on
         // the other would keep its seeds only for the strand with fewer, and map there. When
@@ -1945,25 +1980,14 @@ impl Mapper {
             for o in 0..2 {
                 let mut over = 0usize;
                 found[o] = 0;
-                l3_hits[o].clear();
+                l3_count[o] = 0;
                 for s in &sc.l3[o] {
-                    let (pos, len) = ix.occ(s.occ, false);
-                    found[o] += !pos.is_empty() as usize;
-                    if pos.is_empty() || pos.len() > cap {
-                        over += !pos.is_empty() as usize;
-                        continue;
-                    }
-                    let w = (s.ql as u32).min(40) as f32 / (1.0 + (pos.len() as f32).ln());
-                    for (&t, &tl) in pos.iter().zip(len) {
-                        l3_hits[o].push(Anchor {
-                            t,
-                            q: s.q,
-                            ql: s.ql,
-                            tl: tl as u16,
-                            q_in: s.q_in,
-                            q_out: s.q_out,
-                            w,
-                        });
+                    let len = (s.occ.1 - s.occ.0) as usize;
+                    found[o] += (len != 0) as usize;
+                    if len > cap {
+                        over += 1;
+                    } else {
+                        l3_count[o] += len;
                     }
                 }
                 repeat |= found[o] >= 3 && REPEAT_SHARE.1 * over >= REPEAT_SHARE.0 * found[o];
@@ -1976,7 +2000,8 @@ impl Mapper {
         }
         for o in 0..2 {
             sc.hits.clear();
-            sc.hits.append(&mut l3_hits[o]);
+            sc.hit_keys.clear();
+            sc.templates.clear();
             // Pairs of level-2 cores as seeds too, for a noisy read: one with under a quarter of
             // its level-3 cores in the genome in its better orientation (about 7% error or
             // more). They keep the stretches between anchors short. An orientation that the
@@ -1988,56 +2013,99 @@ impl Mapper {
                 && found[best] >= 3
                 && 25 * found[best] >= sc.l3[best].len();
             let beaten = found[1 - o] >= 5 && 4 * found[o] <= found[1 - o];
-            if (pairs || (self.opt.pairs && noisy && !beaten)) && ix.has_pairs() && !self.off(ablation::PAIRS)
-            {
+            let use_pairs = (pairs || (self.opt.pairs && noisy && !beaten))
+                && ix.has_pairs()
+                && !self.off(ablation::PAIRS);
+            if use_pairs {
                 self.pair_seeds(o, sc);
-                for s in &sc.pair_seeds[o] {
-                    let (pos, len) = ix.occ(s.occ, true);
-                    if pos.is_empty() || pos.len() > cap {
-                        continue;
-                    }
-                    let wt = (s.ql as u32).min(40) as f32 / (1.0 + (pos.len() as f32).ln());
-                    for (&t, &tl) in pos.iter().zip(len) {
-                        sc.hits.push(Anchor {
-                            t,
-                            q: s.q,
-                            ql: s.ql,
-                            tl: tl as u16,
-                            q_in: s.q_in,
-                            q_out: s.q_out,
-                            w: wt,
-                        });
-                    }
-                }
             }
-            if sc.hits.is_empty() {
+            let pair_slice = if use_pairs { &sc.pair_seeds[o][..] } else { &[] };
+            let count = l3_count[o]
+                + pair_slice
+                    .iter()
+                    .map(|s| (s.occ.1 - s.occ.0) as usize)
+                    .filter(|&n| n <= cap)
+                    .sum::<usize>();
+            if count == 0 {
                 continue;
             }
             sc.had_hits = true;
-            sort_hits(&mut sc.hits, &mut sc.hit_keys, &mut sc.hits_sorted);
-            // Loci: runs of hits no further apart than the longest intron. A locus weighs what
-            // its hits weigh, each seed of the read counted once: no chain uses a seed twice,
-            // and a stretch with several copies of a repeat would otherwise outweigh the one
-            // copy the read came from.
-            let mut loci: Vec<(f32, usize, usize)> = Vec::new();
-            let mut s = 0;
-            let mut seen = vec![0u32; n + 1];
-            let single = self.off(ablation::REPEATS);
-            for i in 1..=sc.hits.len() {
-                if i == sc.hits.len() || sc.hits[i].t - sc.hits[i - 1].t > self.opt.max_intron {
-                    let id = loci.len() as u32 + 1;
-                    let mut w = 0.0;
-                    for a in &sc.hits[s..i] {
-                        let mark = &mut seen[a.q as usize];
-                        if *mark != id || single {
-                            *mark = id;
-                            w += a.w;
-                        }
+            let compact = count >= 512 && u32::try_from(count).is_ok();
+            for (seeds, paired) in [(&sc.l3[o][..], false), (pair_slice, true)] {
+                for s in seeds {
+                    let (pos, lens) = ix.occ(s.occ, paired);
+                    if pos.is_empty() || pos.len() > cap {
+                        continue;
                     }
-                    loci.push((w, s, i));
-                    s = i;
+                    let mut anchor = Anchor {
+                        t: 0,
+                        q: s.q,
+                        ql: s.ql,
+                        tl: lens[0] as u16,
+                        q_in: s.q_in,
+                        q_out: s.q_out,
+                        w: (s.ql as u32).min(40) as f32 / (1.0 + (pos.len() as f32).ln()),
+                    };
+                    if compact {
+                        // Share all fields except position among occurrences of a seed with the same length.
+                        sc.templates.push(anchor);
+                        for (&t, &tl) in pos.iter().zip(lens) {
+                            if tl as u16 != anchor.tl {
+                                anchor.tl = tl as u16;
+                                sc.templates.push(anchor);
+                            }
+                            sc.hit_keys
+                                .push(((t as u64) << 32) | (sc.templates.len() - 1) as u64);
+                        }
+                    } else {
+                        sc.hits.extend(pos.iter().zip(lens).map(|(&t, &tl)| Anchor {
+                            t,
+                            tl: tl as u16,
+                            ..anchor
+                        }));
+                    }
                 }
             }
+            let mut seen = vec![0u32; n + 1];
+            let single = self.off(ablation::REPEATS);
+            let mut loci = if compact {
+                sort_positions(&mut sc.hit_keys);
+                for group in sc.hit_keys.chunk_by_mut(|a, b| *a >> 32 == *b >> 32) {
+                    if group.len() > 1 {
+                        // Sort equal positions with the original Anchor sort, including its tie order.
+                        sc.hits_sorted.clear();
+                        sc.hits_sorted.extend(group.iter().map(|&k| Anchor {
+                            t: k as u32,
+                            ..sc.templates[k as u32 as usize]
+                        }));
+                        sc.hits_sorted.sort_unstable_by_key(|a| a.q);
+                        for (k, a) in group.iter_mut().zip(&sc.hits_sorted) {
+                            *k = (*k & 0xffff_ffff_0000_0000) | a.t as u64;
+                        }
+                    }
+                }
+                loci_by_position(
+                    count,
+                    |i| (sc.hit_keys[i] >> 32) as u32,
+                    |i| {
+                        let a = &sc.templates[sc.hit_keys[i] as u32 as usize];
+                        (a.q, a.w)
+                    },
+                    self.opt.max_intron,
+                    single,
+                    &mut seen,
+                )
+            } else {
+                sort_hits(&mut sc.hits, &mut sc.hit_keys, &mut sc.hits_sorted);
+                loci_by_position(
+                    count,
+                    |i| sc.hits[i].t,
+                    |i| (sc.hits[i].q, sc.hits[i].w),
+                    self.opt.max_intron,
+                    single,
+                    &mut seen,
+                )
+            };
             let best = loci.iter().map(|l| l.0).fold(0.0, f32::max);
             if trace() {
                 eprintln!(
@@ -2048,8 +2116,15 @@ impl Mapper {
                     self.opt.max_loci
                 );
                 for l in &loci {
-                    let (rid, ts) = ix.locate(sc.hits[l.1].t);
-                    let te = ts + (sc.hits[l.2 - 1].t - sc.hits[l.1].t);
+                    let pos = |i: usize| {
+                        if compact {
+                            (sc.hit_keys[i] >> 32) as u32
+                        } else {
+                            sc.hits[i].t
+                        }
+                    };
+                    let (rid, ts) = ix.locate(pos(l.1));
+                    let te = ts + (pos(l.2 - 1) - pos(l.1));
                     eprintln!(
                         "LOCUS o={o} w={:.1} {} {ts} {te} n={}",
                         l.0,
@@ -2094,6 +2169,17 @@ impl Mapper {
                 loci.truncate(limit);
             }
             loci.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+            if compact {
+                for (_, start, end) in &mut loci {
+                    let keys = &sc.hit_keys[*start..*end];
+                    *start = sc.hits.len();
+                    sc.hits.extend(keys.iter().map(|&k| Anchor {
+                        t: (k >> 32) as u32,
+                        ..sc.templates[k as u32 as usize]
+                    }));
+                    *end = sc.hits.len();
+                }
+            }
             // A locus is a stretch of the genome, and it can hold more than one place the read
             // fits: a gene and a copy of it within an intron's length. One chain per locus
             // would leave the other copy unseen, and the hit unrivalled. So the hits to the
