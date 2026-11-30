@@ -2413,11 +2413,14 @@ impl Mapper {
             }
             // (the least score is for hits on few anchors and for rivals. The best hit, when
             // it rests on more than three anchors, would have been reported had it been alone,
-            // and a rival that scores below it is no reason to drop it)
+            // and a rival that scores below it is no reason to drop it. A hit whose alignment
+            // costs as much as it gains explains nothing of the read, however many anchors it
+            // has: it is a few matched bases and the rest of the read as one insertion)
             let top = out.iter().map(|h| h.score).max().unwrap_or(0);
             // (a hit left with no block has nothing to report or to compare by)
             out.retain(|h| {
-                !h.blocks.is_empty() && (h.score >= self.opt.min_score || (h.score == top && h.anchors > 3))
+                !h.blocks.is_empty()
+                    && (h.score >= self.opt.min_score || (h.score == top && h.anchors > 3 && h.score > 0))
             });
             if out.len() == 1 && out[0].anchors < kn.lone_align {
                 let covered: u32 = out[0].blocks.iter().map(|b| b.qe - b.qs).sum();
