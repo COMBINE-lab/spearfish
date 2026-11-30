@@ -92,9 +92,8 @@ impl Junctions {
             .enumerate()
             .map(|(i, n)| (n.as_str(), i))
             .collect();
+        let mut j = Self::default();
         let mut models: Vec<Model> = Vec::new();
-        // introns listed on their own: sequence, strand of the transcript if given, interval
-        let mut introns: Vec<(usize, Option<bool>, u32, u32)> = Vec::new();
         let mut by_id: HashMap<String, usize> = HashMap::new();
         let mut sum = Summary::default();
         let mut skipped: Vec<String> = Vec::new();
@@ -197,7 +196,14 @@ impl Junctions {
                     _ => None,
                 };
                 sum.intron_records += 1;
-                introns.push((seq, strand, s, e));
+                let off = ix.offsets()[seq];
+                j.by_left.push((off + s, off + e));
+                for minus in [false, true] {
+                    if strand.is_none_or(|m| m == minus) {
+                        j.donors[minus as usize].push(off + s);
+                        j.acceptors[minus as usize].push(off + e);
+                    }
+                }
             } else {
                 sum.format = "bed12";
                 let Some(&seq) = seq_of.get(p[0]) else {
@@ -219,7 +225,7 @@ impl Junctions {
                         starts.len()
                     );
                 }
-                let exons: Vec<(u32, u32)> = sizes
+                let mut exons: Vec<(u32, u32)> = sizes
                     .iter()
                     .zip(&starts)
                     .map(|(&z, &b)| (start + b, start + b + z))
@@ -231,16 +237,13 @@ impl Junctions {
                         ix.seq_len(seq)
                     );
                 }
-                models.push(Model {
-                    seq,
-                    reverse: p[5] == "-",
-                    exons,
-                });
+                j.add_exons(ix.offsets()[seq], p[5] == "-", &mut exons);
+                sum.transcripts += 1;
             }
         }
         sum.skipped_sequences = skipped;
-        sum.transcripts = models.len();
-        let j = Self::build(models, introns, ix);
+        sum.transcripts += models.len();
+        j.finish(models, ix);
         sum.introns = j.len();
         sum.exons = j.exons.len();
         Ok((j, sum))
@@ -248,57 +251,41 @@ impl Junctions {
 
     /// Junctions and exons of transcript models that a caller already holds.
     pub fn from_models(models: impl IntoIterator<Item = Model>, ix: &GenomeIndex) -> Junctions {
-        Self::build(models, Vec::new(), ix)
+        let mut j = Self::default();
+        j.finish(models, ix);
+        j
     }
 
-    fn build(
-        models: impl IntoIterator<Item = Model>,
-        introns: Vec<(usize, Option<bool>, u32, u32)>,
-        ix: &GenomeIndex,
-    ) -> Junctions {
-        let mut j = Junctions::default();
-        for (seq, strand, s, e) in introns {
-            let off = ix.offsets()[seq];
-            j.by_left.push((off + s, off + e));
-            for minus in [false, true] {
-                if strand.is_none_or(|m| m == minus) {
-                    j.donors[minus as usize].push(off + s);
-                    j.acceptors[minus as usize].push(off + e);
-                }
+    fn add_exons(&mut self, off: u32, minus: bool, exons: &mut [(u32, u32)]) {
+        exons.sort_unstable();
+        for (k, &(s, e)) in exons.iter().enumerate() {
+            let (s, e) = (off + s, off + e);
+            self.exons.push((s, e));
+            if k > 0 && s > off + exons[k - 1].1 {
+                let left = off + exons[k - 1].1;
+                self.by_left.push((left, s));
+                // the cost functions take genome sides (left end, right end of the intron),
+                // whichever of them is the donor on the transcript's strand
+                self.donors[minus as usize].push(left);
+                self.acceptors[minus as usize].push(s);
             }
         }
-        for Model {
-            seq,
-            reverse: minus,
-            mut exons,
-        } in models
-        {
-            let off = ix.offsets()[seq];
-            exons.sort_unstable();
-            for (k, &(s, e)) in exons.iter().enumerate() {
-                let (s, e) = (off + s, off + e);
-                j.exons.push((s, e));
-                if k > 0 && s > off + exons[k - 1].1 {
-                    let left = off + exons[k - 1].1;
-                    j.by_left.push((left, s));
-                    // the cost functions take genome sides (left end, right end of the intron),
-                    // whichever of them is the donor on the transcript's strand
-                    j.donors[minus as usize].push(left);
-                    j.acceptors[minus as usize].push(s);
-                }
-            }
+    }
+
+    fn finish(&mut self, models: impl IntoIterator<Item = Model>, ix: &GenomeIndex) {
+        for mut m in models {
+            self.add_exons(ix.offsets()[m.seq], m.reverse, &mut m.exons);
         }
-        for v in j.donors.iter_mut().chain(j.acceptors.iter_mut()) {
+        for v in self.donors.iter_mut().chain(self.acceptors.iter_mut()) {
             v.sort_unstable();
             v.dedup();
         }
-        j.by_left.sort_unstable();
-        j.by_left.dedup();
-        j.by_right = j.by_left.iter().map(|&(l, r)| (r, l)).collect();
-        j.by_right.sort_unstable();
-        j.exons.sort_unstable();
-        j.exons.dedup();
-        j
+        self.by_left.sort_unstable();
+        self.by_left.dedup();
+        self.by_right = self.by_left.iter().map(|&(l, r)| (r, l)).collect();
+        self.by_right.sort_unstable();
+        self.exons.sort_unstable();
+        self.exons.dedup();
     }
 
     pub fn len(&self) -> usize {
