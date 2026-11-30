@@ -75,6 +75,7 @@ struct Raw {
     len: *const [u8],
     l2_labels: *const [u64],
     l2_pos: *const [u32],
+    l2_tiles: *const [u32],
     l2_id: *const [u16],
     p_labels: *const [u64],
     p_dir: *const [u32],
@@ -404,7 +405,41 @@ fn put_table(
 }
 
 /// Sections of a genome index, besides a manifest.
-const SECTIONS: usize = 18;
+const SECTIONS: usize = 19;
+
+// Each entry points at the first level-2 core in or beyond a 64 Ki-base tile.
+// The sentinel also represents all trailing tiles without cores.
+const TILE_SHIFT: u32 = 16;
+
+fn position_tiles(pos: &[u32]) -> Vec<u32> {
+    let last = pos.last().copied().unwrap_or(0) >> TILE_SHIFT;
+    let mut tiles: Vec<u32> = (0..=last)
+        .map(|tile| pos.partition_point(|&p| p < (tile << TILE_SHIFT)) as u32)
+        .collect();
+    tiles.push(pos.len() as u32);
+    tiles
+}
+
+fn position_window(pos: &[u32], tiles: &[u32], start: u32, end: u32) -> std::ops::Range<usize> {
+    let bounds = |p: u32| {
+        let t = (p >> TILE_SHIFT) as usize;
+        if tiles.is_empty() {
+            0..pos.len()
+        } else if t >= tiles.len() - 1 {
+            pos.len()..pos.len()
+        } else {
+            tiles[t] as usize..tiles[t + 1] as usize
+        }
+    };
+    let a = bounds(start);
+    let lo = a.start + pos[a].partition_point(|&p| p < start);
+    // Starts are distinct, so a short interval can narrow the second search further.
+    let b = bounds(end.max(start));
+    let from = b.start.max(lo);
+    let to = b.end.min(lo.saturating_add(end.saturating_sub(start) as usize));
+    let hi = from + pos[from..to].partition_point(|&p| p < end);
+    lo..hi
+}
 
 /// Build the index of `fasta` into `sink`; returns the sequence names and their starts (with
 /// the total length last).
@@ -529,6 +564,7 @@ fn build_into(
     } = g;
     sink.put("g_seq", words)?;
     sink.put("g2_labels", l2_labels)?;
+    sink.put("g2_tiles", position_tiles(&l2_pos))?;
     sink.put("g2_pos", l2_pos)?;
     sink.put("g2_id", l2_id)?;
     pairs.par_sort_unstable();
@@ -634,7 +670,14 @@ impl GenomeIndex {
             None if self.store.has("g_manifest") => w.add::<u8>("g_manifest", self.store.get("g_manifest")?),
             None => {}
         }
-        let optional = ["gp_labels", "gp_dir", "gp_occ_off", "gp_pos", "gp_len"];
+        let optional = [
+            "gp_labels",
+            "gp_dir",
+            "gp_occ_off",
+            "gp_pos",
+            "gp_len",
+            "g2_tiles",
+        ];
         for name in optional.iter().copied().filter(|n| self.store.has(n)) {
             w.add::<u8>(name, self.store.get(name)?);
         }
@@ -665,6 +708,20 @@ impl GenomeIndex {
             .lines()
             .map(str::to_string)
             .collect();
+        let l2_pos: &[u32] = store.get("g2_pos")?;
+        let l2_tiles: &[u32] = if store.has("g2_tiles") {
+            let offsets: &[u32] = store.get("g2_tiles")?;
+            ensure!(
+                offsets.len() >= 2
+                    && offsets[0] == 0
+                    && offsets.last().copied() == Some(l2_pos.len() as u32)
+                    && offsets.is_sorted(),
+                "invalid level-2 tile offsets"
+            );
+            offsets
+        } else {
+            &[]
+        };
         let n = Raw {
             seq: store.get("g_seq")?,
             n_runs: store.get("g_n_runs")?,
@@ -675,7 +732,8 @@ impl GenomeIndex {
             pos: store.get("g3_pos")?,
             len: store.get("g3_len")?,
             l2_labels: store.get("g2_labels")?,
-            l2_pos: store.get("g2_pos")?,
+            l2_pos,
+            l2_tiles,
             l2_id: store.get("g2_id")?,
             p_labels: if store.has("gp_labels") {
                 store.get("gp_labels")?
@@ -1007,12 +1065,9 @@ impl GenomeIndex {
     /// Level-2 cores that start in `[start, end)`: their starts and label ids.
     pub fn l2_window(&self, start: u32, end: u32) -> (&[u32], &[u16]) {
         // SAFETY: see `Raw`.
-        let (pos, id) = unsafe { (&*self.n.l2_pos, &*self.n.l2_id) };
-        let lo = pos.partition_point(|&p| p < start);
-        // (cores start at different bases, so at most `end - start` of them start in the range)
-        let most = (lo + (end.saturating_sub(start)) as usize).min(pos.len());
-        let hi = lo + pos[lo..most].partition_point(|&p| p < end);
-        (&pos[lo..hi], &id[lo..hi])
+        let (pos, ids, tiles) = unsafe { (&*self.n.l2_pos, &*self.n.l2_id, &*self.n.l2_tiles) };
+        let range = position_window(pos, tiles, start, end);
+        (&pos[range.clone()], &ids[range])
     }
 
     /// Section sizes in bytes, for reports.
@@ -1031,6 +1086,35 @@ fn prefetch<T>(p: *const T) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tile_windows_match_full_search() {
+        let positions = [0, 17, 65535, 65536, 65538, 262145, u32::MAX - 1];
+        for pos in [&positions[..], &positions[..6], &positions[..0]] {
+            for tiles in [position_tiles(pos), Vec::new()] {
+                let points = [
+                    0,
+                    1,
+                    17,
+                    65535,
+                    65536,
+                    65537,
+                    65538,
+                    131072,
+                    262145,
+                    u32::MAX - 1,
+                    u32::MAX,
+                ];
+                for start in points {
+                    for end in points {
+                        let lo = pos.partition_point(|&p| p < start);
+                        let hi = pos.partition_point(|&p| p < end.max(start));
+                        assert_eq!(position_window(pos, &tiles, start, end), lo..hi);
+                    }
+                }
+            }
+        }
+    }
 
     /// A FASTA text of three sequences with runs of N at the places that matter: across the
     /// end of a sequence, across the pieces packed in parallel, and at both ends.
