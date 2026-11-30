@@ -155,6 +155,7 @@ pub struct Scratch {
     scored: bool,
     /// Marks the level-2 label ids wanted by the rescue under way (indexed by id).
     want: Vec<u32>,
+    want_bits: Vec<u64>,
     /// Short-word search of a gap: per word, the last read offset with it (plus one); per
     /// read offset, the one before with the same word (plus one); the matches found.
     kfirst: Vec<u16>,
@@ -4546,20 +4547,23 @@ impl Mapper {
             return hits;
         }
         if sc.want.is_empty() {
-            sc.want.resize(1 << 16, u32::MAX);
+            sc.want.resize(1 << 16, 0);
+            sc.want_bits.resize(1 << 10, 0);
         }
         // want[id] = index of the first read seed with that id (others are found by scanning on)
         for (k, s) in seeds[lo..hi].iter().enumerate().rev() {
-            sc.want[s.id as usize] = (lo + k) as u32;
+            let id = s.id as usize;
+            sc.want[id] = (lo + k) as u32;
+            sc.want_bits[id >> 6] |= 1 << (id & 63);
         }
         for (k, &id) in ids.iter().enumerate() {
-            let first = sc.want[id as usize];
-            if first != u32::MAX {
-                at(k, first as usize);
+            let id = id as usize;
+            if sc.want_bits[id >> 6] & (1 << (id & 63)) != 0 {
+                at(k, sc.want[id] as usize);
             }
         }
         for s in &seeds[lo..hi] {
-            sc.want[s.id as usize] = u32::MAX;
+            sc.want_bits[s.id as usize >> 6] = 0;
         }
         hits
     }
