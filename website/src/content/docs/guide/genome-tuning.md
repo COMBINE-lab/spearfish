@@ -1,5 +1,5 @@
 ---
-title: Tuning the spliced mapper
+title: Tuning the thresholds
 description: The settings of spearfish map-spliced that a user can change, what each one does, when to change it, and which constants stay fixed.
 ---
 
@@ -25,8 +25,8 @@ with changed settings says so.
 :::caution
 The defaults were fitted together. The mapping-quality model in particular was fitted to
 alignments made with the default settings, so after a change to the costs or to the hit
-filter a mapping quality no longer means exactly what the [genome guide](/spearfish/guide/genome/)
-says. Check a changed setting on reads whose origin you know before relying on it.
+filter a mapping quality no longer means exactly what
+[Output format](/spearfish/guide/genome-output/#mapping-quality) says. Check a changed setting on reads whose origin you know before relying on it.
 :::
 
 ## Units

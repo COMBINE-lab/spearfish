@@ -3,6 +3,9 @@ title: Quantification
 description: Estimate transcript abundances from spearfish's mappings with oarfish.
 ---
 
+This page is the transcriptome route. For transcript abundances from spliced genome
+alignments, see [Quantification from genome alignments](/spearfish/guide/genome-quantification/).
+
 spearfish reports scored transcript sets; an EM turns them into abundances.
 [oarfish](https://github.com/COMBINE-lab/oarfish) does this, with coverage and positional models.
 It needs a build with spearfish support, which oarfish 0.11.0 and newer have (`conda install -c bioconda

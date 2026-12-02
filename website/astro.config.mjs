@@ -17,7 +17,7 @@ export default defineConfig({
     starlight({
       title: 'spearfish',
       description:
-        'spearfish: fast long-read transcriptome mapping by delta mapping. Every compatible isoform, scored, with each piece of evidence computed once.',
+        'spearfish: fast mapping of long RNA-seq reads, unspliced to a transcriptome (delta mapping) or spliced to a genome.',
       logo: {
         light: './src/assets/spearfish-logo.svg',
         dark: './src/assets/spearfish-logo-dark.svg',
@@ -39,20 +39,35 @@ export default defineConfig({
           items: [
             { label: 'Introduction', slug: 'getting-started/introduction' },
             { label: 'Installation', slug: 'getting-started/installation' },
-            { label: 'Quick start', slug: 'getting-started/quick-start' },
+            { label: 'Choosing a mode', slug: 'getting-started/modes' },
           ],
         },
         {
-          label: 'Guide',
+          label: 'Transcriptome mapping (unspliced)',
           items: [
+            { label: 'Quick start', slug: 'getting-started/quick-start' },
             { label: 'Building an index', slug: 'guide/indexing' },
             { label: 'Mapping reads', slug: 'guide/mapping' },
-            { label: 'Spliced mapping to a genome', slug: 'guide/genome' },
-            { label: 'Tuning the spliced mapper', slug: 'guide/genome-tuning' },
             { label: 'Output format', slug: 'guide/output' },
             { label: 'Quantification', slug: 'guide/quantification' },
-            { label: 'Using the library', slug: 'guide/library' },
           ],
+        },
+        {
+          label: 'Genome mapping (spliced)',
+          items: [
+            { label: 'Overview', slug: 'guide/genome' },
+            { label: 'Quick start', slug: 'guide/genome-quick-start' },
+            { label: 'Building a genome index', slug: 'guide/genome-indexing' },
+            { label: 'Mapping reads', slug: 'guide/genome-mapping' },
+            { label: 'Output format', slug: 'guide/genome-output' },
+            { label: 'Options reference', slug: 'guide/genome-options' },
+            { label: 'Tuning the thresholds', slug: 'guide/genome-tuning' },
+            { label: 'Quantification', slug: 'guide/genome-quantification' },
+          ],
+        },
+        {
+          label: 'Library and Python',
+          items: [{ label: 'Using the library', slug: 'guide/library' }],
         },
         {
           label: 'How it works',
@@ -60,6 +75,7 @@ export default defineConfig({
             { label: 'Delta mapping', slug: 'concepts/delta-mapping' },
             { label: 'Mapping and quantification scores', slug: 'concepts/scores' },
             { label: 'Inside spearfish', slug: 'concepts/inside' },
+            { label: 'Spliced mapping', slug: 'concepts/spliced-mapping' },
           ],
         },
         {

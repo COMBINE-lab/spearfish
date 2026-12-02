@@ -7,6 +7,9 @@ description: Map long reads with spearfish map, choose the preset for your read 
 spearfish map transcripts.sfi reads.fastq.gz --preset ont -t 16 -o reads.tsv
 ```
 
+`spearfish map` maps reads, unspliced, to a transcriptome index. To map to a genome with
+introns, use `spearfish map-spliced` ([Mapping reads to a genome](/spearfish/guide/genome-mapping/)).
+
 Reads can be FASTA or FASTQ, plain or compressed (gzip, bzip2, zstd); `-` reads standard
 input. Direct RNA reads that spell uracil as `U` are handled directly.
 

@@ -1,11 +1,14 @@
 ---
 title: Using the library
-description: Build an index, set up a mapper and map reads from Rust.
+description: Build an index, set up a mapper and map reads from Rust or Python, in either mode.
 ---
 
-The `spearfish` crate is the library behind the command line (`spearfish = "0.2"` in
-`Cargo.toml`). Its default features read FASTA/FASTQ (`fasta`) and write RAD files (`rad`); an
-embedding that needs neither, such as oarfish's, can turn them off.
+The `spearfish` crate is the library behind the command line (`spearfish = "0.4"` in
+`Cargo.toml`). Its default features read FASTA/FASTQ (`fasta`), write RAD files (`rad`) and
+include spliced mapping to a genome (`genome`); an embedding can turn off the ones it does
+not need. Both modes are also in the [Python package](#python).
+
+## Mapping to a transcriptome
 
 ```rust
 use std::sync::Arc;
@@ -70,4 +73,78 @@ for hit in &read.hits {
   }
   ```
 
-The API documentation is `cargo doc -p spearfish --open`.
+## Spliced mapping to a genome
+
+The `genome` module (feature `genome`, on by default) is what `spearfish map-spliced` runs.
+
+```rust
+use spearfish::{Preset, genome::{GenomeIndex, SpliceOptions, SplicedMapper}};
+
+// Open an index written by `spearfish index --genome` (or build one with
+// `GenomeIndex::build_from_fasta` / `build_to_file`).
+let mut index = GenomeIndex::open("genome.sfg".as_ref())?;
+index.load_annotation("annotation.gtf".as_ref())?;      // optional
+
+// A preset, and the settings to change from it.
+let mut opts = SpliceOptions::preset(Preset::Ont);      // Preset::Drna for direct RNA
+opts.max_hits = 5;                                      // the primary and four secondaries
+let mapper = SplicedMapper::new(index, &opts);
+
+let read = mapper.map(b"ACGT...");
+if let Some(best) = read.alignments.first() {
+    let name = mapper.index().seq_name(best.seq);
+    println!("{name}:{}-{} mapq {}", best.target_start, best.target_end, best.mapq);
+    for exon in best.blocks() {
+        println!("  exon {}-{}", exon.target_start, exon.target_end);
+    }
+}
+```
+
+- `GenomeIndex` holds the genome index and, once loaded, the annotation: known transcripts
+  belong to the index object, not to the file, so one index file serves any annotation.
+  `load_annotation` reads GTF, GFF3, BED12 or a BED list of introns.
+- `SpliceOptions` has one field per setting of `map-spliced`, under the option's name with
+  underscores ([Options reference](/spearfish/guide/genome-options/#the-same-settings-in-the-library-and-in-python)).
+  `SpliceOptions::preset` gives a preset's values and `SpliceOptions::builder()` builds from
+  the defaults.
+- `SplicedMapper` is `Send + Sync`: share one across threads.
+- `SplicedRead::alignments` is best first. A `SplicedAlignment` has the sequence (`seq`, an
+  index into the genome's sequences), the spans on the genome and on the read (0-based,
+  half-open), `reverse`, `transcript_strand`, `mapq`, `score`, `primary`, and `blocks()`,
+  `introns()`, `spliced()` and `cigar(read_len)`.
+- `genome::map_file` maps a FASTA/FASTQ file on several threads and writes PAF, SAM and/or
+  BAM as the command does; `genome::output` has the record writers for callers that map
+  reads themselves.
+
+## Python
+
+The `spearfish` package on PyPI (`pip install spearfish`) wraps the same library.
+
+```python
+import spearfish
+
+# Transcriptome
+index = spearfish.Index.load("transcripts.sfi")
+mapper = spearfish.Mapper(index, "ont")                 # "ont", "drna" or "hifi"
+for hit in mapper.map(seq).hits:
+    ...
+
+# Genome
+genome = spearfish.GenomeIndex.load("genome.sfg", annotation="genes.gtf")   # annotation optional
+smapper = spearfish.SplicedMapper(genome, "ont-cdna", threads=16, secondary=4)
+read = smapper.map(seq, name="read1")
+if read.is_mapped:
+    a = read.best
+    a.sequence, a.start, a.end, a.strand, a.mapq        # locus, 0-based and half-open
+    a.exons, a.introns, a.transcript_strand, a.cigar
+counts = smapper.map_file("reads.fq.gz", bam="reads.bam")   # read, mapped and written in Rust
+```
+
+Settings are keywords, under the names of the command-line options with underscores;
+`spearfish.SETTINGS` and `spearfish.SPLICE_SETTINGS` list them. The package's
+[README](https://github.com/COMBINE-lab/spearfish/tree/main/crates/py-spearfish) has the
+full interface.
+
+## API documentation
+
+`cargo doc -p spearfish --open`, or [docs.rs/spearfish](https://docs.rs/spearfish).

@@ -1,9 +1,9 @@
 ---
 title: spearfish
-description: Fast long-read transcriptome mapping by delta mapping. Every compatible isoform, scored, with each piece of evidence computed once.
+description: Fast mapping of long RNA-seq reads, unspliced to a transcriptome or spliced to a genome.
 template: splash
 hero:
-  tagline: Fast long-read transcriptome mapping. Every isoform a read is compatible with, scored, with each piece of evidence computed once instead of once per isoform.
+  tagline: Fast mapping of long RNA-seq reads. To a transcriptome, every compatible isoform with its score. To a genome, spliced, with or without an annotation.
   image:
     light: ../../assets/spearfish-logo.svg
     dark: ../../assets/spearfish-logo-dark.svg
@@ -22,37 +22,81 @@ hero:
       variant: minimal
 ---
 
-import { Card, CardGrid } from '@astrojs/starlight/components';
+import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
 
 :::caution[Early development]
 spearfish is research software under active development. Command-line options and the output
 format may still change between versions.
 :::
 
-## What spearfish does
+## Two ways to map
+
+spearfish maps long RNA-seq reads (ONT cDNA, ONT direct RNA, PacBio HiFi) in one of two modes.
+Each has its own index and its own command, and its own section in the sidebar.
+
+<CardGrid>
+  <LinkCard
+    title="To a transcriptome (unspliced)"
+    description="spearfish index + spearfish map. Every annotated transcript a read is compatible with, scored. The direct route to transcript quantification."
+    href="/spearfish/getting-started/quick-start/"
+  />
+  <LinkCard
+    title="To a genome (spliced)"
+    description="spearfish index --genome + spearfish map-spliced. Alignments with introns, as PAF, SAM or BAM; an annotation is optional. For transcript discovery and tools that work in genome coordinates."
+    href="/spearfish/guide/genome-quick-start/"
+  />
+</CardGrid>
+
+Not sure which one you need? See [Choosing a mode](/spearfish/getting-started/modes/).
+
+## To a transcriptome
 
 The isoforms of a gene are built from a shared pool of exons, so a long read is usually
 compatible with many transcripts at once. Mappers designed for genomes treat each transcript as
 a separate target and repeat the same seeding, chaining and alignment for every isoform that
 contains an exon. spearfish does that work once per distinct piece of sequence, and reports, for
 each read, every compatible transcript with its position and its score relative to the best.
-We call this [delta mapping](concepts/delta-mapping/).
+We call this [delta mapping](/spearfish/concepts/delta-mapping/).
 
 <CardGrid stagger>
-  <Card title="Built for long reads" icon="seti:pipeline">
-    Presets for ONT cDNA, ONT direct RNA and PacBio HiFi. Seeds from locally consistent parsing
-    survive the errors of long reads, and read ends are clipped where adapters hang off them.
-  </Card>
   <Card title="Delta mapping" icon="seti:graphql">
     Each candidate transcript gets an exact chain score and, for near-ties, base-level score
     differences computed only where the candidates differ.
   </Card>
-  <Card title="Fast and small" icon="rocket">
-    Tens of times faster than minimap2 on the transcriptome, in a few GB of memory. The index
-    for all of GENCODE builds in seconds.
-  </Card>
   <Card title="Made for quantification" icon="seti:db">
     The scored transcript sets are what an EM needs: oarfish quantifies spearfish's RAD output,
     or uses spearfish as its mapping front end.
+  </Card>
+</CardGrid>
+
+## To a genome
+
+A tool that reads a spliced alignment uses the locus, the strand and the coordinates of the
+exon blocks. spearfish computes those from sparse seeds and from the few read bases beside
+each junction, and aligns no base across an intron. A base-level alignment inside the exons
+is there when you ask for it. [Spliced mapping](/spearfish/concepts/spliced-mapping/)
+explains the method.
+
+<CardGrid stagger>
+  <Card title="Annotation optional" icon="seti:pipeline">
+    Known transcripts are given when mapping, not when indexing. Their splice sites are
+    preferred where a read fits them, and junctions outside them are still found.
+  </Card>
+  <Card title="PAF, SAM and BAM" icon="document">
+    Introns as `N` in the CIGAR, a transcript-strand tag, mapping qualities, and secondary
+    alignments on request, for transcript assemblers and genome-based quantifiers.
+  </Card>
+</CardGrid>
+
+## Both modes
+
+<CardGrid stagger>
+  <Card title="Built for long reads" icon="rocket">
+    Presets for ONT cDNA, ONT direct RNA and PacBio HiFi. Seeds from locally consistent parsing
+    survive the errors of long reads.
+  </Card>
+  <Card title="One binary, a library and a Python package" icon="laptop">
+    The same code is the `spearfish` command, the `spearfish` Rust crate and the `spearfish`
+    package on PyPI.
   </Card>
 </CardGrid>

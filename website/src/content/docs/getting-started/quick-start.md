@@ -1,7 +1,11 @@
 ---
-title: Quick start
+title: Quick start (transcriptome)
 description: Index a transcriptome, map reads and quantify, on the toy example and on real data.
 ---
+
+This page maps reads to a transcriptome. To map them, spliced, to a genome, see the
+[genome quick start](/spearfish/guide/genome-quick-start/);
+[Choosing a mode](/spearfish/getting-started/modes/) says which fits your task.
 
 ## On the toy example
 

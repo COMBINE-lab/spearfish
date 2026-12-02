@@ -196,7 +196,7 @@ are `secondary` (secondary alignments per read), `base_level` (`"blocks"`, `"edi
 `"affine"`) and `max_intron`; `spearfish.SPLICE_SETTINGS` names them all, and `mapper.options`
 shows the values in use. The thresholds of the method are settings too, under the names of the
 `map-spliced` options (`noncanonical_cost=15`, `short_introns="never"`, `max_chains=20`); the
-guide page "Tuning the spliced mapper" explains them. `map_file` writes any of
+guide page "Tuning the thresholds" explains them. `map_file` writes any of
 `paf=`, `sam=` and `bam=`; SAM and BAM carry base qualities and unmapped reads unless
 `qualities=False` or `unmapped=False`.
 

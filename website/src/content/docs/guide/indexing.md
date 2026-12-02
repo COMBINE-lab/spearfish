@@ -7,7 +7,8 @@ description: Index a transcriptome with spearfish index.
 spearfish index transcripts.fa.gz -o transcripts.sfi -t 16
 ```
 
-The input is a transcript FASTA, plain or compressed.
+The input is a transcript FASTA, plain or compressed. For a genome, add `--genome`: see
+[Building a genome index](/spearfish/guide/genome-indexing/).
 
 ## Gene membership
 
