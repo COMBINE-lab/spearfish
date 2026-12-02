@@ -77,11 +77,11 @@ pub enum BaseLevelArg {
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
 pub enum PresetArg {
-    /// ONT cDNA, PCR or direct (reads in both orientations). `ont` is also accepted.
+    /// ONT cDNA, PCR or direct (reads in both orientations) [alias: ont].
     #[default]
     #[value(name = "ont-cdna", alias = "ont")]
     Ont,
-    /// ONT direct RNA (reads are the transcripts' sense strand). `drna` is also accepted.
+    /// ONT direct RNA (reads are the transcripts' sense strand) [alias: drna].
     #[value(name = "ont-drna", alias = "drna")]
     Drna,
     /// PacBio HiFi, Kinnex and Iso-Seq (mapped as ont-cdna).
@@ -134,7 +134,8 @@ pub struct Args {
     /// Take every allocation from the general allocator.
     #[arg(long, overrides_with = "bump_alloc", hide_short_help = true, help_heading = IO)]
     no_bump_alloc: bool,
-    /// Read type.
+    /// Read type (`ont` and `drna`, the names `spearfish map` shows, are accepted for
+    /// `ont-cdna` and `ont-drna`).
     #[arg(long, value_enum, default_value = "ont-cdna", help_heading = HEADING)]
     preset: PresetArg,
     #[command(flatten)]

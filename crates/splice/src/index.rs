@@ -850,7 +850,7 @@ impl GenomeIndex {
         while out.len() < n {
             let w = self.word(start + out.len() as u32).to_le_bytes();
             let mut quads = [0u8; 32];
-            for (q, &b) in quads.chunks_exact_mut(4).zip(&w) {
+            for (q, &b) in quads.as_chunks_mut::<4>().0.iter_mut().zip(&w) {
                 q.copy_from_slice(&QUADS[b as usize]);
             }
             out.extend_from_slice(&quads);

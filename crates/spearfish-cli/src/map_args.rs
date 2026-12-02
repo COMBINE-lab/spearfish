@@ -10,19 +10,20 @@ use spearfish::{ChainerKind, MapSettings, Preset, RescueWindow, Strands};
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
 pub enum PresetArg {
-    /// ONT cDNA (both orientations, minimap2 map-ont scores). `ont-cdna` is also accepted.
+    /// ONT cDNA (both orientations, minimap2 map-ont scores) [alias: ont-cdna].
     #[default]
     #[value(alias = "ont-cdna")]
     Ont,
-    /// ONT direct RNA (sense orientation only). `ont-drna` is also accepted.
+    /// ONT direct RNA (sense orientation only) [alias: ont-drna].
     #[value(alias = "ont-drna")]
     Drna,
     /// PacBio HiFi (minimap2 map-hifi scores; the poly(A)-tailed orientation first).
     Hifi,
-    /// ONT cDNA as 0.1.0 mapped it: faster, less accurate, reports every read with a chain.
+    /// ONT cDNA as 0.1.0 mapped it: faster, less accurate, reports every read with a chain
+    /// [alias: ont-cdna-fast].
     #[value(alias = "ont-cdna-fast")]
     OntFast,
-    /// ONT direct RNA as 0.1.0 mapped it.
+    /// ONT direct RNA as 0.1.0 mapped it [alias: ont-drna-fast].
     #[value(alias = "ont-drna-fast")]
     DrnaFast,
     /// PacBio HiFi as 0.1.0 mapped it.
@@ -86,7 +87,8 @@ macro_rules! onoff {
 
 #[derive(Args, Debug, Default)]
 pub struct MapArgs {
-    /// Read type; sets the defaults of every other setting.
+    /// Read type; sets the defaults of every other setting (`ont-cdna` and `ont-drna`, the
+    /// names `spearfish map-spliced` shows, are accepted for `ont` and `drna`).
     #[arg(long, value_enum, default_value = "ont", help_heading = "Settings")]
     pub preset: PresetArg,
     /// Read orientations to map [default: drna fwd, others both]. For reads already oriented

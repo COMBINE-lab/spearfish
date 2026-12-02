@@ -462,8 +462,8 @@ fn row_gap_fours(hr: &mut [u64]) {
     let mut a = open_del + len as u64 * del_ext - del_ext;
     let mut back = len as u64 * del_ext;
     let mut carry = BIGP + back;
-    let mut fours = hr.chunks_exact_mut(4);
-    for c in &mut fours {
+    let (fours, rest) = hr.as_chunks_mut::<4>();
+    for c in fours {
         let p0 = c[0] + a;
         let p1 = (c[1] + (a - del_ext)).min(p0);
         let p2 = (c[2] + (a - 2 * del_ext)).min(p1);
@@ -478,7 +478,7 @@ fn row_gap_fours(hr: &mut [u64]) {
     }
     // the cells left over, one by one as in `row_gap`
     let mut left = carry - back;
-    for c in fours.into_remainder() {
+    for c in rest {
         let open = *c + open_del;
         *c = (*c).min(left);
         left = (left + del_ext).min(open);

@@ -2069,20 +2069,14 @@ impl Mapper {
         }
         // Every level-3 core is looked up once per read, all of them a step at a time (see
         // `GenomeIndex::prefetch_dir`); the passes over the read share the result.
-        for o in 0..2 {
-            for s in &sc.l3[o] {
-                ix.prefetch_dir(s.label, false);
-            }
+        for s in sc.l3.iter().flatten() {
+            ix.prefetch_dir(s.label, false);
         }
-        for o in 0..2 {
-            for s in &sc.l3[o] {
-                ix.prefetch_bucket(s.label, false);
-            }
+        for s in sc.l3.iter().flatten() {
+            ix.prefetch_bucket(s.label, false);
         }
-        for o in 0..2 {
-            for s in sc.l3[o].iter_mut() {
-                s.occ = ix.occ_range(s.label, false);
-            }
+        for s in sc.l3.iter_mut().flatten() {
+            s.occ = ix.occ_range(s.label, false);
         }
         sc.pair_seeds[0].clear();
         sc.pair_seeds[1].clear();
