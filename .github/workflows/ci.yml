@@ -90,12 +90,13 @@ jobs:
       - run: cargo run --locked --release -q -p spearfish-cli -- doctor
 
   # The Python bindings (crates/py-spearfish): build the wheel and run its tests, on the oldest
-  # and the newest CPython the wheel serves.
+  # and the newest CPython the wheel serves. (ubuntu-24.04 by name: setup-python has no
+  # CPython 3.9 for the image ubuntu-latest now names.)
   python:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15]
+        os: [ubuntu-24.04, macos-15]
         python: ["3.9", "3.13"]
     runs-on: ${{ matrix.os }}
     defaults:
@@ -150,5 +151,5 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89
+      - uses: dtolnay/rust-toolchain@1.91
       - run: cargo check --locked --workspace --all-targets

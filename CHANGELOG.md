@@ -1,5 +1,164 @@
 # Changelog
 
+## 0.4.0
+
+- **Spliced mapping to a genome.** `spearfish index --genome genome.fa -o genome.sfg` builds a
+  genome index, and the new command `spearfish map-spliced` maps reads to it with introns.
+  Output is PAF (`--paf`, the default on stdout), SAM (`--sam`) and/or BAM (`--bam`,
+  `--bam-level`), with introns as `N`. By default an alignment is its exon blocks;
+  `--base-level edits|affine` aligns each block base by base. Known transcripts are optional
+  and are given when mapping (`-a`/`--annotation`: GTF, GFF3 or BED12, plain or compressed);
+  the index stores none. `--secondary N`, `--max-intron` and `--preset ont-cdna|ont-drna|hifi` apply.
+  SAM and BAM carry base qualities for FASTQ reads and a record for each unmapped read
+  (`--no-qualities` and `--no-unmapped` leave them out).
+  `map` and `map-spliced` each refuse the other's kind of index and name the command to use.
+  `inspect` and `doctor --index` report on genome indexes, and every run writes a run record
+  (`kind: spearfish-genome-map-run`).
+- **Library:** the new `genome` module (feature `genome`, on by default): `GenomeIndex`
+  (`open`, `build_from_fasta`, `build_to_file`, `load_annotation`, `set_annotation`),
+  `SpliceOptions`, `SplicedMapper` (`Send + Sync`), `SplicedRead`, `SplicedAlignment` (exon
+  blocks, introns, CIGAR, mapping quality) and `genome::output` (PAF, SAM, BAM records and
+  BGZF blocks), and `genome::map_file`, which maps a FASTA/FASTQ file to PAF, SAM and/or BAM
+  on several threads as the command does. `spearfish::index_kind` tells a genome index from a transcriptome index, and
+  `Index::open` on a genome index says so. New crate `spearfish-splice` holds the
+  implementation; depend on `spearfish`, whose interface is the supported one.
+- **Python:** `GenomeIndex` (`load`, `build`, optional `annotation=`), `SplicedMapper` (settings
+  by keyword, listed in `SPLICE_SETTINGS`; `map`,
+  `map_batch`, and `map_file` straight to PAF, SAM or BAM), `SplicedRead` and
+  `SplicedAlignment` (exons, introns, strand, mapping quality, CIGAR).
+- **Short introns.** `map-spliced` reported every skip under 60 bases as a deletion, which is
+  right for human and mouse reads and wrong for genomes with short introns such as
+  *Drosophila*. A skip of 40 to 59 bases is now reported as an intron when it is a known intron,
+  or when it has GT or GC at one end and AG at the other. With an annotation, the second case
+  applies only if at least 1% of the annotated introns are under 60 bases, so a genome whose
+  annotation has next to none keeps such skips as deletions.
+- **Reads from repeats.** `map-spliced` leaves out seeds with more than `--seed-cap` copies in
+  the genome. A read from a repeat family with more copies than that on one strand lost its
+  seeds there and was placed at a copy on the other strand. A read with a third or more of its
+  seeds over the cap is now mapped with a cap of 256. A candidate region is weighed by the
+  read's seeds that hit it, each counted once, so a region with several copies of a repeat no
+  longer outweighs the single copy the read came from. Regions are followed up when they weigh
+  at least 0.4 of the best one (it was a quarter), which saves time on reads with many weak
+  regions.
+- **Known micro-exons.** With an annotation, a known exon of a few bases next to an exon
+  that was found by its seeds could be written as an insertion, because the known exons were
+  tried on their own only when the seeds explained nothing. They are now tried as well when
+  the answer from the seeds is still a poor fit.
+- **Read ends with a poly(A) tail.** A short last exon followed by a poly(A) tail could be
+  left out. The search past a read's outermost seed is chosen by how many bases are
+  unexplained, and the tail was counted among them, so a few exon bases before a tail looked
+  too long, or too uniform, to be searched. The search now measures the end up to where the
+  tail begins. The tail itself stays unaligned.
+- **Mapping quality.** The quality of a hit with a rival was 60 times the share of the best
+  score by which the second fell short, which gave single digits to hits that are nearly
+  always right, and downstream tools that filter on quality dropped those reads. It is now 0
+  for a tie, 60 for a lone hit, and in between rises by 3 each time that share doubles (9 at a
+  twentieth of a percent, 22 at one percent), a scale fitted to how often such hits are the
+  true one on simulated reads. Placements do not change.
+- **A second place in the same stretch of the genome.** Seed hits within an intron's length
+  of each other form one locus, and a locus gave one chain. Where a gene and a copy of it lie
+  that close, only one of the two was ever built, and it was reported as the read's only hit.
+  The hits to either side of a locus's best chain are now chained too when they weigh enough
+  to be a locus themselves, so both copies are built and compared.
+- **Mapping quality.** A read with one reported hit had quality 60 whatever the hit rested
+  on, and a hit with a rival was rated by the share of its score by which it led. The quality
+  now comes from a model of the chance that the hit is misplaced, fitted on simulated reads
+  of three species: for a hit that stands alone, from the seed matches and the bases it
+  covers; with a rival, also from the lead in score and the number of rivals. The model's
+  own estimate is written to a new `cq:i` tag on primary records
+  (`SplicedAlignment::calibrated` in the library, `calibrated` in Python). The mapping quality field
+  is that estimate from 26 up and is compressed below (an estimate of 16 is reported as 5,
+  19 as 10, 23 as 20), so that the usual thresholds keep about what they keep with other
+  mappers. A reported value is never above the estimate.
+- **More candidates per read.** Up to 12 chains are built per read (8 before) and 8 loci
+  chained (6), with more chains of one locus. When more chains qualify than are built, they
+  are ranked first by the read bases that match along their seed matches' diagonals, so that
+  among many copies of a repeat family the ones built are the likeliest.
+- **BAM output.** The default DEFLATE engine is now zflate (a Rust port of libdeflate): as
+  fast as zlib-rs and files about a quarter smaller at the default level. The build features
+  `bam-zlib-rs` and `bam-libdeflate` select the other engines. Each thread keeps its
+  compressor between blocks, blocks are compressed in place, and bases are packed from a
+  table: writing BAM takes about half the extra instructions over PAF that it took. The
+  records are unchanged.
+- **Two known splice sites a few bases apart.** With an annotation every known site was free,
+  so between two known sites within a few bases of each other only the read's bases beside
+  the junction chose, and an error there moved the junction onto the neighbour: the read
+  then fitted an isoform it did not come from. On a noisy read a known site with unusual
+  bases now keeps their cost (up to `--known-site-flank-cost`, 5) when another known site of
+  the same side lies within 30 bases, except past the last seed match at a read end. More
+  reads get every junction right with an annotation, and fewer are assigned to transcripts
+  that are not expressed. `--known-site-flank-cost 0` gives the former output; without an
+  annotation nothing changes.
+- **Weak hits in simple repeats.** A microsatellite or other stretch of mostly two bases
+  matches repeats of its kind all over the genome, in either reading direction. A read's best
+  hit is now dropped when it rests on eight seed matches or fewer, spans under a quarter of
+  the read, scores under 0.8 per read base it spans, and two of the four bases make up 70% or
+  more of those bases. Reads that are not from the genome map less often; a read that is
+  from a repeat aligns well there and is kept.
+- **Settings of `map-spliced` that were constants.** The splice-site costs
+  (`--noncanonical-cost`, `--gc-ag-cost`, `--at-ac-cost`, `--splice-flank-cost`), the cost of
+  a site outside the annotation (`--novel-site-cost CLEAN,NOISY`), whether an unannotated
+  skip of 40 to 59 bases can be an intron (`--short-introns auto|always|never`, with
+  `--sure-intron`), the seed cap for reads from repeats (`--repeat-seed-cap`, and
+  `--seed-cap-retry`), the chains built per read (`--max-chains`), the rules for a best hit
+  under the minimum score (`--chance-anchors`, `--few-anchors`) and `--exon-search-trigger`
+  are now options, in `SpliceOptions` and in Python under the same names. The defaults are
+  the former constants and the output with them is unchanged. `map-spliced -h` shows the
+  main ones and `--help` the rest under "Tuning"; the new guide page "Tuning the spliced
+  mapper" explains each and lists what stays fixed. The experiment variables
+  `SF_CHANCE_ANCHORS` and `SF_FEW_ANCHORS` are gone.
+- **`map-spliced --sensitive`** (`SpliceOptions::sensitive`, Python `sensitive=True`) widens the search further: more
+  chains per read, and lower cuts for weak candidates and for reads with few seed
+  matches. More reads are placed and fewer misplaced, most of all among near-identical
+  copies, at a higher cost in time.
+- **Reads that are not from the genome.** A lone hit on fewer than 25 seed matches is now
+  aligned like a hit with a rival and dropped when it scores under a quarter of a point per
+  covered base; a hit on four matches or fewer is dropped when the read bases it covers are
+  of low complexity; and one that covers under a quarter of the read and under 200 bases has
+  mapping quality 3 at most. A hit left with no aligned block, which stopped the run, is
+  dropped.
+- **Row kernels for AVX2 and NEON.** The banded tables of the gap solver and of block
+  scoring are filled a row at a time in registers on AVX-512, AVX2 and NEON processors.
+  Output is the same at every level; `SPEARFISH_SIMD` selects one.
+- **An exon window cut past its first seed hit.** A candidate exon is cut to stay clear of
+  the anchors next to it; when that put its start past its first seed hit, or its end before
+  its last, the offset handed to the gap solver was computed in unsigned arithmetic and came
+  out wrong. A handful of reads in a million change.
+- **Two known sites that no known intron joins.** A known splice site costs nothing, so
+  where two known introns end a few bases apart, one read error next to the junction could
+  join the start of one to the end of the other, an intron that no transcript has. Such a
+  junction is now moved onto a known intron within 10 bases at both ends, unless the read's
+  bases around it fit the reported junction better by more than 2 edits. Only runs with an
+  annotation change.
+- **Known introns as a list.** `map-spliced -a` also reads a BED file with one intron per
+  line (sequence, start, end, name, score, strand), the form that `minimap2 --write-junc`
+  writes and that minimap2 reads with `--junc-bed` and `--pass1`. Such a list gives splice
+  sites and junctions but no exons, so a file of transcripts (GTF, GFF3 or BED12) remains
+  the better input where there is one. Without a strand column an intron is known for both
+  strands.
+- **Genome index builds in less memory.** `index --genome` held the genome unpacked and its
+  seed tables several times over, and then the whole index again to write it. It now packs the
+  genome as it reads it and builds in stages, one table at a time, each written to the output
+  file as soon as it is made. For a human genome the peak is about a quarter of what it was and
+  close to the size of the index, for a few seconds more build time. The index is the same,
+  section for section; the sections are in a different order in the file. In the library,
+  `GenomeIndex::build_to_file` builds this way, and building in memory needs more.
+- **Lower peak memory with many threads.** The command now starts mimalloc with three settings
+  changed: arena memory is committed when it is first used and not ahead of it, freed pages go
+  back to the system at once, and a page's memory is committed as the page fills. Peak memory
+  at 32 threads falls by a few hundred megabytes in `map` and `map-spliced`; mapping time and
+  output are unchanged. With one thread the peak is about the same as before. The settings are
+  defaults: mimalloc's environment variables still win, and `MIMALLOC_ARENA_EAGER_COMMIT=2
+  MIMALLOC_PURGE_DELAY=10 MIMALLOC_PAGE_COMMIT_ON_DEMAND=0` gives the allocator as it was.
+  Linux and macOS only.
+- **Preset names.** `map-spliced --preset` takes `ont-cdna` (the default), `ont-drna` and
+  `hifi`: direct RNA is an ONT protocol too, so the names say which ONT protocol made the
+  reads. `map` keeps `ont`, `drna` and `hifi` (and the `-fast` presets), and its run records
+  and RAD files hold those names as before. Each command accepts both spellings, as do
+  `Preset::from_str` and the Python classes; `Preset::protocol_name` gives the longer one.
+- The minimum supported Rust version is 1.91 (it was 1.89): the affine alignment of the
+  base-level output needs it.
+
 ## 0.3.2 (2026-11-14)
 
 - **`spearfish em` reads 15-column TSVs correctly.** Since 0.3.0, `spearfish map` writes a 15th

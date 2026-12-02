@@ -30,6 +30,8 @@
 
 #![warn(missing_docs)]
 
+#[cfg(feature = "genome")]
+pub mod genome;
 pub mod output;
 pub mod provenance;
 pub mod settings;
@@ -86,9 +88,14 @@ pub enum Preset {
 impl std::str::FromStr for Preset {
     type Err = anyhow::Error;
     fn from_str(s: &str) -> Result<Self> {
-        Preset::ALL.into_iter().find(|p| p.name() == s).ok_or_else(|| {
-            anyhow::anyhow!("unknown preset {s:?} (ont, drna, hifi, ont-fast, drna-fast, hifi-fast)")
-        })
+        Preset::ALL
+            .into_iter()
+            .find(|p| p.name() == s || p.protocol_name() == s)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unknown preset {s:?} (ont or ont-cdna, drna or ont-drna, hifi, and each with -fast)"
+                )
+            })
     }
 }
 
@@ -103,7 +110,8 @@ impl Preset {
         Preset::HifiFast,
     ];
 
-    /// The preset's name (as `--preset` takes it).
+    /// The preset's name (as `spearfish map --preset` shows it, and as run records of the
+    /// transcriptome mode hold it).
     pub fn name(self) -> &'static str {
         match self {
             Preset::Ont => "ont",
@@ -111,6 +119,20 @@ impl Preset {
             Preset::Hifi => "hifi",
             Preset::OntFast => "ont-fast",
             Preset::DrnaFast => "drna-fast",
+            Preset::HifiFast => "hifi-fast",
+        }
+    }
+
+    /// The preset's name with the platform spelled out: `ont-cdna`, `ont-drna`, `hifi` (and
+    /// each with `-fast`). `spearfish map-spliced --preset` shows these names, and
+    /// [`Preset::from_str`](std::str::FromStr) reads either spelling.
+    pub fn protocol_name(self) -> &'static str {
+        match self {
+            Preset::Ont => "ont-cdna",
+            Preset::Drna => "ont-drna",
+            Preset::Hifi => "hifi",
+            Preset::OntFast => "ont-cdna-fast",
+            Preset::DrnaFast => "ont-drna-fast",
             Preset::HifiFast => "hifi-fast",
         }
     }
@@ -407,6 +429,27 @@ impl IndexOptions {
     }
 }
 
+/// What an index file holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum IndexKind {
+    /// Transcripts, for unspliced mapping ([`Index`]).
+    Transcriptome,
+    /// A genome, for spliced mapping (`genome::GenomeIndex`, feature `genome`).
+    Genome,
+}
+
+/// Which kind of index the file at `path` is. An error if it is not a spearfish index.
+pub fn index_kind(path: &Path) -> Result<IndexKind> {
+    let store = index::store::Store::open(path)?;
+    Ok(if store.has("g_meta") {
+        IndexKind::Genome
+    } else {
+        IndexKind::Transcriptome
+    })
+}
+
 /// A transcriptome index (memory-mapped when opened from a file).
 pub struct Index {
     inner: Arc<index::Index>,
@@ -415,6 +458,12 @@ pub struct Index {
 impl Index {
     /// Open an index written by `spearfish index` (memory-mapped).
     pub fn open(path: &Path) -> Result<Self> {
+        if index_kind(path)? == IndexKind::Genome {
+            anyhow::bail!(
+                "{} is a genome index: open it with spearfish::genome::GenomeIndex (the command for it is `spearfish map-spliced`)",
+                path.display()
+            );
+        }
         Ok(Index {
             inner: Arc::new(index::Index::open(path)?),
         })

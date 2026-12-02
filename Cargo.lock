@@ -309,6 +309,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
+name = "cty"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b365fabc795046672053e29c954733ec3b05e4be654ab130fe8f1f94d7051f35"
+
+[[package]]
 name = "darling"
 version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -633,6 +639,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ksw2rs"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0225d70201dc730e46d0aa48306ed14198cc080ba063a5ed6c7c5834ff1a83f"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -640,7 +655,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "lcp-oracle-sys"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "cc",
 ]
@@ -658,12 +673,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 
 [[package]]
+name = "libdeflate-sys"
+version = "1.26.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7870e5fbd2766179a937c725fb11f4ca0ef025d982beb61bd3ce755425bd19c"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "libdeflater"
+version = "1.26.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0cbb8285d2e2bd4b8d4155840ae81929354b4ba0d7b3c272c84761ffa2141e1f"
+dependencies = [
+ "libdeflate-sys",
+]
+
+[[package]]
 name = "libmimalloc-sys"
 version = "0.1.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
 dependencies = [
  "cc",
+ "cty",
 ]
 
 [[package]]
@@ -727,7 +761,7 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "long-read-rad"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bio-types",
@@ -1063,7 +1097,7 @@ dependencies = [
 
 [[package]]
 name = "py-spearfish"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -1405,6 +1439,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "simd-adler32"
+version = "0.3.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
+
+[[package]]
 name = "smallvec"
 version = "1.16.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1418,7 +1458,7 @@ checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
 
 [[package]]
 name = "spearfish"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bon",
@@ -1433,18 +1473,20 @@ dependencies = [
  "spearfish-index",
  "spearfish-lcp",
  "spearfish-map",
+ "spearfish-splice",
  "xxhash-rust",
 ]
 
 [[package]]
 name = "spearfish-cli"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
  "clap_complete",
  "clap_mangen",
  "libc",
+ "libmimalloc-sys",
  "log",
  "long-read-rad",
  "mimalloc",
@@ -1464,7 +1506,7 @@ dependencies = [
 
 [[package]]
 name = "spearfish-index"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -1478,7 +1520,7 @@ dependencies = [
 
 [[package]]
 name = "spearfish-lcp"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "lcp-oracle-sys",
  "proptest",
@@ -1487,7 +1529,7 @@ dependencies = [
 
 [[package]]
 name = "spearfish-map"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "proptest",
@@ -1501,10 +1543,26 @@ dependencies = [
 
 [[package]]
 name = "spearfish-seeds"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "spearfish-lcp",
  "xxhash-rust",
+]
+
+[[package]]
+name = "spearfish-splice"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "ksw2rs",
+ "libdeflater",
+ "rayon",
+ "rustc-hash",
+ "spearfish-index",
+ "spearfish-lcp",
+ "spearfish-seeds",
+ "zflate",
 ]
 
 [[package]]
@@ -1773,6 +1831,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "zflate"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f39b7883ef8cfe2e491f09b5f8db624cb3b55d829da220d89753155ab12e6bdf"
+dependencies = [
+ "simd-adler32",
 ]
 
 [[package]]

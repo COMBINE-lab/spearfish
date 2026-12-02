@@ -7,7 +7,8 @@
 
 # spearfish
 
-Fast long-read RNA-seq mapping to a transcriptome with locally consistent parsing (LCP).
+Fast long-read RNA-seq mapping with locally consistent parsing (LCP): to a transcriptome, or
+spliced to a genome.
 
 For each read (ONT cDNA, ONT direct RNA, PacBio Kinnex/Iso-Seq), spearfish performs *delta
 mapping*: it reports every compatible transcript, the read's position on it, and its score
@@ -19,9 +20,9 @@ alignment is restricted to the read segments where tied isoforms differ.
 Documentation: https://combine-lab.github.io/spearfish/ (source in `website/`; preview locally
 with `cd website && npm install && npm run dev`).
 
-**Status:** 0.3.0. Each hit now carries a quantification score next to its mapping score, and
-the library and RAD records gained fields for it: see [CHANGELOG.md](CHANGELOG.md). Interfaces may
-change before 1.0.
+**Status:** 0.4.0. Reads can now be mapped, spliced, to a genome (`index --genome` and
+`map-spliced`); mapping to a transcriptome is as in 0.3: see [CHANGELOG.md](CHANGELOG.md).
+Interfaces may change before 1.0.
 
 ## Install
 
@@ -32,7 +33,7 @@ x86-64 and arm64):
 conda install -c bioconda -c conda-forge spearfish
 ```
 
-Or with Rust 1.89 or newer ([rustup](https://rustup.rs)), from crates.io or from a checkout:
+Or with Rust 1.91 or newer ([rustup](https://rustup.rs)), from crates.io or from a checkout:
 
 ```sh
 cargo install --locked spearfish-cli              # or: cargo install --locked --path crates/spearfish-cli
@@ -57,13 +58,14 @@ spearfish map transcripts.sfi reads.fq.gz --preset ont -o reads.tsv   # and/or -
 
 | Command | Does |
 | --- | --- |
-| `index` | Build the index from a transcript FASTA (gene IDs from headers, `--t2g`, or `--infer-genes`). |
-| `map` | Map reads: TSV (`-o`), PAF (`--paf`) and/or RAD (`--rad`) output, plus a run record. |
+| `index` | Build the index from a transcript FASTA (gene IDs from headers, `--t2g`, or `--infer-genes`), or from a genome FASTA with `--genome`. |
+| `map` | Map reads to transcripts: TSV (`-o`), PAF (`--paf`) and/or RAD (`--rad`) output, plus a run record. |
+| `map-spliced` | Map reads, spliced, to a genome index: PAF (`--paf`), SAM (`--sam`) and/or BAM (`--bam`) output, plus a run record. |
 | `inspect` | Show what an index holds, what built it, and whether this build can use it. |
 | `doctor` | Report the build and machine and run a self-test; `--index` also checks an index. |
 | `completions`, `man` | Shell completions and man pages. |
 
-Presets (`--preset ont|drna|hifi`) set every default (`ont-fast`, `drna-fast` and `hifi-fast`
+Presets (`map --preset ont|drna|hifi`; `ont-cdna` and `ont-drna` are accepted for the first two) set every default (`ont-fast`, `drna-fast` and `hifi-fast`
 map as 0.1.0 did: faster, less accurate); any setting can be changed with its flag, and
 `spearfish map --print-params` prints the parameters a run would use. `-h` lists the common
 flags, `--help` all of them.
@@ -71,6 +73,28 @@ flags, `--help` all of them.
 Every index records how it was built (`<index>.json`, and `spearfish inspect`), and every
 mapping run writes `<output>.meta.json`: the build, command line, index, settings, every
 parameter used, and run statistics.
+
+## Spliced mapping to a genome
+
+Reads can also be mapped to a genome, with introns. `index --genome` builds the genome index and
+`map-spliced` maps to it.
+
+```sh
+spearfish index --genome genome.fa.gz -o genome.sfg
+spearfish map-spliced genome.sfg reads.fq.gz --preset ont-cdna --bam reads.bam   # or --sam, --paf (default: PAF on stdout)
+spearfish map-spliced genome.sfg reads.fq.gz -a annotation.gtf.gz --bam reads.bam   # known transcripts are optional
+```
+
+The index needs no annotation and stores none. Known transcripts (`-a`: GTF, GFF3 or BED12; or a BED list of introns, as minimap2 reads and writes)
+are given when mapping; junctions outside them are still found. By default an alignment is
+its exon blocks, with introns as `N` in the CIGAR, which is what quantification and transcript
+discovery read; `--base-level edits|affine` adds a base-level alignment of each block.
+`--preset` is `ont-cdna` (the default), `ont-drna` or `hifi`. See the
+[guide](https://combine-lab.github.io/spearfish/guide/genome/).
+
+> **Coming from minimap2?** minimap2's CIGARs hold every mismatch run and indel; spearfish's
+> default CIGAR holds only exon blocks and introns. Add `--base-level affine` for a CIGAR like
+> minimap2's (or `--base-level edits` for the fewest edits, at less cost).
 
 ## Quantification
 
@@ -95,7 +119,7 @@ release that embeds spearfish 0.3.
 
 ## As a library
 
-`spearfish = "0.3"` in `Cargo.toml`:
+`spearfish = "0.4"` in `Cargo.toml`:
 
 ```rust
 use std::sync::Arc;
@@ -108,6 +132,21 @@ for hit in mapper.map(b"ACGT...").hits {
 }
 ```
 
+Spliced mapping to a genome is the `genome` module:
+
+```rust
+use spearfish::{Preset, genome::{GenomeIndex, SpliceOptions, SplicedMapper}};
+
+let mut index = GenomeIndex::open("genome.sfg".as_ref())?;
+index.load_annotation("annotation.gtf".as_ref())?;      // optional
+let mapper = SplicedMapper::new(index, &SpliceOptions::preset(Preset::Ont));
+if let Some(best) = mapper.map(b"ACGT...").alignments.first() {
+    for exon in best.blocks() {
+        println!("{} {}-{}", mapper.index().seq_name(best.seq), exon.target_start, exon.target_end);
+    }
+}
+```
+
 ## Layout
 
 | Path (crate) | Contents |
@@ -117,12 +156,13 @@ for hit in mapper.map(b"ACGT...").hits {
 | `crates/seeds` (`spearfish-seeds`) | seed-scheme trait: LCP, and minimizers, syncmers and strobemers for ablations |
 | `crates/index` (`spearfish-index`) | core-graph index and its on-disk container |
 | `crates/map` (`spearfish-map`) | read mapping: anchoring, chaining, tie-break, rescue, span extension |
+| `crates/splice` (`spearfish-splice`) | spliced mapping to a genome: genome index, junction placement, PAF/SAM/BAM records |
 | `crates/rad` (`long-read-rad`) | `bulk_long_read` RAD records, shared with oarfish |
 | `crates/spearfish` (`spearfish`) | the library: index, settings, mapper, output formats, provenance |
 | `crates/spearfish-cli` (`spearfish-cli`) | the `spearfish` binary |
 | `crates/nudgy` (`nudgy`) | the allocator behind `spearfish map`'s arenas (`--bump-alloc`): per-thread bump arenas in front of any global allocator (independent of spearfish, with its own version) |
 | `crates/py-spearfish` | the Python package (`spearfish` on PyPI; built with maturin) |
-| `fixtures/toy` | toy transcriptome with an exon skip, an alternative 3′ site and a paralog pair |
+| `fixtures/toy` | toy transcriptome with an exon skip, an alternative 3′ site and a paralog pair, and its genome and annotation |
 
 ## Development
 
