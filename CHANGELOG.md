@@ -74,6 +74,12 @@
   chained (6), with more chains of one locus. When more chains qualify than are built, they
   are ranked first by the read bases that match along their seed matches' diagonals, so that
   among many copies of a repeat family the ones built are the likeliest.
+- **Weak hits in simple repeats.** A microsatellite or other stretch of mostly two bases
+  matches repeats of its kind all over the genome, in either reading direction. A read's best
+  hit is now dropped when it rests on eight seed matches or fewer, spans under a quarter of
+  the read, scores under 0.8 per read base it spans, and two of the four bases make up 70% or
+  more of those bases. Reads that are not from the genome map less often; a read that is
+  from a repeat aligns well there and is kept.
 - **Settings of `map-spliced` that were constants.** The splice-site costs
   (`--noncanonical-cost`, `--gc-ag-cost`, `--at-ac-cost`, `--splice-flank-cost`), the cost of
   a site outside the annotation (`--novel-site-cost CLEAN,NOISY`), whether an unannotated

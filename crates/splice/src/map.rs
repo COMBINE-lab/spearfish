@@ -425,6 +425,12 @@ struct Knobs {
     /// A best hit on four anchors or fewer is dropped when the read bases it covers hold
     /// fewer than this share (in 100ths) of the 3-mers they could.
     simple_x100: u32,
+    /// A best hit on `two_anchors` anchors or fewer that covers under a quarter of the read
+    /// and scores under `two_score_x10` tenths per read base it spans is dropped when two of
+    /// the four bases make up this share (in 100ths) of those bases (0: never).
+    two_x100: u32,
+    two_anchors: u32,
+    two_score_x10: usize,
     /// Mapping quality cap for a hit on 3-4 anchors that covers under a quarter of the read
     /// and under 200 bases (0: no cap).
     short_cap: u32,
@@ -488,6 +494,9 @@ fn knobs(s: bool) -> &'static Knobs {
         lone_spliced: get("SF_LONE_SPLICED", 1) > 0,
         lone_low_anchors: get("SF_LONE_LOW_ANCHORS", 8),
         simple_x100: get("SF_SIMPLE", 35),
+        two_x100: get("SF_TWO", 70),
+        two_anchors: get("SF_TWO_ANCHORS", 8),
+        two_score_x10: get("SF_TWO_SCORE", 8),
         short_cap: get("SF_SHORT_CAP", 3),
         screen_m: get("SF_SCREEN_M", 24),
         screen_one: get("SF_SCREEN_ONE", 14),
@@ -1805,6 +1814,25 @@ impl Mapper {
             let room = (b - a).saturating_sub(2).clamp(1, 64) as u32;
             if 100 * seen.count_ones() < kn.simple_x100 * room {
                 hits.clear();
+            }
+        }
+        // A simple repeat (a microsatellite, a run of two bases in any order) matches other
+        // repeats of its kind all over the genome, and matches them whichever way it is read.
+        // A best hit on few anchors that explains under a quarter of the read, in a stretch
+        // of the read that is mostly two of the four bases and that it aligns poorly, is such a
+        // match: the rest of the read, which says where it is from, is not at that place. (A
+        // read that is from a repeat aligns well there, and is kept.)
+        if kn.two_x100 > 0 && hits.first().is_some_and(|h| h.anchors <= kn.two_anchors) {
+            let h = &hits[0];
+            let codes = &sc.codes[h.reverse as usize];
+            let (a, b) = (h.blocks[0].qs as usize, h.blocks[h.blocks.len() - 1].qe as usize);
+            if 4 * (b - a) < read.len() && (10 * h.score.max(0) as usize) < kn.two_score_x10 * (b - a) {
+                let mut n = [0u32; 4];
+                codes[a..b].iter().for_each(|&c| n[c as usize & 3] += 1);
+                n.sort_unstable();
+                if 100 * (n[2] + n[3]) >= kn.two_x100 * (b - a) as u32 {
+                    hits.clear();
+                }
             }
         }
         sc.stats.solves += std::mem::take(&mut sc.gap.calls);

@@ -235,6 +235,7 @@ around it.
 | Share of repeat seeds | a third | what makes a read "from a repeat"; `--repeat-seed-cap` sets what follows |
 | Cuts on weak candidates | fractions of the best region's weight and the best chain's score | set as a group by `--sensitive` |
 | Low-complexity filter | 35% of possible 3-mers | removes hits on simple sequence; not dependent on the genome |
+| Simple-repeat filter | two bases make up 70% of a weak, partial hit | removes hits of unrelated reads on microsatellites; a read from a repeat aligns well and is kept |
 | Missed-exon searches | word length, edits allowed, span searched | internal to the searches; `--exon-search-trigger` decides when they run |
 | Shortest reported intron | 30 bases | below this a skip cannot be told from a deletion by any rule here |
 
