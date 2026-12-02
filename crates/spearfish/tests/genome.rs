@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 use lcp_core::encode::revcomp;
 use spearfish::genome::{
-    BaseLevel, CigarOp, GenomeIndex, GenomeIndexOptions, SpliceOptions, SplicedMapper, TranscriptModel,
-    TranscriptStrand, output,
+    BaseLevel, CigarOp, GenomeIndex, GenomeIndexOptions, ShortIntrons, SpliceOptions, SplicedMapper,
+    TranscriptModel, TranscriptStrand, output,
 };
 use spearfish::{IndexKind, Preset, read_transcripts};
 
@@ -109,6 +109,62 @@ fn map_toy_transcripts_to_the_genome() {
             }
         }
     }
+}
+
+/// The thresholds that are settings: their names and defaults, and one whose effect the toy
+/// genome shows.
+#[test]
+fn tuning_settings_have_their_defaults_and_take_effect() {
+    let d = SpliceOptions::default();
+    assert_eq!(
+        (
+            d.noncanonical_cost,
+            d.gc_ag_cost,
+            d.at_ac_cost,
+            d.splice_flank_cost
+        ),
+        (26, 11, 14, 5)
+    );
+    assert_eq!((d.novel_site_cost, d.novel_site_cost_noisy), (5, 20));
+    assert_eq!(
+        (d.sure_intron, d.short_introns, d.max_chains),
+        (60, ShortIntrons::Auto, None)
+    );
+    assert_eq!((d.repeat_seed_cap, d.chance_anchors, d.few_anchors), (256, 4, 8));
+    // every setting has its own name in the serialized form, and reads back
+    let mut j = serde_json::to_value(&d).unwrap();
+    j["short_introns"] = "never".into();
+    j["max_chains"] = 20.into();
+    let o: SpliceOptions = serde_json::from_value(j).unwrap();
+    assert_eq!((o.short_introns, o.max_chains), (ShortIntrons::Never, Some(20)));
+
+    // The toy genome's introns are random sequence, with a GT or an AG only by chance. With
+    // the default costs and no annotation, a junction of an exact read slides to the nearest
+    // usual site; with every site free, each read gives its transcript's exons exactly.
+    let txs = read_transcripts(&toy("transcripts.fa")).unwrap();
+    let truth = annotated_exons();
+    let build = || GenomeIndex::build_from_fasta(&toy("genome.fa"), &GenomeIndexOptions::default()).unwrap();
+    let free = SpliceOptions::builder()
+        .noncanonical_cost(0)
+        .gc_ag_cost(0)
+        .at_ac_cost(0)
+        .splice_flank_cost(0)
+        .build();
+    let exact = |opts: &SpliceOptions| {
+        let mapper = SplicedMapper::new(build(), opts);
+        txs.iter()
+            .filter(|(name, _, seq)| {
+                let r = mapper.map(seq);
+                let blocks: Vec<(u32, u32)> = r.alignments[0]
+                    .blocks()
+                    .map(|b| (b.target_start, b.target_end))
+                    .collect();
+                blocks == truth[name]
+            })
+            .count()
+    };
+    let (by_default, with_free_sites) = (exact(&d), exact(&free));
+    assert!(with_free_sites > by_default, "{with_free_sites} {by_default}");
 }
 
 #[test]

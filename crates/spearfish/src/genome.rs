@@ -431,6 +431,22 @@ pub enum BaseLevel {
     Affine,
 }
 
+/// Whether a reference skip shorter than [`SpliceOptions::sure_intron`] can be reported as an
+/// intron that the annotation does not have (a known intron always is one).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum ShortIntrons {
+    /// Without an annotation as `Always`. With one, as `Always` when at least 1% of its
+    /// introns are that short (fly, worm), else as `Never` (human, mouse).
+    #[default]
+    Auto,
+    /// When the skip has GT or GC at one end and AG at the other.
+    Always,
+    /// Never: such a skip is a deletion in the read.
+    Never,
+}
+
 /// Every setting of the spliced mapper. [`SpliceOptions::preset`] gives a preset's values;
 /// the builder starts from the `ont` preset.
 ///
@@ -490,6 +506,57 @@ pub struct SpliceOptions {
     /// for a missed exon.
     #[builder(default = 16)]
     pub exon_search_trigger: u32,
+    /// Cost of a splice site that is none of GT, GC, AT (at an intron's start) or AG, AC (at
+    /// its end), in the units of the alignment score, where a mismatch costs 6. Lower it
+    /// for genomes with many unusual introns; raise it to refuse them. A site of the
+    /// annotation costs nothing, whatever its bases. At most 255, as the other costs.
+    #[builder(default = 26)]
+    pub noncanonical_cost: u16,
+    /// Cost of the GC end of a GC..AG intron.
+    #[builder(default = 11)]
+    pub gc_ag_cost: u16,
+    /// Cost of each end of an AT..AC intron.
+    #[builder(default = 14)]
+    pub at_ac_cost: u16,
+    /// Cost of a GT not followed by A or G, and of an AG not preceded by C or T.
+    #[builder(default = 5)]
+    pub splice_flank_cost: u16,
+    /// With an annotation: what a splice site that is not in it costs on top of its bases, on
+    /// a read that matches the genome well. The higher, the more a read is held to known
+    /// sites; 0 gives the annotation no say beyond making its own sites free.
+    #[builder(default = 5)]
+    pub novel_site_cost: u16,
+    /// The same on a noisy read (the cost grows from one to the other as fewer of the read's
+    /// bases are covered by seed matches). Errors next to a junction make a wrong site a few
+    /// bases from a known one fit as well as it, the more often the noisier the read. Not
+    /// below `novel_site_cost`.
+    #[builder(default = 20)]
+    pub novel_site_cost_noisy: u16,
+    /// A reference skip of at least this many bases is reported as an intron. A shorter one
+    /// (down to `min_intron`) is an intron only when it is a known one, or as
+    /// `short_introns` says; otherwise it is a deletion.
+    #[builder(default = 60)]
+    pub sure_intron: u32,
+    /// See [`ShortIntrons`].
+    #[builder(default)]
+    pub short_introns: ShortIntrons,
+    /// Candidate chains built into alignments per read, at most. `None`: 12, or 32 when
+    /// `sensitive`. More finds the right copy among more near-identical ones, for more time.
+    pub max_chains: Option<usize>,
+    /// The seed cap for a read from a repeat: one with a third or more of its seeds over
+    /// `seed_cap`. Also the cap of the second pass over a weakly anchored read.
+    #[builder(default = 256)]
+    pub repeat_seed_cap: usize,
+    /// A read's best hit that scores under `min_score` is still reported when it rests on
+    /// more than three seed matches and is unlikely to be a chance match. On at most this
+    /// many seed matches it must score what a chance match of a read of that length in a
+    /// genome of that size would (0: no such test).
+    #[builder(default = 4)]
+    pub chance_anchors: u32,
+    /// On more seed matches than `chance_anchors` and at most this many, such a hit must
+    /// score above zero; on more it is kept whatever its score.
+    #[builder(default = 8)]
+    pub few_anchors: u32,
 }
 
 impl Default for SpliceOptions {
@@ -521,6 +588,22 @@ impl SpliceOptions {
             min_score: self.min_score,
             keep_seeds: self.base_level != BaseLevel::Blocks,
             sensitive: self.sensitive,
+            flank_cost: self.splice_flank_cost,
+            gc_ag_cost: self.gc_ag_cost,
+            at_ac_cost: self.at_ac_cost,
+            noncanonical_cost: self.noncanonical_cost,
+            novel_site_cost: self.novel_site_cost,
+            novel_site_cost_noisy: self.novel_site_cost_noisy,
+            sure_intron: self.sure_intron,
+            short_introns: match self.short_introns {
+                ShortIntrons::Auto => None,
+                ShortIntrons::Always => Some(true),
+                ShortIntrons::Never => Some(false),
+            },
+            max_chains: self.max_chains,
+            repeat_cap: self.repeat_seed_cap,
+            chance_anchors: self.chance_anchors,
+            few_anchors: self.few_anchors,
         }
     }
 }

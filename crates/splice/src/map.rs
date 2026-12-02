@@ -47,6 +47,40 @@ pub struct MapOptions {
     pub keep_seeds: bool,
     /// A wider search: more chains per read, lower cuts for weak candidates. Slower.
     pub sensitive: bool,
+    /// What a splice site costs by its bases, when it is not a known one: a GT or AG whose
+    /// neighbouring base is not the usual one, the GC of a GC..AG intron, either end of an
+    /// AT..AC intron, and any other site. GT and AG with the usual neighbour are free.
+    pub flank_cost: u16,
+    pub gc_ag_cost: u16,
+    pub at_ac_cost: u16,
+    pub noncanonical_cost: u16,
+    /// Cost of a splice site unknown to the annotation, when one was given (on top of its
+    /// bases): on a clean read, and the most on a noisy one. Errors next to a junction make an
+    /// unknown site a few bases from a known one fit as well as it, the more often the noisier
+    /// the read; on a clean read a new site next to a known one is plain to see and must stay
+    /// cheap.
+    pub novel_site_cost: u16,
+    pub novel_site_cost_noisy: u16,
+    /// Skips shorter than this are reported as deletions in the end, unless their ends are
+    /// those of an intron: among real human and mouse reads' skips of 30 to 59 bases next to
+    /// none is a known intron (they are bases the read lacks). Until a hit is chosen they
+    /// stay junctions, priced as such.
+    pub sure_intron: u32,
+    /// Whether a skip under `sure_intron` with intron ends (GT or GC, and AG) is taken for an
+    /// intron when it is not a known one. `None`: yes without an annotation, and with one
+    /// when at least 1% of its introns are that short.
+    pub short_introns: Option<bool>,
+    /// Chains built into hits per read, at most (`None`: 12, or 32 in a sensitive search).
+    pub max_chains: Option<usize>,
+    /// Seed cap for a read a third or more of whose seeds are over `cap`.
+    pub repeat_cap: usize,
+    /// A best hit under `min_score` is kept only on evidence that it is no chance match. On
+    /// this many anchors at most, its alignment must score what a chance match of the read
+    /// in the genome scores (0: no such floor) ...
+    pub chance_anchors: u32,
+    /// ... and on this many at most, more than nothing. A hit on more anchors is kept
+    /// whatever its score: a noisy read at its own locus can score below zero.
+    pub few_anchors: u32,
 }
 
 impl Default for MapOptions {
@@ -63,6 +97,18 @@ impl Default for MapOptions {
             min_score: 100,
             keep_seeds: false,
             sensitive: false,
+            flank_cost: FLANK,
+            gc_ag_cost: SEMI,
+            at_ac_cost: ATAC,
+            noncanonical_cost: NONCANON,
+            novel_site_cost: 5,
+            novel_site_cost_noisy: 20,
+            sure_intron: 60,
+            short_introns: None,
+            max_chains: None,
+            repeat_cap: 256,
+            chance_anchors: 4,
+            few_anchors: 8,
         }
     }
 }
@@ -259,9 +305,13 @@ pub struct Mapper {
     /// Parts of the method that are switched off, for measuring what each contributes
     /// ([`ablation`]).
     ablate: u32,
-    /// Whether a skip under `MIN_INTRON_REPORTED` with intron ends is taken for an intron
+    /// Whether a skip under `sure_intron` with intron ends is taken for an intron
     /// when it is not a known one.
     short_introns: bool,
+    /// The settings of the search ([`knobs`], with the options that replace some).
+    kn: Knobs,
+    /// What a site costs by its bases, indexed by its kind ([`donor_motif`]).
+    prices: Prices,
     /// Print what is tried for each chain and junction (the environment variable `GMAP_DEBUG`,
     /// read once: looking it up at every junction cost more than it seems).
     debug: bool,
@@ -344,6 +394,7 @@ fn trace() -> bool {
 }
 
 /// Prototype knobs, read once from the environment (`SF_<NAME>`), for experiments only.
+#[derive(Clone)]
 struct Knobs {
     max_chains: usize,
     further: usize,
@@ -367,13 +418,6 @@ struct Knobs {
     /// ... and dropped when that score is under this many 16ths per covered read base.
     lone_min_x16: i32,
     lone_spliced: bool,
-    /// A best hit under the least score is kept only on few anchors' worth of evidence that it
-    /// is no chance match. On this many anchors at most, its alignment must score what a chance
-    /// match of the read in the genome scores (0: no such floor) ...
-    chance_anchors: u32,
-    /// ... and on this many at most, more than nothing. A hit on more anchors is kept whatever
-    /// its score: a noisy read at its own locus can score below zero.
-    few_anchors: u32,
     /// A lone hit on this many anchors at most whose chain scores under the least score is
     /// checked by aligning its blocks even where the rules above would leave it unaligned
     /// (0: never).
@@ -442,8 +486,6 @@ fn knobs(s: bool) -> &'static Knobs {
         lone_align: get("SF_LONE_ALIGN", 25),
         lone_min_x16: get("SF_LONE_MIN_X16", 4),
         lone_spliced: get("SF_LONE_SPLICED", 1) > 0,
-        chance_anchors: get("SF_CHANCE_ANCHORS", 4),
-        few_anchors: get("SF_FEW_ANCHORS", 8),
         lone_low_anchors: get("SF_LONE_LOW_ANCHORS", 8),
         simple_x100: get("SF_SIMPLE", 35),
         short_cap: get("SF_SHORT_CAP", 3),
@@ -1269,9 +1311,8 @@ unsafe fn scan_avx512(
 /// The most a read's usual junction cost per base (times 64) may raise the bar for a doubtful
 /// junction.
 const USUAL_CAP: u32 = 40;
-/// Seed cap for a read most of whose seeds are over the usual one, and the share of its seeds
-/// (numerator, denominator) that makes it such a read.
-const REPEAT_CAP: usize = 256;
+/// The share of a read's seeds (numerator, denominator) over the usual cap from which it is
+/// mapped with the cap for repeats ([`MapOptions::repeat_cap`]).
 const REPEAT_SHARE: (usize, usize) = (1, 3);
 
 /// Short-word search of a gap: the longest intron searched, and the read bases the matches on
@@ -1296,13 +1337,8 @@ const END_MARGIN: [u32; 4] = [2, 16, 16, 32];
 const END_REFUSE: u32 = u32::MAX / 4;
 const END_NEAR: u32 = 20_000;
 
-/// Cost of a splice site unknown to the annotation, when one was given (on top of its motif):
-/// on a clean read, and the most on a noisy one. Errors next to a junction make an unknown
-/// site a few bases from a known one fit as well as it, the more often the noisier the read;
-/// on a clean read a new site next to a known one is plain to see and must stay cheap.
-const UNKNOWN_SITE: u16 = 5;
-const UNKNOWN_SITE_NOISY: u16 = 20;
-/// A read counts as clean when its chain's anchors cover this share of the read bases the
+/// The cost of a site unknown to the annotation ([`MapOptions::novel_site_cost`]) grows from
+/// its value on a clean read to that on a noisy one. A read counts as clean when its chain's anchors cover this share of the read bases the
 /// chain spans (in percent), and as fully noisy when they cover no more than the second.
 const CLEAN_COVER: u32 = 88;
 const NOISY_COVER: u32 = 63;
@@ -1310,7 +1346,33 @@ const NOISY_COVER: u32 = 63;
 thread_local! {
     /// The cost of an unknown site on the read being mapped, and whether it was set for it yet
     /// (the first chain built sets it, so that all of a read's hits are priced alike).
-    static UNKNOWN: std::cell::Cell<(u16, bool)> = const { std::cell::Cell::new((UNKNOWN_SITE, false)) };
+    static UNKNOWN: std::cell::Cell<(u16, bool)> = const { std::cell::Cell::new((5, false)) };
+    /// What a site costs by its bases on the read being mapped ([`Prices`]).
+    static PRICES: std::cell::Cell<Prices> = const { std::cell::Cell::new(Prices::DEFAULT) };
+}
+
+/// The cost of a splice site of each kind, indexed by the kind's code: the codes are the
+/// default costs (`0`, `FLANK`, `SEMI`, `ATAC`, `NONCANON`), which the code that tells kinds of
+/// site apart compares with, whatever the costs in use.
+#[derive(Clone, Copy)]
+struct Prices([u16; NONCANON as usize + 1]);
+
+impl Prices {
+    const DEFAULT: Prices = Prices::new(FLANK, SEMI, ATAC, NONCANON);
+
+    const fn new(flank: u16, gc_ag: u16, at_ac: u16, other: u16) -> Prices {
+        let mut t = [0; NONCANON as usize + 1];
+        t[FLANK as usize] = flank;
+        t[SEMI as usize] = gc_ag;
+        t[ATAC as usize] = at_ac;
+        t[NONCANON as usize] = other;
+        Prices(t)
+    }
+
+    #[inline]
+    fn of(&self, kind: u16) -> u16 {
+        self.0[kind as usize]
+    }
 }
 
 /// Motif cost of an intron's left end at `p` (its first base) and of its right end at `p` (the
@@ -1413,15 +1475,16 @@ pub(crate) fn site_pens(
     ix.bases(lo - 3, hi + 3, bases);
     let n = (hi - lo) as usize + 1;
     let (dt, at) = (&DONOR[minus as usize], &ACCEPTOR[minus as usize]);
+    let prices = PRICES.get();
     donors.clear();
     acceptors.clear();
     // (the three bases before position lo + k are bases[k..k + 3], the three from it on
     // bases[k + 3..k + 6])
     let mut c = (bases[0] | (bases[1] << 2) | (bases[2] << 4)) as usize;
     for k in 0..n {
-        acceptors.push(at[c] as u32);
+        acceptors.push(prices.of(at[c]) as u32);
         let d = (bases[k + 3] | (bases[k + 4] << 2) | (bases[k + 5] << 4)) as usize;
-        donors.push(dt[d] as u32);
+        donors.push(prices.of(dt[d]) as u32);
         c = (c >> 2) | ((bases[k + 3] as usize) << 4);
     }
     // With known junctions: a known site costs nothing, any other its motif and the price of
@@ -1446,8 +1509,8 @@ pub(crate) fn site_pens(
 pub(crate) fn donor_pen(ix: &GenomeIndex, p: u32, minus: bool) -> u16 {
     match &ix.junctions {
         Some(j) if j.left_site(p, minus) => 0,
-        Some(_) => donor_motif(ix, p, minus) + UNKNOWN.get().0,
-        None => donor_motif(ix, p, minus),
+        Some(_) => PRICES.get().of(donor_motif(ix, p, minus)) + UNKNOWN.get().0,
+        None => PRICES.get().of(donor_motif(ix, p, minus)),
     }
 }
 
@@ -1456,8 +1519,8 @@ pub(crate) fn donor_pen(ix: &GenomeIndex, p: u32, minus: bool) -> u16 {
 pub(crate) fn acceptor_pen(ix: &GenomeIndex, p: u32, minus: bool) -> u16 {
     match &ix.junctions {
         Some(j) if j.right_site(p, minus) => 0,
-        Some(_) => acceptor_motif(ix, p, minus) + UNKNOWN.get().0,
-        None => acceptor_motif(ix, p, minus),
+        Some(_) => PRICES.get().of(acceptor_motif(ix, p, minus)) + UNKNOWN.get().0,
+        None => PRICES.get().of(acceptor_motif(ix, p, minus)),
     }
 }
 
@@ -1501,18 +1564,13 @@ const MICRO_EXON: u32 = 20;
 
 /// Reference skips shorter than this are written as deletions, not introns.
 const MIN_INTRON_OUT: u32 = 30;
-/// Skips shorter than this are reported as deletions in the end, unless their ends are those
-/// of an intron: among real human and mouse reads' skips of 30 to 59 bases next to none is a
-/// known intron (they are bases the read lacks). Until a hit is chosen they stay junctions,
-/// priced as such.
-const MIN_INTRON_REPORTED: u32 = 60;
 /// How far, at each end, a known intron may lie from a junction of two known sites that no
 /// known intron joins, to be tried in its place ([`Mapper::known_pairs`]).
 const PAIR_REACH: u32 = 10;
 /// Edits by which the read may fit such a junction better than the known intron and still be
 /// moved onto the intron.
 const PAIR_EDITS: u32 = 2;
-/// The share of an annotation's introns (numerator, denominator) under `MIN_INTRON_REPORTED`
+/// The share of an annotation's introns (numerator, denominator) under [`MapOptions::sure_intron`]
 /// from which a skip that short, not among them, can be a new intron.
 const SHORT_INTRON_SHARE: (usize, usize) = (1, 100);
 
@@ -1687,15 +1745,35 @@ fn windows_of(
 impl Mapper {
     pub fn new(index: std::sync::Arc<GenomeIndex>, opt: MapOptions) -> Self {
         let hpc = index.hpc();
-        // Whether introns under `MIN_INTRON_REPORTED` are common is a property of the genome:
+        // Whether introns under `sure_intron` are common is a property of the genome:
         // a sixth of the fly's are, and four in ten thousand of the human's. An annotation
         // shows which kind of genome this is; without one, the ends of the skip decide alone.
-        let short_introns = index.junctions.as_ref().is_none_or(|j| {
-            SHORT_INTRON_SHARE.1 * j.shorter_than(MIN_INTRON_REPORTED)
-                >= SHORT_INTRON_SHARE.0 * j.len().max(1)
+        let short_introns = opt.short_introns.unwrap_or_else(|| {
+            index.junctions.as_ref().is_none_or(|j| {
+                SHORT_INTRON_SHARE.1 * j.shorter_than(opt.sure_intron)
+                    >= SHORT_INTRON_SHARE.0 * j.len().max(1)
+            })
         });
+        let mut kn = knobs(opt.sensitive).clone();
+        if let Some(n) = opt.max_chains {
+            kn.max_chains = n.max(1);
+        }
+        let mut opt = opt;
+        // (the cost on a noisy read is the higher of the two; all of them stay far below
+        // what the tables of costs hold)
+        const TOP: u16 = 255;
+        opt.novel_site_cost = opt.novel_site_cost.min(TOP);
+        opt.novel_site_cost_noisy = opt.novel_site_cost_noisy.clamp(opt.novel_site_cost, TOP);
+        let prices = Prices::new(
+            opt.flank_cost.min(TOP),
+            opt.gc_ag_cost.min(TOP),
+            opt.at_ac_cost.min(TOP),
+            opt.noncanonical_cost.min(TOP),
+        );
         Mapper {
             short_introns,
+            kn,
+            prices,
             index,
             opt,
             seeder: BaseSeeder::new(L3_SPEC, hpc).expect("valid seed spec"),
@@ -1712,9 +1790,10 @@ impl Mapper {
 
     /// Hits of `read` (ASCII bases), best first. Empty when the read does not map.
     pub fn map(&self, read: &[u8], sc: &mut Scratch) -> Vec<SplicedHit> {
-        UNKNOWN.set((UNKNOWN_SITE, false));
+        UNKNOWN.set((self.opt.novel_site_cost, false));
+        PRICES.set(self.prices);
         let mut hits = self.map_inner(read, sc);
-        let kn = knobs(self.opt.sensitive);
+        let kn = &self.kn;
         if kn.simple_x100 > 0 && hits.first().is_some_and(|h| h.anchors <= 4) {
             let h = &hits[0];
             let codes = &sc.codes[h.reverse as usize];
@@ -1763,7 +1842,7 @@ impl Mapper {
             // level-3 cores in the genome: one with next to none is not from this genome, and
             // would only cost time.
             let cap = if 25 * sc.found_best >= sc.l3_best.max(1) && sc.found_best >= 3 {
-                self.opt.cap.max(256)
+                self.opt.cap.max(self.opt.repeat_cap)
             } else {
                 self.opt.cap
             };
@@ -1992,10 +2071,10 @@ impl Mapper {
                 }
                 repeat |= found[o] >= 3 && REPEAT_SHARE.1 * over >= REPEAT_SHARE.0 * found[o];
             }
-            if !repeat || cap >= REPEAT_CAP || self.off(ablation::REPEATS) {
+            if !repeat || cap >= self.opt.repeat_cap || self.off(ablation::REPEATS) {
                 break;
             }
-            cap = REPEAT_CAP;
+            cap = self.opt.repeat_cap;
             sc.stats.repeat_reads += 1;
         }
         for o in 0..2 {
@@ -2139,7 +2218,7 @@ impl Mapper {
             // (only for a read with a few of its level-3 cores in the genome; one with next to
             // none is not from this genome)
             let of_genome = sc.found_best >= 3 && 25 * sc.found_best >= sc.l3_best.max(1);
-            let kn = knobs(self.opt.sensitive);
+            let kn = &self.kn;
             let limit = if best >= 80.0 {
                 if kn.max_loci > 0 {
                     kn.max_loci
@@ -2241,7 +2320,7 @@ impl Mapper {
         let mut screened_ok = false;
         if cands.first().is_some_and(|c| c.2.len() <= 2) && cands.len() > 1 {
             screened_ok = true;
-            let kn = knobs(self.opt.sensitive);
+            let kn = &self.kn;
             let pick = |late: u32, first: u32| if pairs && late > 0 { late } else { first };
             let (screen_m, screen_one, screen_far) = (
                 pick(kn.screen2_m, kn.screen_m),
@@ -2307,7 +2386,7 @@ impl Mapper {
         }
         // Chains close to the best are built. With few anchors in the best chain, one anchor
         // more or less decides a chain's score, so "close" is then wider.
-        let kn = knobs(self.opt.sensitive);
+        let kn = &self.kn;
         let build_cut = if cands.first().is_some_and(|c| c.2.len() < 25) && !self.off(ablation::CUT) {
             kn.cut_few
         } else {
@@ -2535,14 +2614,14 @@ impl Mapper {
             // junction those of where the next block starts.
             let genome_bits = (2.0 * ix.total_len() as f32).log2();
             let floor = |h: &SplicedHit| {
-                if h.anchors <= kn.chance_anchors {
+                if h.anchors <= self.opt.chance_anchors {
                     let introns = h
                         .blocks
                         .windows(2)
                         .filter(|w| w[1].ts - w[0].te >= self.opt.min_intron)
                         .count() as f32;
                     (genome_bits + (n as f32).log2() + 24.0 * introns) as i32
-                } else if h.anchors <= kn.few_anchors {
+                } else if h.anchors <= self.opt.few_anchors {
                     1
                 } else {
                     i32::MIN
@@ -2590,7 +2669,7 @@ impl Mapper {
             let introns = |h: &SplicedHit| {
                 h.blocks
                     .windows(2)
-                    .filter(|w| w[1].ts - w[0].te >= MIN_INTRON_REPORTED)
+                    .filter(|w| w[1].ts - w[0].te >= self.opt.sure_intron)
                     .count()
             };
             if let Some(u) = out
@@ -2615,7 +2694,7 @@ impl Mapper {
             h.primary = true;
             h.unseen = unseen;
         }
-        // A skip under `MIN_INTRON_REPORTED` is an intron or a deletion, and nothing in the
+        // A skip under `sure_intron` is an intron or a deletion, and nothing in the
         // read's bases tells them apart. What does: a known intron is one; otherwise how
         // common such introns are in this genome (from the annotation, when there is one),
         // and the skip's ends, GT or GC at one and AG at the other on the hit's strand
@@ -2635,7 +2714,7 @@ impl Mapper {
             let mut k = 1;
             while k < h.blocks.len() {
                 let (l, r) = (h.blocks[k - 1].te, h.blocks[k].ts);
-                if r < l + MIN_INTRON_REPORTED && !sited(l, r, h.tx_strand) {
+                if r < l + self.opt.sure_intron && !sited(l, r, h.tx_strand) {
                     let b = h.blocks.remove(k);
                     h.blocks[k - 1].te = b.te;
                     h.blocks[k - 1].qe = b.qe;
@@ -2825,9 +2904,9 @@ impl Mapper {
             }
             let span = end.saturating_sub(chain[0].q).max(1);
             let pct = (100 * cover / span).clamp(NOISY_COVER, CLEAN_COVER);
-            let price = UNKNOWN_SITE
-                + ((CLEAN_COVER - pct) * (UNKNOWN_SITE_NOISY - UNKNOWN_SITE) as u32
-                    / (CLEAN_COVER - NOISY_COVER)) as u16;
+            let (clean, noisy) = (self.opt.novel_site_cost, self.opt.novel_site_cost_noisy);
+            let price =
+                clean + ((CLEAN_COVER - pct) * (noisy - clean) as u32 / (CLEAN_COVER - NOISY_COVER)) as u16;
             UNKNOWN.set((price, true));
         }
         if self.debug {
@@ -4709,7 +4788,7 @@ impl Mapper {
         for k in 0..h.blocks.len().saturating_sub(1) {
             let (b0, b1) = (h.blocks[k], h.blocks[k + 1]);
             let (d, a) = (b0.te, b1.ts);
-            if a < d + MIN_INTRON_REPORTED || j.intron(d, a) || !known(d, false) || !known(a, true) {
+            if a < d + self.opt.sure_intron || j.intron(d, a) || !known(d, false) || !known(a, true) {
                 continue;
             }
             let near = j
@@ -5266,6 +5345,20 @@ pub fn sam_unmapped(name: &str, read: &[u8], qual: Option<&[u8]>, out: &mut Vec<
 
 #[cfg(test)]
 mod tests {
+    /// With the default costs a site is priced at its kind's code: the tables of kinds are
+    /// then the tables of costs, as before the costs were settings.
+    #[test]
+    fn default_prices_are_the_kinds_codes() {
+        for k in [0, super::FLANK, super::SEMI, super::ATAC, super::NONCANON] {
+            assert_eq!(super::Prices::DEFAULT.of(k), k);
+        }
+        for t in [&super::DONOR, &super::ACCEPTOR] {
+            assert!(t.iter().flatten().all(|&k| super::Prices::DEFAULT.of(k) == k));
+        }
+        let p = super::Prices::new(1, 2, 3, 4);
+        assert_eq!((p.of(0), p.of(super::FLANK), p.of(super::NONCANON)), (0, 1, 4));
+    }
+
     use super::*;
 
     /// The prefix table as first written, a cell at a time: what the row kernels must reproduce.

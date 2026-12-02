@@ -649,6 +649,14 @@ def test_spliced_mapping(genome, records):
     o = tuned.options
     assert (o["seed_cap"], o["pair_seeds"], o["max_loci"], o["max_hits"], o["min_score"]) == (32, False, 3, 2, 100)
     assert tuned.map(records[0][1]).best.exons == truth[records[0][0].split("|")[0]]
+    # The thresholds of the method are settings too, under the names of the command's options.
+    costs = spearfish.SplicedMapper(genome, noncanonical_cost=15, short_introns="never", max_chains=20)
+    o = costs.options
+    assert (o["noncanonical_cost"], o["short_introns"], o["max_chains"]) == (15, "never", 20)
+    assert (tuned.options["noncanonical_cost"], tuned.options["short_introns"]) == (26, "auto")
+    assert tuned.options["max_chains"] is None
+    with pytest.raises(ValueError, match="invalid setting"):
+        spearfish.SplicedMapper(genome, short_introns="sometimes")
     # The wider search is a setting like the others, per mapper.
     wide = spearfish.SplicedMapper(genome, sensitive=True)
     assert wide.options["sensitive"] is True and tuned.options["sensitive"] is False

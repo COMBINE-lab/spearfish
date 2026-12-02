@@ -18,13 +18,51 @@ use clap::ValueEnum;
 use serde::Serialize;
 use spearfish::Preset;
 use spearfish::genome::{
-    BaseLevel, GenomeIndex, GenomeIndexOptions, GenomeManifest, SpliceOptions, SplicedMapper, output,
+    BaseLevel, GenomeIndex, GenomeIndexOptions, GenomeManifest, ShortIntrons, SpliceOptions, SplicedMapper,
+    output,
 };
 
 use crate::runinfo::{self, Invocation, Usage};
 
 const HEADING: &str = "Mapping";
 const IO: &str = "Input and output";
+/// Settings whose defaults were fitted to data; shown by `--help` only.
+const TUNING: &str = "Tuning (defaults fitted to data; see the genome guide before changing)";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum ShortIntronsArg {
+    /// Yes without an annotation; with one, only if 1% or more of its introns are that short.
+    #[default]
+    Auto,
+    /// Yes, when the skip has GT or GC at one end and AG at the other.
+    Always,
+    /// No: such a skip is a deletion.
+    Never,
+}
+
+/// `CLEAN,NOISY`, or one cost for both; the cost on a noisy read is not the lower.
+fn parse_novel_site_cost(s: &str) -> Result<(u16, u16), String> {
+    let one = |v: &str| match v.trim().parse::<u16>() {
+        Ok(n) if n <= 255 => Ok(n),
+        _ => Err(format!("{v:?} is not a cost from 0 to 255")),
+    };
+    match s.split_once(',') {
+        None => one(s).map(|c| (c, c)),
+        Some((a, b)) => {
+            let (clean, noisy) = (one(a)?, one(b)?);
+            if noisy < clean {
+                return Err(format!(
+                    "the cost on a noisy read ({noisy}) is below that on a clean one ({clean})"
+                ));
+            }
+            Ok((clean, noisy))
+        }
+    }
+}
+
+fn cost() -> clap::builder::RangedI64ValueParser<u16> {
+    clap::value_parser!(u16).range(0..=255)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum BaseLevelArg {
@@ -166,26 +204,77 @@ pub struct GenomeArgs {
     /// Longest intron.
     #[arg(long, value_name = "BASES", default_value_t = 200_000, help_heading = HEADING)]
     pub max_intron: u32,
-    /// A reference skip shorter than this between two seed matches is a deletion, not an
-    /// intron.
-    #[arg(long, value_name = "BASES", default_value_t = 40, hide_short_help = true, help_heading = HEADING)]
-    pub min_intron: u32,
-    /// Aligned hits scoring below this are dropped.
-    #[arg(long, value_name = "SCORE", default_value_t = 100, hide_short_help = true, help_heading = HEADING)]
+    /// Aligned hits scoring below this are dropped (matched bases score 2 each).
+    #[arg(long, value_name = "SCORE", default_value_t = 100, help_heading = HEADING)]
     pub min_splice_score: i32,
-    /// Seeds with more occurrences than this are not used (unless the read gets no hit).
-    #[arg(long, value_name = "N", default_value_t = 64, hide_short_help = true, help_heading = HEADING)]
-    pub seed_cap: usize,
-    /// Loci chained per read.
-    #[arg(long, value_name = "N", default_value_t = 8, hide_short_help = true, help_heading = HEADING)]
-    pub max_loci: usize,
     /// Search wider for each read's place (more chains per read, weak candidates kept longer): more reads placed
     /// and fewer misplaced, most of all among near-identical copies; slower.
     #[arg(long, help_heading = HEADING)]
     pub sensitive: bool,
+    /// Cost of a splice site that is none of GT/GC/AT..AG/AC and not in the annotation (a
+    /// mismatch costs 6).
+    #[arg(long, value_name = "COST", default_value_t = 26, value_parser = cost(), help_heading = HEADING)]
+    pub noncanonical_cost: u16,
+    /// With an annotation: extra cost of a splice site that is not in it, on a clean read and
+    /// on a noisy one (one value: the same on both). Higher holds reads to known sites.
+    #[arg(
+        long,
+        value_name = "CLEAN,NOISY",
+        default_value = "5,20",
+        value_parser = parse_novel_site_cost,
+        help_heading = HEADING
+    )]
+    pub novel_site_cost: (u16, u16),
+    /// Whether a skip of --min-intron to --sure-intron bases that is not a known intron can
+    /// be reported as an intron (genomes with short introns need it).
+    #[arg(long, value_enum, value_name = "WHEN", default_value = "auto", help_heading = HEADING)]
+    pub short_introns: ShortIntronsArg,
+    /// A reference skip shorter than this between two seed matches is a deletion, not an
+    /// intron.
+    #[arg(long, value_name = "BASES", default_value_t = 40, hide_short_help = true, help_heading = TUNING)]
+    pub min_intron: u32,
+    /// A skip of at least this many bases is always an intron; a shorter one only if it is a
+    /// known intron or --short-introns allows it.
+    #[arg(long, value_name = "BASES", default_value_t = 60, hide_short_help = true, help_heading = TUNING)]
+    pub sure_intron: u32,
+    /// Cost of the GC end of a GC..AG intron.
+    #[arg(long, value_name = "COST", default_value_t = 11, value_parser = cost(), hide_short_help = true, help_heading = TUNING)]
+    pub gc_ag_cost: u16,
+    /// Cost of each end of an AT..AC intron.
+    #[arg(long, value_name = "COST", default_value_t = 14, value_parser = cost(), hide_short_help = true, help_heading = TUNING)]
+    pub at_ac_cost: u16,
+    /// Cost of a GT not followed by A or G, and of an AG not preceded by C or T.
+    #[arg(long, value_name = "COST", default_value_t = 5, value_parser = cost(), hide_short_help = true, help_heading = TUNING)]
+    pub splice_flank_cost: u16,
+    /// Seeds with more occurrences than this are not used (unless the read gets no hit).
+    #[arg(long, value_name = "N", default_value_t = 64, hide_short_help = true, help_heading = TUNING)]
+    pub seed_cap: usize,
+    /// The seed cap for a read from a repeat (a third or more of its seeds over --seed-cap).
+    #[arg(long, value_name = "N", default_value_t = 256, hide_short_help = true, help_heading = TUNING)]
+    pub repeat_seed_cap: usize,
+    /// The seed cap of a last attempt on a read that got no hit.
+    #[arg(long, value_name = "N", default_value_t = 1000, hide_short_help = true, help_heading = TUNING)]
+    pub seed_cap_retry: usize,
+    /// Loci chained per read.
+    #[arg(long, value_name = "N", default_value_t = 8, hide_short_help = true, help_heading = TUNING)]
+    pub max_loci: usize,
+    /// Chains built into alignments per read [default: 12; 32 with --sensitive].
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..), hide_short_help = true, help_heading = TUNING)]
+    pub max_chains: Option<u32>,
+    /// A best hit under --min-splice-score on at most this many seed matches must score as
+    /// a chance match would not (0: no such test).
+    #[arg(long, value_name = "N", default_value_t = 4, hide_short_help = true, help_heading = TUNING)]
+    pub chance_anchors: u32,
+    /// Such a hit on at most this many seed matches must score above zero; on more it is kept.
+    #[arg(long, value_name = "N", default_value_t = 8, hide_short_help = true, help_heading = TUNING)]
+    pub few_anchors: u32,
+    /// Junction cost per read base, in 64ths, from which unexplained read bases are searched
+    /// for a missed exon (lower: more searches, slower).
+    #[arg(long, value_name = "N", default_value_t = 16, hide_short_help = true, help_heading = TUNING)]
+    pub exon_search_trigger: u32,
     /// Use pairs of shorter seeds only for reads the main seeds anchor weakly (faster on
     /// accurate reads, loses a little on noisy ones).
-    #[arg(long, hide_short_help = true, help_heading = HEADING)]
+    #[arg(long, hide_short_help = true, help_heading = TUNING)]
     pub no_pair_seeds: bool,
 }
 
@@ -206,6 +295,23 @@ impl GenomeArgs {
         o.max_loci = self.max_loci;
         o.sensitive = self.sensitive;
         o.pair_seeds = !self.no_pair_seeds;
+        o.noncanonical_cost = self.noncanonical_cost;
+        o.gc_ag_cost = self.gc_ag_cost;
+        o.at_ac_cost = self.at_ac_cost;
+        o.splice_flank_cost = self.splice_flank_cost;
+        (o.novel_site_cost, o.novel_site_cost_noisy) = self.novel_site_cost;
+        o.sure_intron = self.sure_intron;
+        o.short_introns = match self.short_introns {
+            ShortIntronsArg::Auto => ShortIntrons::Auto,
+            ShortIntronsArg::Always => ShortIntrons::Always,
+            ShortIntronsArg::Never => ShortIntrons::Never,
+        };
+        o.max_chains = self.max_chains.map(|n| n as usize);
+        o.repeat_seed_cap = self.repeat_seed_cap;
+        o.seed_cap_retry = self.seed_cap_retry;
+        o.chance_anchors = self.chance_anchors;
+        o.few_anchors = self.few_anchors;
+        o.exon_search_trigger = self.exon_search_trigger;
         o
     }
 }
@@ -562,5 +668,30 @@ mod tests {
             .a;
         assert_eq!(a.options(Preset::Ont).max_hits, 5);
         assert_eq!(a.options(Preset::Ont).base_level, BaseLevel::Affine);
+        // The tuning options reach the library's settings under the same names.
+        let a = Cli::try_parse_from([
+            "x",
+            "--noncanonical-cost=40",
+            "--novel-site-cost=8",
+            "--short-introns=never",
+            "--sure-intron=50",
+            "--max-chains=20",
+            "--repeat-seed-cap=128",
+            "--chance-anchors=0",
+        ])
+        .unwrap()
+        .a;
+        let o = a.options(Preset::Ont);
+        assert_eq!(
+            (o.noncanonical_cost, o.novel_site_cost, o.novel_site_cost_noisy),
+            (40, 8, 8)
+        );
+        assert_eq!((o.short_introns, o.sure_intron), (ShortIntrons::Never, 50));
+        assert_eq!(
+            (o.max_chains, o.repeat_seed_cap, o.chance_anchors),
+            (Some(20), 128, 0)
+        );
+        assert!(Cli::try_parse_from(["x", "--novel-site-cost=9,3"]).is_err());
+        assert!(Cli::try_parse_from(["x", "--noncanonical-cost=300"]).is_err());
     }
 }

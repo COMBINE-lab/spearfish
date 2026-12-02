@@ -194,7 +194,9 @@ splice sites, junctions and exons are preferred where a read fits them, and junc
 it are still found. `SplicedMapper` takes settings by keyword, as `Mapper` does: the common ones
 are `secondary` (secondary alignments per read), `base_level` (`"blocks"`, `"edits"` or
 `"affine"`) and `max_intron`; `spearfish.SPLICE_SETTINGS` names them all, and `mapper.options`
-shows the values in use. `map_file` writes any of
+shows the values in use. The thresholds of the method are settings too, under the names of the
+`map-spliced` options (`noncanonical_cost=15`, `short_introns="never"`, `max_chains=20`); the
+guide page "Tuning the spliced mapper" explains them. `map_file` writes any of
 `paf=`, `sam=` and `bam=`; SAM and BAM carry base qualities and unmapped reads unless
 `qualities=False` or `unmapped=False`.
 

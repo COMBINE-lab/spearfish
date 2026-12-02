@@ -124,6 +124,24 @@ produces when it maps at all, so a filter on mapping quality removes them.
 places a few more reads and misplaces fewer, most of all in genomes with many near-identical
 copies, and takes more time.
 
+## Changing the settings
+
+The defaults were fitted to human, mouse and fly reads and need no change for most runs. A
+few settings say something about your genome or annotation that the mapper cannot know:
+
+| Option | Default | Change it when |
+| --- | --- | --- |
+| `--max-intron BASES` | 200000 | the genome's introns are much longer or much shorter |
+| `--min-splice-score SCORE` | 100 | short alignments should be kept (lower) or dropped (higher) |
+| `--noncanonical-cost COST` | 26 | introns with unusual splice sites are common (lower) |
+| `--novel-site-cost CLEAN,NOISY` | 5,20 | the annotation deserves more trust (higher) or less (lower) |
+| `--short-introns auto\|always\|never` | auto | a short-intron genome has a sparse annotation (`always`) |
+
+`spearfish map-spliced --help` lists further thresholds under "Tuning": seed caps, the
+number of candidates per read, the rules for weak hits, and the other splice-site costs.
+[Tuning the spliced mapper](/spearfish/guide/genome-tuning/) explains every one, says when
+to change it, and lists the constants that stay fixed.
+
 Each run writes a record next to its first output file (`reads.bam.meta.json`, or `--meta`):
 the build, the command line, the index, the annotation, every parameter, and the counts of
 reads, mapped reads and spliced reads.

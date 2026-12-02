@@ -74,6 +74,18 @@
   chained (6), with more chains of one locus. When more chains qualify than are built, they
   are ranked first by the read bases that match along their seed matches' diagonals, so that
   among many copies of a repeat family the ones built are the likeliest.
+- **Settings of `map-spliced` that were constants.** The splice-site costs
+  (`--noncanonical-cost`, `--gc-ag-cost`, `--at-ac-cost`, `--splice-flank-cost`), the cost of
+  a site outside the annotation (`--novel-site-cost CLEAN,NOISY`), whether an unannotated
+  skip of 40 to 59 bases can be an intron (`--short-introns auto|always|never`, with
+  `--sure-intron`), the seed cap for reads from repeats (`--repeat-seed-cap`, and
+  `--seed-cap-retry`), the chains built per read (`--max-chains`), the rules for a best hit
+  under the minimum score (`--chance-anchors`, `--few-anchors`) and `--exon-search-trigger`
+  are now options, in `SpliceOptions` and in Python under the same names. The defaults are
+  the former constants and the output with them is unchanged. `map-spliced -h` shows the
+  main ones and `--help` the rest under "Tuning"; the new guide page "Tuning the spliced
+  mapper" explains each and lists what stays fixed. The experiment variables
+  `SF_CHANCE_ANCHORS` and `SF_FEW_ANCHORS` are gone.
 - **`map-spliced --sensitive`** (`SpliceOptions::sensitive`, Python `sensitive=True`) widens the search further: more
   chains per read, and lower cuts for weak candidates and for reads with few seed
   matches. More reads are placed and fewer misplaced, most of all among near-identical
