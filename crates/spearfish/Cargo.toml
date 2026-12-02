@@ -36,10 +36,13 @@ default = ["fasta", "rad", "genome"]
 # FASTA/FASTQ input helpers (read_transcripts, Index::build_from_fasta) via paraseq.
 fasta = ["dep:paraseq", "dep:flate2", "dep:niffler", "dep:bzip2"]
 # Spliced mapping to a genome (the `genome` module).
-genome = ["dep:splice"]
-# BAM output's DEFLATE engine for the genome mode (default: zlib-rs).
+genome = ["dep:splice", "splice?/zflate"]
+# BAM output's DEFLATE engine for the genome mode. The default is zflate, a Rust port of
+# libdeflate: as fast as the others and about a quarter smaller files at the default level.
+# `bam-libdeflate` selects the C library and `bam-zlib-rs` zlib-rs (the engine before 0.4).
 bam-zflate = ["splice?/zflate"]
 bam-libdeflate = ["splice?/libdeflate"]
+bam-zlib-rs = ["splice?/zlib-rs"]
 # RAD output for oarfish (output::rad_writer, output::rad_record).
 rad = ["dep:long-read-rad"]
 

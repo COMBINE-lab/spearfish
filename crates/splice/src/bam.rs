@@ -2,8 +2,8 @@
 //!
 //! A BGZF file is a series of independent gzip members, so worker threads can each turn their
 //! records into complete blocks and the writer only has to append bytes in order. The DEFLATE
-//! engine is chosen at build time: `zlib-rs` through flate2 (the default), or with a build
-//! feature `zflate` (a Rust port of libdeflate; fastest, needs Rust 1.91) or `libdeflate` (the C
+//! engine is chosen at build time: `zflate` (a Rust port of libdeflate) as the `spearfish` crate
+//! builds it, `zlib-rs` through flate2 without a feature or with `zlib-rs`, or `libdeflate` (the C
 //! library). The record encoder does not
 //! depend on the engine, so their outputs decompress to the same bytes.
 
@@ -19,16 +19,21 @@ pub struct Level(pub u8);
 
 /// The name of the DEFLATE engine this build uses.
 pub fn engine() -> &'static str {
-    if cfg!(feature = "zflate") {
-        "zflate"
+    if cfg!(feature = "zlib-rs") {
+        "zlib-rs"
     } else if cfg!(feature = "libdeflate") {
         "libdeflate"
+    } else if cfg!(feature = "zflate") {
+        "zflate"
     } else {
         "zlib-rs"
     }
 }
 
-#[cfg(feature = "zflate")]
+// Each engine keeps one compressor per thread and level: making one costs an allocation of
+// a few hundred kilobytes, and a block is compressed every 64 KiB of records.
+
+#[cfg(all(feature = "zflate", not(any(feature = "zlib-rs", feature = "libdeflate"))))]
 fn deflate(src: &[u8], level: Level, dst: &mut [u8]) -> (usize, u32) {
     thread_local! {
         static C: std::cell::RefCell<Option<(u8, zflate::Compressor)>> = const { std::cell::RefCell::new(None) };
@@ -51,33 +56,62 @@ fn deflate(src: &[u8], level: Level, dst: &mut [u8]) -> (usize, u32) {
     })
 }
 
-#[cfg(all(feature = "libdeflate", not(feature = "zflate")))]
+#[cfg(all(feature = "libdeflate", not(feature = "zlib-rs")))]
 fn deflate(src: &[u8], level: Level, dst: &mut [u8]) -> (usize, u32) {
-    let l = libdeflater::CompressionLvl::new(level.0 as i32).expect("level 0 to 12");
-    let n = libdeflater::Compressor::new(l)
-        .deflate_compress(src, dst)
-        .expect("output buffer large enough");
-    (n, libdeflater::crc32(src))
+    thread_local! {
+        static C: std::cell::RefCell<Option<(u8, libdeflater::Compressor)>> = const { std::cell::RefCell::new(None) };
+    }
+    C.with_borrow_mut(|c| {
+        if c.as_ref().is_none_or(|x| x.0 != level.0) {
+            let l = libdeflater::CompressionLvl::new(level.0 as i32).expect("level 0 to 12");
+            *c = Some((level.0, libdeflater::Compressor::new(l)));
+        }
+        let n = c
+            .as_mut()
+            .unwrap()
+            .1
+            .deflate_compress(src, dst)
+            .expect("output buffer large enough");
+        (n, libdeflater::crc32(src))
+    })
 }
 
-#[cfg(not(any(feature = "zflate", feature = "libdeflate")))]
+#[cfg(any(feature = "zlib-rs", not(any(feature = "zflate", feature = "libdeflate"))))]
 fn deflate(src: &[u8], level: Level, dst: &mut [u8]) -> (usize, u32) {
-    let mut c = flate2::Compress::new(flate2::Compression::new(level.0.min(9) as u32), false);
-    c.compress(src, dst, flate2::FlushCompress::Finish)
-        .expect("output buffer large enough");
-    let mut h = flate2::Crc::new();
-    h.update(src);
-    (c.total_out() as usize, h.sum())
+    thread_local! {
+        static C: std::cell::RefCell<Option<(u8, flate2::Compress)>> = const { std::cell::RefCell::new(None) };
+    }
+    C.with_borrow_mut(|c| {
+        if c.as_ref().is_none_or(|x| x.0 != level.0) {
+            let l = flate2::Compression::new(level.0.min(9) as u32);
+            *c = Some((level.0, flate2::Compress::new(l, false)));
+        }
+        let c = &mut c.as_mut().unwrap().1;
+        c.reset();
+        c.compress(src, dst, flate2::FlushCompress::Finish)
+            .expect("output buffer large enough");
+        let mut h = flate2::Crc::new();
+        h.update(src);
+        (c.total_out() as usize, h.sum())
+    })
 }
 
 /// Append `data` to `out` as complete BGZF blocks.
 pub fn bgzf(data: &[u8], level: Level, out: &mut Vec<u8>) {
-    let mut buf = vec![0u8; BLOCK + BLOCK / 8 + 1024];
+    /// The most a block's compressed bytes can take.
+    const ROOM: usize = BLOCK + BLOCK / 8 + 1024;
+    out.reserve(data.len() / 3 + 64);
     for blk in data.chunks(BLOCK) {
-        let (n, crc) = deflate(blk, level, &mut buf);
-        out.extend_from_slice(&[0x1f, 0x8b, 8, 4, 0, 0, 0, 0, 0, 0xff, 6, 0, b'B', b'C', 2, 0]);
-        out.extend_from_slice(&((n + 25) as u16).to_le_bytes());
-        out.extend_from_slice(&buf[..n]);
+        // (each block is compressed into its place in `out`: header, then room for the
+        // bytes, cut back to what the compressor wrote)
+        let at = out.len();
+        out.extend_from_slice(&[
+            0x1f, 0x8b, 8, 4, 0, 0, 0, 0, 0, 0xff, 6, 0, b'B', b'C', 2, 0, 0, 0,
+        ]);
+        out.resize(at + 18 + ROOM, 0);
+        let (n, crc) = deflate(blk, level, &mut out[at + 18..]);
+        out[at + 16..at + 18].copy_from_slice(&((n + 25) as u16).to_le_bytes());
+        out.truncate(at + 18 + n);
         out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&(blk.len() as u32).to_le_bytes());
     }
@@ -145,16 +179,29 @@ fn cigar(blocks: &[Block], qlen: u32, out: &mut Vec<u32>) {
     }
 }
 
-/// 4-bit code of a base.
-fn code4(b: u8) -> u8 {
-    match b.to_ascii_uppercase() {
-        b'A' => 1,
-        b'C' => 2,
-        b'G' => 4,
-        b'T' | b'U' => 8,
-        _ => 15,
+/// The 4-bit code of each byte as a base (`=ACMGRSVTWYHKDBN`; anything but A, C, G, T and U
+/// is N), and the code of its complement.
+const fn codes(complement: bool) -> [u8; 256] {
+    let mut t = [15u8; 256];
+    let pairs = [
+        (b'A', 1u8, 8u8),
+        (b'C', 2, 4),
+        (b'G', 4, 2),
+        (b'T', 8, 1),
+        (b'U', 8, 1),
+    ];
+    let mut i = 0;
+    while i < pairs.len() {
+        let (b, code, comp) = pairs[i];
+        let c = if complement { comp } else { code };
+        t[b as usize] = c;
+        t[b.to_ascii_lowercase() as usize] = c;
+        i += 1;
     }
+    t
 }
+static CODE: [u8; 256] = codes(false);
+static COMP: [u8; 256] = codes(true);
 
 /// The fixed fields, name, CIGAR, bases and qualities of a record; returns where the record
 /// starts, for [`finish`]. `seq` and `qual` are as sequenced, and reversed here for a
@@ -191,29 +238,36 @@ fn start(
     for &c in ops.iter().take(65535) {
         out.extend_from_slice(&c.to_le_bytes());
     }
-    // 4-bit bases, in the orientation the read maps in
-    let comp = |c: u8| match c {
-        1 => 8,
-        2 => 4,
-        4 => 2,
-        8 => 1,
-        x => x,
-    };
-    let at = |i: usize| {
-        if reverse {
-            comp(code4(seq[seq.len() - 1 - i]))
-        } else {
-            code4(seq[i])
+    // 4-bit bases, in the orientation the read maps in, two to a byte
+    let at = out.len();
+    out.resize(at + seq.len().div_ceil(2), 0);
+    let packed = &mut out[at..];
+    if reverse {
+        for (o, p) in packed.iter_mut().zip(seq.rchunks(2)) {
+            *o = COMP[p[p.len() - 1] as usize] << 4 | if p.len() == 2 { COMP[p[0] as usize] } else { 0 };
         }
-    };
-    for i in (0..seq.len()).step_by(2) {
-        out.push(at(i) << 4 | if i + 1 < seq.len() { at(i + 1) } else { 0 });
+    } else {
+        for (o, p) in packed.iter_mut().zip(seq.chunks(2)) {
+            *o = CODE[p[0] as usize] << 4 | if p.len() == 2 { CODE[p[1] as usize] } else { 0 };
+        }
     }
     // Phred qualities (0xff: none)
+    let at = out.len();
     match qual.filter(|q| q.len() == seq.len()) {
-        Some(q) if reverse => out.extend(q.iter().rev().map(|&c| c.saturating_sub(33))),
-        Some(q) => out.extend(q.iter().map(|&c| c.saturating_sub(33))),
-        None => out.extend(std::iter::repeat_n(0xff, seq.len())),
+        Some(q) => {
+            out.resize(at + q.len(), 0);
+            let dst = &mut out[at..];
+            if reverse {
+                for (o, &c) in dst.iter_mut().zip(q.iter().rev()) {
+                    *o = c.saturating_sub(33);
+                }
+            } else {
+                for (o, &c) in dst.iter_mut().zip(q) {
+                    *o = c.saturating_sub(33);
+                }
+            }
+        }
+        None => out.resize(at + seq.len(), 0xff),
     }
     start
 }

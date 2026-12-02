@@ -16,8 +16,7 @@ seeds.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true
 anyhow.workspace = true
-# DEFLATE for BAM output: zlib-rs (through flate2) by default; the features below swap in a
-# faster engine.
+# DEFLATE for BAM output: zlib-rs (through flate2) unless a feature below names another engine.
 flate2.workspace = true
 zflate = { version = "1.0.0", optional = true }
 libdeflater = { version = "1.19", optional = true }
@@ -28,9 +27,11 @@ ksw2rs = "0.3.1"
 [features]
 # The development drivers `gmap` and `genome_probe` (the supported command is `spearfish`).
 dev-bins = []
-# BAM output's DEFLATE engine (default: zlib-rs).
+# BAM output's DEFLATE engine: zlib-rs without a feature; `zlib-rs` wins over `libdeflate`,
+# which wins over `zflate` (the `spearfish` crate turns `zflate` on).
 zflate = ["dep:zflate"]
 libdeflate = ["dep:libdeflater"]
+zlib-rs = []
 
 [[bin]]
 name = "gmap"

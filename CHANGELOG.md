@@ -74,6 +74,12 @@
   chained (6), with more chains of one locus. When more chains qualify than are built, they
   are ranked first by the read bases that match along their seed matches' diagonals, so that
   among many copies of a repeat family the ones built are the likeliest.
+- **BAM output.** The default DEFLATE engine is now zflate (a Rust port of libdeflate): as
+  fast as zlib-rs and files about a quarter smaller at the default level. The build features
+  `bam-zlib-rs` and `bam-libdeflate` select the other engines. Each thread keeps its
+  compressor between blocks, blocks are compressed in place, and bases are packed from a
+  table: writing BAM takes about half the extra instructions over PAF that it took. The
+  records are unchanged.
 - **Weak hits in simple repeats.** A microsatellite or other stretch of mostly two bases
   matches repeats of its kind all over the genome, in either reading direction. A read's best
   hit is now dropped when it rests on eight seed matches or fewer, spans under a quarter of
