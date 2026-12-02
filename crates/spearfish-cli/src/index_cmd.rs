@@ -51,7 +51,7 @@ pub struct Args {
     max_occ: u32,
     /// Genome: seed the homopolymer-compressed sequence (a smaller index that finds fewer
     /// exons; not the default).
-    #[arg(long, requires = "genome", hide_short_help = true, help_heading = "Genome")]
+    #[arg(long, requires = "genome", hide = true, help_heading = "Genome")]
     genome_hpc: bool,
     /// Output index file (its manifest is also written as <FILE>.json).
     #[arg(short, long, value_name = "FILE")]

@@ -612,7 +612,7 @@ def test_genome_index(genome, tmp_path):
 def test_spliced_mapping(genome, records):
     truth = annotated_exons()
     mapper = spearfish.SplicedMapper(genome, "ont", threads=2)
-    assert mapper.preset == "ont" and mapper.threads == 2 and mapper.index is genome
+    assert mapper.preset == "ont-cdna" and mapper.threads == 2 and mapper.index is genome
     assert mapper.options["max_hits"] == 1 and mapper.options["sense_reads"] is False
     for header, seq in records:
         tid = header.split("|")[0]
@@ -635,7 +635,7 @@ def test_spliced_mapping(genome, records):
     with pytest.raises(ValueError, match="names"):
         mapper.map_batch(["ACGT"], ["a", "b"])
     assert not mapper.map("ACGT" * 100).is_mapped and mapper.map("ACGT" * 100).best is None
-    affine = spearfish.SplicedMapper(genome, "drna", base_level="affine", secondary=2)
+    affine = spearfish.SplicedMapper(genome, "ont-drna", base_level="affine", secondary=2)
     a = affine.map(records[0][1]).best
     assert a.edits == 0 and affine.options["sense_reads"] is True and affine.options["max_hits"] == 3
     with pytest.raises(ValueError):

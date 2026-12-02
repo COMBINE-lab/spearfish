@@ -10,16 +10,20 @@ use spearfish::{ChainerKind, MapSettings, Preset, RescueWindow, Strands};
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
 pub enum PresetArg {
-    /// ONT cDNA (both orientations, minimap2 map-ont scores).
+    /// ONT cDNA (both orientations, minimap2 map-ont scores). `ont-cdna` is also accepted.
     #[default]
+    #[value(alias = "ont-cdna")]
     Ont,
-    /// ONT direct RNA (sense orientation only).
+    /// ONT direct RNA (sense orientation only). `ont-drna` is also accepted.
+    #[value(alias = "ont-drna")]
     Drna,
     /// PacBio HiFi (minimap2 map-hifi scores; the poly(A)-tailed orientation first).
     Hifi,
     /// ONT cDNA as 0.1.0 mapped it: faster, less accurate, reports every read with a chain.
+    #[value(alias = "ont-cdna-fast")]
     OntFast,
     /// ONT direct RNA as 0.1.0 mapped it.
+    #[value(alias = "ont-drna-fast")]
     DrnaFast,
     /// PacBio HiFi as 0.1.0 mapped it.
     HifiFast,

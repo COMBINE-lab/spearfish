@@ -12,7 +12,7 @@ spliced to a genome.
 Spliced mapping to a genome:
 
 >>> genome = spearfish.GenomeIndex.load("genome.sfg", annotation="genes.gtf")   # annotation optional
->>> smapper = spearfish.SplicedMapper(genome, "ont")
+>>> smapper = spearfish.SplicedMapper(genome, "ont-cdna")
 >>> smapper.map("ACGT...").best.exons                        # [(start, end), ...]
 >>> smapper.map_file("reads.fq.gz", bam="reads.bam")         # straight to BAM, in Rust
 

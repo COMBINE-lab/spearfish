@@ -578,7 +578,7 @@ impl SpliceOptions {
     /// strand; the other presets differ only for a transcriptome.
     pub fn preset(p: Preset) -> Self {
         SpliceOptions {
-            sense_reads: p.name().starts_with("drna"),
+            sense_reads: matches!(p, Preset::Drna | Preset::DrnaFast),
             ..Default::default()
         }
     }

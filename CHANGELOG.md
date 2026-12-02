@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
 - **Spliced mapping to a genome.** `spearfish index --genome genome.fa -o genome.sfg` builds a
   genome index, and the new command `spearfish map-spliced` maps reads to it with introns.
@@ -8,7 +8,7 @@
   `--bam-level`), with introns as `N`. By default an alignment is its exon blocks;
   `--base-level edits|affine` aligns each block base by base. Known transcripts are optional
   and are given when mapping (`-a`/`--annotation`: GTF, GFF3 or BED12, plain or compressed);
-  the index stores none. `--secondary N`, `--max-intron` and `--preset ont|drna|hifi` apply.
+  the index stores none. `--secondary N`, `--max-intron` and `--preset ont-cdna|ont-drna|hifi` apply.
   SAM and BAM carry base qualities for FASTQ reads and a record for each unmapped read
   (`--no-qualities` and `--no-unmapped` leave them out).
   `map` and `map-spliced` each refuse the other's kind of index and name the command to use.
@@ -151,6 +151,11 @@
   defaults: mimalloc's environment variables still win, and `MIMALLOC_ARENA_EAGER_COMMIT=2
   MIMALLOC_PURGE_DELAY=10 MIMALLOC_PAGE_COMMIT_ON_DEMAND=0` gives the allocator as it was.
   Linux and macOS only.
+- **Preset names.** `map-spliced --preset` takes `ont-cdna` (the default), `ont-drna` and
+  `hifi`: direct RNA is an ONT protocol too, so the names say which ONT protocol made the
+  reads. `map` keeps `ont`, `drna` and `hifi` (and the `-fast` presets), and its run records
+  and RAD files hold those names as before. Each command accepts both spellings, as do
+  `Preset::from_str` and the Python classes; `Preset::protocol_name` gives the longer one.
 - The minimum supported Rust version is 1.91 (it was 1.89): the affine alignment of the
   base-level output needs it.
 

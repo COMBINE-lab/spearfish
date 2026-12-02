@@ -20,9 +20,9 @@ alignment is restricted to the read segments where tied isoforms differ.
 Documentation: https://combine-lab.github.io/spearfish/ (source in `website/`; preview locally
 with `cd website && npm install && npm run dev`).
 
-**Status:** 0.3.0. Each hit now carries a quantification score next to its mapping score, and
-the library and RAD records gained fields for it: see [CHANGELOG.md](CHANGELOG.md). Interfaces may
-change before 1.0.
+**Status:** 0.4.0. Reads can now be mapped, spliced, to a genome (`index --genome` and
+`map-spliced`); mapping to a transcriptome is as in 0.3: see [CHANGELOG.md](CHANGELOG.md).
+Interfaces may change before 1.0.
 
 ## Install
 
@@ -65,7 +65,7 @@ spearfish map transcripts.sfi reads.fq.gz --preset ont -o reads.tsv   # and/or -
 | `doctor` | Report the build and machine and run a self-test; `--index` also checks an index. |
 | `completions`, `man` | Shell completions and man pages. |
 
-Presets (`--preset ont|drna|hifi`) set every default (`ont-fast`, `drna-fast` and `hifi-fast`
+Presets (`map --preset ont|drna|hifi`; `ont-cdna` and `ont-drna` are accepted for the first two) set every default (`ont-fast`, `drna-fast` and `hifi-fast`
 map as 0.1.0 did: faster, less accurate); any setting can be changed with its flag, and
 `spearfish map --print-params` prints the parameters a run would use. `-h` lists the common
 flags, `--help` all of them.
@@ -81,15 +81,20 @@ Reads can also be mapped to a genome, with introns. `index --genome` builds the 
 
 ```sh
 spearfish index --genome genome.fa.gz -o genome.sfg
-spearfish map-spliced genome.sfg reads.fq.gz --preset ont --bam reads.bam   # or --sam, --paf (default: PAF on stdout)
+spearfish map-spliced genome.sfg reads.fq.gz --preset ont-cdna --bam reads.bam   # or --sam, --paf (default: PAF on stdout)
 spearfish map-spliced genome.sfg reads.fq.gz -a annotation.gtf.gz --bam reads.bam   # known transcripts are optional
 ```
 
 The index needs no annotation and stores none. Known transcripts (`-a`: GTF, GFF3 or BED12; or a BED list of introns, as minimap2 reads and writes)
 are given when mapping; junctions outside them are still found. By default an alignment is
 its exon blocks, with introns as `N` in the CIGAR, which is what quantification and transcript
-discovery read; `--base-level edits|affine` adds a base-level alignment of each block. See the
+discovery read; `--base-level edits|affine` adds a base-level alignment of each block.
+`--preset` is `ont-cdna` (the default), `ont-drna` or `hifi`. See the
 [guide](https://combine-lab.github.io/spearfish/guide/genome/).
+
+> **Coming from minimap2?** minimap2's CIGARs hold every mismatch run and indel; spearfish's
+> default CIGAR holds only exon blocks and introns. Add `--base-level affine` for a CIGAR like
+> minimap2's (or `--base-level edits` for the fewest edits, at less cost).
 
 ## Quantification
 
@@ -114,7 +119,7 @@ release that embeds spearfish 0.3.
 
 ## As a library
 
-`spearfish = "0.3"` in `Cargo.toml`:
+`spearfish = "0.4"` in `Cargo.toml`:
 
 ```rust
 use std::sync::Arc;

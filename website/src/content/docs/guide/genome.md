@@ -9,7 +9,7 @@ tool that reads the alignments works in genome coordinates.
 
 ```sh
 spearfish index --genome genome.fa.gz -o genome.sfg
-spearfish map-spliced genome.sfg reads.fastq.gz --preset ont -t 16 --bam reads.bam
+spearfish map-spliced genome.sfg reads.fastq.gz --preset ont-cdna -t 16 --bam reads.bam
 ```
 
 `index --genome` says that the FASTA is a genome, and `map-spliced` maps reads to the index it
@@ -32,6 +32,13 @@ If you need a base-level alignment, ask for it with `--base-level`:
 | `edits` | the alignment with the fewest edits | counting mismatches, `NM` |
 | `affine` | an alignment with affine gap costs, as minimap2 places indels | variant calling and other tools that read indels |
 
+:::note[Coming from minimap2?]
+minimap2 aligns every base, so its CIGARs hold each mismatch run, insertion and deletion.
+spearfish's default CIGAR holds the exon blocks and the introns between them. For a CIGAR like
+minimap2's, add `--base-level affine`; `--base-level edits` is cheaper and places indels by
+edit count. The locus, strand and junctions are the same at all three levels.
+:::
+
 ## Building the index
 
 ```sh
@@ -42,6 +49,11 @@ The FASTA can be plain or compressed (gzip, bzip2, zstd). Sequence names are the
 the first white space. The index needs no annotation and stores none, so one index serves
 every annotation and every run. A human genome index is a few gigabytes and takes a few
 minutes to build. `spearfish inspect genome.sfg` shows what a file holds and what built it.
+
+Seeds with more than `--max-occ` copies in the genome (default 1000) are left out of the
+index; they come from repeats. Mapping never uses a seed with more copies than that (see
+`--seed-cap-retry` in [Tuning](/spearfish/guide/genome-tuning/)), so a lower value gives a
+smaller index and limits what mapping can use.
 
 A genome index and a transcriptome index are different files. `map` and `map-spliced` each
 refuse the other's index and name the command to use.
@@ -74,9 +86,12 @@ index, the run stops with an error.
 
 | Preset | Reads | Effect for a genome |
 | --- | --- | --- |
-| `ont` (default) | ONT cDNA | both orientations; the transcript strand comes from the splice sites |
-| `drna` | ONT direct RNA | reads are the transcript's sense strand, so splice sites are sought on one strand |
-| `hifi` | PacBio HiFi, Kinnex, Iso-Seq | as `ont` |
+| `ont-cdna` (default) | ONT cDNA (PCR-cDNA and direct cDNA) | both orientations; the transcript strand comes from the splice sites |
+| `ont-drna` | ONT direct RNA | reads are the transcript's sense strand, so splice sites are sought on one strand |
+| `hifi` | PacBio HiFi, Kinnex, Iso-Seq | as `ont-cdna` |
+
+Direct RNA is an ONT protocol too, so the names say which ONT protocol made the reads. `map`
+calls the same two presets `ont` and `drna`; each command accepts both spellings.
 
 ## Output
 

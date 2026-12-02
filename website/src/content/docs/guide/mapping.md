@@ -26,7 +26,8 @@ Any combination of:
 ## Presets
 
 Choose the preset that matches how the reads were made. It sets the defaults of every other
-setting.
+setting. `ont` and `drna` can also be written `ont-cdna` and `ont-drna`, the names
+`map-spliced` shows.
 
 | Preset | Reads | What it sets |
 | --- | --- | --- |

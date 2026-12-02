@@ -1435,7 +1435,7 @@ fn genome_index_and_spliced_map_on_toy() {
     assert_eq!(meta["kind"], "spearfish-genome-map-run");
     assert_eq!(meta["index"]["kind"], "genome");
     assert_eq!(meta["annotation"]["transcripts"], 6);
-    assert_eq!(meta["preset"], "drna");
+    assert_eq!(meta["preset"], "ont-drna");
     assert_eq!(meta["parameters"]["sense_reads"], true);
     assert_eq!(meta["parameters"]["max_hits"], 3);
     assert_eq!(

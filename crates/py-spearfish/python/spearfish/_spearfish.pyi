@@ -246,7 +246,7 @@ class SplicedMapper:
     def __init__(
         self,
         index: GenomeIndex,
-        preset: Literal["ont", "drna", "hifi"] = "ont",
+        preset: Literal["ont-cdna", "ont-drna", "hifi", "ont", "drna"] = "ont-cdna",
         *,
         threads: int = 0,
         **settings: Any,

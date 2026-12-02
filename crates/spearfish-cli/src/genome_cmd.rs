@@ -77,12 +77,14 @@ pub enum BaseLevelArg {
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
 pub enum PresetArg {
-    /// ONT cDNA (both orientations).
+    /// ONT cDNA, PCR or direct (reads in both orientations). `ont` is also accepted.
     #[default]
+    #[value(name = "ont-cdna", alias = "ont")]
     Ont,
-    /// ONT direct RNA (reads are the transcripts' sense strand).
+    /// ONT direct RNA (reads are the transcripts' sense strand). `drna` is also accepted.
+    #[value(name = "ont-drna", alias = "drna")]
     Drna,
-    /// PacBio HiFi, Kinnex and Iso-Seq (as ont).
+    /// PacBio HiFi, Kinnex and Iso-Seq (mapped as ont-cdna).
     Hifi,
 }
 
@@ -133,7 +135,7 @@ pub struct Args {
     #[arg(long, overrides_with = "bump_alloc", hide_short_help = true, help_heading = IO)]
     no_bump_alloc: bool,
     /// Read type.
-    #[arg(long, value_enum, default_value = "ont", help_heading = HEADING)]
+    #[arg(long, value_enum, default_value = "ont-cdna", help_heading = HEADING)]
     preset: PresetArg,
     #[command(flatten)]
     genome: GenomeArgs,
@@ -627,7 +629,7 @@ pub fn execute(job: Job) -> Result<Counts> {
                 sam: show(&a.sam),
                 bam: show(&a.bam),
             },
-            preset: job.preset.name(),
+            preset: job.preset.protocol_name(),
             parameters: &opts,
             bam_deflate: output::deflate_engine(),
             finished_unix: runinfo::unix_now(),

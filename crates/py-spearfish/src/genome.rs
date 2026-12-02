@@ -373,7 +373,7 @@ fn to_py(
 
 /// Maps long RNA-seq reads, spliced, to a :class:`GenomeIndex`.
 ///
-/// ``SplicedMapper(index, "drna", secondary=2)``. A mapper is immutable and thread-safe:
+/// ``SplicedMapper(index, "ont-drna", secondary=2)``. A mapper is immutable and thread-safe:
 /// :meth:`map` releases the GIL, and :meth:`map_batch` and :meth:`map_file` map on the
 /// mapper's own pool of ``threads`` threads.
 #[pyclass(name = "SplicedMapper", module = "spearfish", frozen)]
@@ -388,8 +388,9 @@ pub struct PySplicedMapper {
 #[pymethods]
 impl PySplicedMapper {
     /// :param index: The :class:`GenomeIndex` to map against (with its annotation, if any).
-    /// :param preset: ``"ont"`` (ONT cDNA, the default), ``"drna"`` (ONT direct RNA: reads
-    ///     are the transcripts' sense strand) or ``"hifi"`` (PacBio).
+    /// :param preset: ``"ont-cdna"`` (ONT cDNA, the default), ``"ont-drna"`` (ONT direct RNA:
+    ///     reads are the transcripts' sense strand) or ``"hifi"`` (PacBio). The names
+    ///     :class:`Mapper` uses, ``"ont"`` and ``"drna"``, are also accepted.
     /// :param threads: Threads for :meth:`map_batch` and :meth:`map_file` (0: every
     ///     available CPU).
     /// :param settings: Settings changed from the preset, by name (:data:`SPLICE_SETTINGS`
@@ -402,7 +403,7 @@ impl PySplicedMapper {
     /// :raises TypeError: For an unknown setting.
     /// :raises ValueError: For an unknown preset or an invalid value.
     #[new]
-    #[pyo3(signature = (index, preset="ont", *, threads=0, **settings))]
+    #[pyo3(signature = (index, preset="ont-cdna", *, threads=0, **settings))]
     fn new(
         index: &Bound<'_, PyGenomeIndex>,
         preset: &str,
@@ -575,10 +576,10 @@ impl PySplicedMapper {
         self.index.clone_ref(py)
     }
 
-    /// The preset's name.
+    /// The preset's name (``"ont-cdna"``, ``"ont-drna"`` or ``"hifi"``).
     #[getter]
     fn preset(&self) -> &'static str {
-        self.preset.name()
+        self.preset.protocol_name()
     }
 
     /// Threads :meth:`map_batch` and :meth:`map_file` use.
