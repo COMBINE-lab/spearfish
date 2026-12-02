@@ -246,6 +246,10 @@ pub struct GenomeArgs {
     /// Cost of a GT not followed by A or G, and of an AG not preceded by C or T.
     #[arg(long, value_name = "COST", default_value_t = 5, value_parser = cost(), hide_short_help = true, help_heading = TUNING)]
     pub splice_flank_cost: u16,
+    /// With an annotation: cost, on a noisy read, of a known site with unusual bases that has
+    /// another known site within 30 bases (0: known sites are always free).
+    #[arg(long, value_name = "COST", default_value_t = 5, value_parser = cost(), hide_short_help = true, help_heading = TUNING)]
+    pub known_site_flank_cost: u16,
     /// Seeds with more occurrences than this are not used (unless the read gets no hit).
     #[arg(long, value_name = "N", default_value_t = 64, hide_short_help = true, help_heading = TUNING)]
     pub seed_cap: usize,
@@ -300,6 +304,7 @@ impl GenomeArgs {
         o.at_ac_cost = self.at_ac_cost;
         o.splice_flank_cost = self.splice_flank_cost;
         (o.novel_site_cost, o.novel_site_cost_noisy) = self.novel_site_cost;
+        o.known_site_flank_cost = self.known_site_flank_cost;
         o.sure_intron = self.sure_intron;
         o.short_introns = match self.short_introns {
             ShortIntronsArg::Auto => ShortIntrons::Auto,

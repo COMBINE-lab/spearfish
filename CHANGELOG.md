@@ -80,6 +80,15 @@
   compressor between blocks, blocks are compressed in place, and bases are packed from a
   table: writing BAM takes about half the extra instructions over PAF that it took. The
   records are unchanged.
+- **Two known splice sites a few bases apart.** With an annotation every known site was free,
+  so between two known sites within a few bases of each other only the read's bases beside
+  the junction chose, and an error there moved the junction onto the neighbour: the read
+  then fitted an isoform it did not come from. On a noisy read a known site with unusual
+  bases now keeps their cost (up to `--known-site-flank-cost`, 5) when another known site of
+  the same side lies within 30 bases, except past the last seed match at a read end. More
+  reads get every junction right with an annotation, and fewer are assigned to transcripts
+  that are not expressed. `--known-site-flank-cost 0` gives the former output; without an
+  annotation nothing changes.
 - **Weak hits in simple repeats.** A microsatellite or other stretch of mostly two bases
   matches repeats of its kind all over the genome, in either reading direction. A read's best
   hit is now dropped when it rests on eight seed matches or fewer, spans under a quarter of

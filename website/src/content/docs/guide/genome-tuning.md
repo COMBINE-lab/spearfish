@@ -88,8 +88,8 @@ a read is refused when a site is of no known kind, since those are right too rar
 
 ### `--novel-site-cost`
 
-With an annotation (`-a`), a known splice site costs nothing and any other site costs its
-bases plus this. Two values are given because the right amount depends on the read. On a
+With an annotation (`-a`), a known splice site costs nothing (but see
+`--known-site-flank-cost` below) and any other site costs its bases plus this. Two values are given because the right amount depends on the read. On a
 read that matches the genome well, a new site a few bases from a known one is plain to see,
 and the cost must stay low for it to be found (the first value). On a noisy read, errors
 beside the junction make a wrong site a few bases away fit as well as the known one, so the
@@ -131,6 +131,7 @@ two give nearly the same result, so `auto` is safe there.
 | `--gc-ag-cost COST` | 11 | cost of the GC end of a GC..AG intron |
 | `--at-ac-cost COST` | 14 | cost of each end of an AT..AC intron |
 | `--splice-flank-cost COST` | 5 | cost of a GT or AG with an unusual neighbouring base |
+| `--known-site-flank-cost COST` | 5 | with an annotation, cost on a noisy read of a known site with unusual bases beside another known site |
 | `--seed-cap N` | 64 | seeds with more copies in the genome are not used |
 | `--repeat-seed-cap N` | 256 | the same for a read from a repeat |
 | `--seed-cap-retry N` | 1000 | the same for a last attempt on an unmapped read |
@@ -162,6 +163,28 @@ it to 0 for a genome whose sites do not show that preference.
 
 The code that recognizes kinds of site (for `--short-introns` and for junctions at read
 ends) does not depend on these costs, so changing them changes prices and nothing else.
+
+### Neighbouring known sites: `--known-site-flank-cost`
+
+Many genes have two annotated splice sites a few bases apart, each used by a different
+isoform. Both are known, so both would be free, and only the read's bases next to the
+junction would choose between them. On a noisy read one error there is enough to move the
+junction onto the neighbour, and the read then fits an isoform it did not come from. A
+quantifier downstream gives such reads to transcripts that are not expressed.
+
+The site with the usual bases (GT followed by A or G, AG preceded by C or T) is the right
+one much more often. So a known site whose bases would cost something at an unknown site
+keeps that cost, up to this value, in one case only: another known site of the same side
+(left or right end of an intron) lies within 30 bases. The cost grows from nothing on a
+clean read to the full value on a noisy one (88% and 75% of the read's bases under seed
+matches), and it does not apply past the last seed match at a read end, where a known intron
+that costs more would lose to clipping the end.
+
+On simulated human and mouse nanopore reads this raises the share of reads with every
+junction right by a few tenths of a point to nearly a point; on accurate reads and on fly
+and zebrafish reads it changes next to nothing. Set it to `0` to make every known site
+free. Raising it past `--splice-flank-cost` changes little, since no site pays more than its
+bases would cost.
 
 ### Seeds from repeats: `--seed-cap`, `--repeat-seed-cap`, `--seed-cap-retry`
 
@@ -231,6 +254,7 @@ around it.
 | Poly(A) tail | a run scoring 12 at +1 per A, −3 per other base | tails vary little between protocols |
 | Read-end junction margins | 2 to 32 by kind of site and intron length | fitted so that a junction past the last seed is right more often than not |
 | Clean and noisy reads | 88% and 63% of read bases under seed matches | the two ends of the `--novel-site-cost` scale |
+| Neighbouring known sites | within 30 bases; full cost at 75% of read bases under seed matches | when `--known-site-flank-cost` applies |
 | Short-intron share | 1% of annotated introns | what `--short-introns auto` tests; the option overrides it |
 | Share of repeat seeds | a third | what makes a read "from a repeat"; `--repeat-seed-cap` sets what follows |
 | Cuts on weak candidates | fractions of the best region's weight and the best chain's score | set as a group by `--sensitive` |

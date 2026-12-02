@@ -532,6 +532,14 @@ pub struct SpliceOptions {
     /// below `novel_site_cost`.
     #[builder(default = 20)]
     pub novel_site_cost_noisy: u16,
+    /// Cost, on a noisy read, of a known splice site whose bases are not the usual ones when
+    /// another known site of the same side lies within 30 bases (at most this, and never
+    /// more than the bases would cost at an unknown site). It is nothing on a clean read and
+    /// at a read end. Without it an error next to a junction often moves the junction
+    /// onto the neighbouring known site, and the read then fits the wrong isoform. 0: every
+    /// known site is free.
+    #[builder(default = 5)]
+    pub known_site_flank_cost: u16,
     /// A reference skip of at least this many bases is reported as an intron. A shorter one
     /// (down to `min_intron`) is an intron only when it is a known one, or as
     /// `short_introns` says; otherwise it is a deletion.
@@ -594,6 +602,7 @@ impl SpliceOptions {
             noncanonical_cost: self.noncanonical_cost,
             novel_site_cost: self.novel_site_cost,
             novel_site_cost_noisy: self.novel_site_cost_noisy,
+            known_site_flank_cost: self.known_site_flank_cost,
             sure_intron: self.sure_intron,
             short_introns: match self.short_introns {
                 ShortIntrons::Auto => None,

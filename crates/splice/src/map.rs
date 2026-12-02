@@ -61,6 +61,14 @@ pub struct MapOptions {
     /// cheap.
     pub novel_site_cost: u16,
     pub novel_site_cost_noisy: u16,
+    /// Cost, on a noisy read, of a known site whose bases would cost something were it unknown
+    /// (at most this, and never more than they would), when another known site of the same
+    /// side lies within `KNOWN_RIVAL_REACH` bases; nothing on a clean read, and nothing
+    /// at a read end. Between two known sites a few bases apart only the read's edits decide
+    /// otherwise, and an error next to the junction then moves it onto the neighbour: the
+    /// site with the usual neighbouring bases is the right one far more often. 0: every
+    /// known site is free.
+    pub known_site_flank_cost: u16,
     /// Skips shorter than this are reported as deletions in the end, unless their ends are
     /// those of an intron: among real human and mouse reads' skips of 30 to 59 bases next to
     /// none is a known intron (they are bases the read lacks). Until a hit is chosen they
@@ -103,6 +111,7 @@ impl Default for MapOptions {
             noncanonical_cost: NONCANON,
             novel_site_cost: 5,
             novel_site_cost_noisy: 20,
+            known_site_flank_cost: FLANK,
             sure_intron: 60,
             short_introns: None,
             max_chains: None,
@@ -1356,6 +1365,10 @@ thread_local! {
     /// The cost of an unknown site on the read being mapped, and whether it was set for it yet
     /// (the first chain built sets it, so that all of a read's hits are priced alike).
     static UNKNOWN: std::cell::Cell<(u16, bool)> = const { std::cell::Cell::new((5, false)) };
+    /// The most a known site with a known neighbour costs on the read being mapped
+    /// ([`MapOptions::known_site_flank_cost`], by how noisy the read is; 0 during the search
+    /// past a read end).
+    static KNOWN_FLANK: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
     /// What a site costs by its bases on the read being mapped ([`Prices`]).
     static PRICES: std::cell::Cell<Prices> = const { std::cell::Cell::new(Prices::DEFAULT) };
 }
@@ -1503,21 +1516,58 @@ pub(crate) fn site_pens(
         donors.iter_mut().for_each(|c| *c += unknown);
         acceptors.iter_mut().for_each(|c| *c += unknown);
         for &p in j.sites_in(lo, hi, minus, false) {
-            donors[(p - lo) as usize] = 0;
+            let k = (p - lo) as usize;
+            let d = (bases[k + 3] | (bases[k + 4] << 2) | (bases[k + 5] << 4)) as usize;
+            donors[k] = known_price(j, p, minus, false, dt[d]) as u32;
         }
         for &p in j.sites_in(lo, hi, minus, true) {
-            acceptors[(p - lo) as usize] = 0;
+            let k = (p - lo) as usize;
+            let c = (bases[k] | (bases[k + 1] << 2) | (bases[k + 2] << 4)) as usize;
+            acceptors[k] = known_price(j, p, minus, true, at[c]) as u32;
         }
     }
     true
 }
 
-/// Cost of an intron's left end at `p`: nothing for a known site; otherwise the motif cost,
+/// Another known site of the same side this close to a known site makes the two rivals:
+/// the read's edits alone tell them apart poorly ([`MapOptions::known_site_flank_cost`]).
+const KNOWN_RIVAL_REACH: u32 = 30;
+/// A known site with a rival costs the most from this anchor cover of the read down (in
+/// percent, as `NOISY_COVER`), and nothing from `CLEAN_COVER` up.
+const KNOWN_FULL_COVER: u32 = 75;
+
+/// What the known site `p` costs: nothing, unless the read is noisy and another known site of
+/// the same side lies within reach; then what its bases (of kind `kind`) would cost, up to
+/// the limit set for the read.
+#[inline]
+fn known_price(j: &crate::junctions::Junctions, p: u32, minus: bool, right: bool, kind: u16) -> u16 {
+    let top = KNOWN_FLANK.get();
+    if top == 0 || kind == 0 {
+        return 0;
+    }
+    let r = KNOWN_RIVAL_REACH;
+    if j.sites_in(p.saturating_sub(r), p.saturating_add(r), minus, right)
+        .len()
+        > 1
+    {
+        PRICES.get().of(kind).min(top)
+    } else {
+        0
+    }
+}
+
+/// Cost of an intron's left end at `p`: for a known site nothing, or [`known_price`]; otherwise the motif cost,
 /// and a little more when junctions were given and this is not one of them.
 #[inline]
 pub(crate) fn donor_pen(ix: &GenomeIndex, p: u32, minus: bool) -> u16 {
     match &ix.junctions {
-        Some(j) if j.left_site(p, minus) => 0,
+        Some(j) if j.left_site(p, minus) => {
+            if KNOWN_FLANK.get() == 0 {
+                0
+            } else {
+                known_price(j, p, minus, false, donor_motif(ix, p, minus))
+            }
+        }
         Some(_) => PRICES.get().of(donor_motif(ix, p, minus)) + UNKNOWN.get().0,
         None => PRICES.get().of(donor_motif(ix, p, minus)),
     }
@@ -1527,7 +1577,13 @@ pub(crate) fn donor_pen(ix: &GenomeIndex, p: u32, minus: bool) -> u16 {
 #[inline]
 pub(crate) fn acceptor_pen(ix: &GenomeIndex, p: u32, minus: bool) -> u16 {
     match &ix.junctions {
-        Some(j) if j.right_site(p, minus) => 0,
+        Some(j) if j.right_site(p, minus) => {
+            if KNOWN_FLANK.get() == 0 {
+                0
+            } else {
+                known_price(j, p, minus, true, acceptor_motif(ix, p, minus))
+            }
+        }
         Some(_) => PRICES.get().of(acceptor_motif(ix, p, minus)) + UNKNOWN.get().0,
         None => PRICES.get().of(acceptor_motif(ix, p, minus)),
     }
@@ -1800,6 +1856,7 @@ impl Mapper {
     /// Hits of `read` (ASCII bases), best first. Empty when the read does not map.
     pub fn map(&self, read: &[u8], sc: &mut Scratch) -> Vec<SplicedHit> {
         UNKNOWN.set((self.opt.novel_site_cost, false));
+        KNOWN_FLANK.set(0);
         PRICES.set(self.prices);
         let mut hits = self.map_inner(read, sc);
         let kn = &self.kn;
@@ -2936,6 +2993,9 @@ impl Mapper {
             let price =
                 clean + ((CLEAN_COVER - pct) * (noisy - clean) as u32 / (CLEAN_COVER - NOISY_COVER)) as u16;
             UNKNOWN.set((price, true));
+            let pc = (100 * cover / span).clamp(KNOWN_FULL_COVER, CLEAN_COVER);
+            let top = self.opt.known_site_flank_cost as u32;
+            KNOWN_FLANK.set(((CLEAN_COVER - pc) * top / (CLEAN_COVER - KNOWN_FULL_COVER)) as u16);
         }
         if self.debug {
             let v: Vec<_> = chain.iter().map(|a| (a.q, a.ql, a.t, a.w)).collect();
@@ -3533,6 +3593,15 @@ impl Mapper {
         qlen: u32,
         sc: &mut Scratch,
     ) -> EndSolved {
+        // Known sites are free in the search past a read end: the few bases there seldom tell
+        // two sites apart, and a known intron that costs more loses to clipping the end.
+        struct Back(u16);
+        impl Drop for Back {
+            fn drop(&mut self) {
+                KNOWN_FLANK.set(self.0);
+            }
+        }
+        let _back = Back(KNOWN_FLANK.replace(0));
         let ix = &*self.index;
         let (mut q, mut t) = (q, t);
         let mut out = EndSolved {

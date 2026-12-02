@@ -126,6 +126,7 @@ fn tuning_settings_have_their_defaults_and_take_effect() {
         (26, 11, 14, 5)
     );
     assert_eq!((d.novel_site_cost, d.novel_site_cost_noisy), (5, 20));
+    assert_eq!(d.known_site_flank_cost, 5);
     assert_eq!(
         (d.sure_intron, d.short_introns, d.max_chains),
         (60, ShortIntrons::Auto, None)
