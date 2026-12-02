@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0 (unreleased)
+## 0.4.0 (2026-12-02)
 
 - **Spliced mapping to a genome.** `spearfish index --genome genome.fa -o genome.sfg` builds a
   genome index, and the new command `spearfish map-spliced` maps reads to it with introns.
