@@ -9,14 +9,17 @@ alignments, see [Quantification from genome alignments](/spearfish/guide/genome-
 spearfish reports scored transcript sets; an EM turns them into abundances.
 [oarfish](https://github.com/COMBINE-lab/oarfish) does this, with coverage and positional models.
 It needs a build with spearfish support, which oarfish 0.11.0 and newer have (`conda install -c bioconda
--c conda-forge oarfish`): its `--help` lists `spearfish` as a `--mapper`.
+-c conda-forge oarfish`): its `--help` lists `spearfish` as a `--mapper`. From oarfish 0.14.0
+spearfish is the default mapper.
 
 ## In one step: oarfish maps with spearfish
 
 ```sh
 oarfish --reads reads.fastq.gz --annotated transcripts.fa.gz --seq-tech ont-cdna \
-    --mapper spearfish -j 16 -o sample
+    -j 16 -o sample
 ```
+
+With oarfish 0.11 to 0.13, add `--mapper spearfish`.
 
 oarfish builds a spearfish index from the transcripts in process (or opens one written by
 `spearfish index`, given with `--index transcripts.sfi`), maps the reads with the preset that

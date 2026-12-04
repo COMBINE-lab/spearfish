@@ -1,13 +1,15 @@
 ---
 title: Quantification from genome alignments
-description: Estimate transcript abundances from spearfish's spliced genome alignments with oarfish.
+description: Estimate transcript abundances from spearfish's spliced genome alignments with oarfish, in one command or from a BAM file.
 ---
 
 Genome alignments say where each read lies on the genome. To get the abundance of annotated
 transcripts from them, a quantifier projects each alignment onto the transcripts whose exons
 it fits and resolves the reads that fit several.
-[oarfish](https://github.com/COMBINE-lab/oarfish) does this from a BAM file of spliced
-alignments and the annotation (oarfish 0.10 and newer).
+[oarfish](https://github.com/COMBINE-lab/oarfish) does this in two ways. From oarfish 0.14.0
+it maps the reads to the genome with spearfish in process and quantifies them in one command.
+It also takes a BAM file of spliced alignments that `spearfish map-spliced` wrote (oarfish
+0.10 and newer).
 
 :::tip
 If all you want is the abundance of annotated transcripts, mapping to the transcriptome is the
@@ -16,7 +18,32 @@ you are mapping to the genome anyway, for instance to discover transcripts from 
 alignments.
 :::
 
-## Map, then quantify
+## In one step: oarfish maps with spearfish
+
+```sh
+oarfish --reads reads.fastq.gz --genome genome.sfg --annotation annotation.gtf \
+    --genome-fasta genome.fa --seq-tech ont-cdna -j 16 -o sample
+```
+
+oarfish opens the genome index, maps each read spliced with the preset that `--seq-tech`
+names (`ont-cdna`, `ont-drna` or `pac-bio-hifi`), projects the exon blocks onto the
+annotation's transcripts and quantifies, writing `sample.quant` and `sample.meta_info.json`.
+No SAM or BAM record is written in between. The annotation's splice sites and introns are
+given to the mapper as known, as `-a annotation.gtf` does for `map-spliced`, and up to four
+further loci are kept for a read. The estimates are those of the two-step route below.
+
+`--genome` is an index written by `spearfish index --genome`, or a genome FASTA, which
+oarfish indexes at the start of every run; build the index once if you have several samples.
+oarfish realigns the soft-clipped ends of reads against the genome sequence, and an index
+does not hand that sequence over, so give `--genome-fasta` with an index. A FASTA given as
+`--genome` serves for both.
+
+Three of the mapper's settings describe the genome and are options of oarfish too:
+`--max-intron`, `--sensitive` and `--short-introns` ([Options](/spearfish/guide/genome-options/)). For
+any other setting of `map-spliced`, use the two-step route. This is the recommended route
+when quantification is all you want from the genome alignments.
+
+## In two steps: map, then quantify
 
 ```sh
 spearfish map-spliced genome.sfg reads.fastq.gz --preset ont-cdna -t 16 \
@@ -25,7 +52,8 @@ oarfish --genome-alignments reads.bam --annotation annotation.gtf \
     --genome-fasta genome.fa -j 16 -o sample
 ```
 
-This writes oarfish's estimates to `sample.quant`.
+This writes oarfish's estimates to `sample.quant`. Use this route to keep the alignments,
+to change a mapping threshold, or with an oarfish older than 0.14.0.
 
 Why these options:
 
@@ -59,8 +87,8 @@ FASTA for transcriptome mode) and quantify against the extended set.
 
 | | Transcriptome route | Genome route |
 | --- | --- | --- |
-| Commands | `spearfish map --rad` + `oarfish -a`, or `oarfish --mapper spearfish` | `spearfish map-spliced --bam` + `oarfish --genome-alignments` |
+| Commands | `oarfish --reads --annotated`, or `spearfish map --rad` + `oarfish -a` | `oarfish --reads --genome --annotation`, or `spearfish map-spliced --bam` + `oarfish --genome-alignments` |
 | Reference | transcript FASTA | genome FASTA + annotation |
-| Steps and time | fewer, faster | more: spliced mapping, then projection |
+| Time | faster | slower: spliced mapping, then projection |
 | Reads from unannotated loci | have no place in the reference | are placed on the genome, where they project onto no transcript |
 | Also gives | scored transcript sets | genome alignments for discovery and browsing |
