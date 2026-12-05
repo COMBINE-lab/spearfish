@@ -79,6 +79,7 @@ pub(crate) fn at_level<R>(level: lcp_core::simd::Level, f: impl FnOnce() -> R) -
 
 pub mod bam;
 pub mod base;
+pub mod dna;
 mod gap;
 pub mod index;
 pub mod junctions;

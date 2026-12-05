@@ -1,0 +1,1085 @@
+//! Mapping of genomic DNA reads (in development; `spearfish map-dna`).
+//!
+//! A genomic read lies, for almost all of its length, on one diagonal of one place in the
+//! genome. So seeds are used only to say where to start: a few rare cores spread over the read
+//! vote for diagonal bins, and from a seed of each strong bin the read is compared with the
+//! genome outward in both directions, base by base, with a wavefront search only where the two
+//! differ. An extension stops where the read stops matching (a breakpoint, an adapter). What
+//! it leaves of the read is placed the same way, and pieces that follow one another on one
+//! strand of one sequence are joined with the insertion or deletion between them.
+//!
+//! This file is the skeleton: placement, base-level alignment, split records, PAF and SAM.
+
+use std::sync::Arc;
+
+use seeds::BaseSeeder;
+
+use crate::index::{GenomeIndex, L3_SPEC, code};
+
+/// CIGAR operation codes (BAM numbering).
+const M: u32 = 0;
+const I: u32 = 1;
+const D: u32 = 2;
+const S: u32 = 4;
+/// A mismatch (BAM's `X`); `M` here is a run of matches, and the two are written as `M`.
+const X: u32 = 8;
+
+/// Read bases extended at a time: the wavefront search costs the square of the edits met, so
+/// short pieces keep it linear in the read. Of a piece that is not the last, the first
+/// `COMMIT` read bases are kept, and the next piece starts there: where a piece ends is the
+/// part of its alignment least sure.
+const PIECE: usize = 512;
+const COMMIT: u32 = 384;
+/// Width of a diagonal bin of the vote; a seed counts for a bin and the one before it.
+const BIN: i64 = 1024;
+const NONE: i32 = i32::MIN / 2;
+
+/// Settings of the DNA mapper.
+#[derive(Clone, Debug)]
+pub struct DnaOptions {
+    /// Tiles a read (or what is left of one) is cut into for the vote, at most.
+    pub tiles: usize,
+    /// Read bases per tile on the first try, and the bases of each tile that are parsed into
+    /// cores then (its middle). A stretch that does not place this way is parsed whole.
+    pub tile_len: usize,
+    pub window: usize,
+    /// Seeds with at most this many occurrences are taken before any with more.
+    pub rare: u32,
+    /// Seeds of a tile that vote: its rarest ones.
+    pub per_tile: usize,
+    /// Seeds with more occurrences than this do not vote.
+    pub occ_cap: u32,
+    /// Bins tried per placement, the strongest first.
+    pub candidates: usize,
+    /// The longest insertion or deletion one record holds; pieces further apart are separate
+    /// records.
+    pub max_gap: u32,
+    /// Unaligned read stretches at least this long are placed on their own.
+    pub min_rest: u32,
+    /// What an edit costs in the score of an extension, in matched bases, and how far the
+    /// score may fall below its best before the extension stops.
+    pub edit_cost: i32,
+    pub drop: i32,
+    /// What an edit costs while extending: an extension gives up in sequence that differs by
+    /// more than one base in this many.
+    pub drop_cost: i32,
+    /// Records per read, at most.
+    pub max_records: usize,
+    /// Print what each placement tried (development).
+    pub trace: bool,
+    /// A seed's vote counts 16 over its occurrences (at least 1); off: every vote counts 1.
+    pub weighted: bool,
+    /// While the best place tried has more than one edit in this many aligned bases, further
+    /// bins are tried (up to four times `candidates`).
+    pub poor: u32,
+}
+
+impl Default for DnaOptions {
+    fn default() -> Self {
+        DnaOptions {
+            tiles: 128,
+            tile_len: 1024,
+            window: 256,
+            rare: 64,
+            per_tile: 2,
+            occ_cap: 4095,
+            candidates: 4,
+            max_gap: 20_000,
+            min_rest: 100,
+            edit_cost: 4,
+            drop: 100,
+            drop_cost: 8,
+            max_records: 16,
+            trace: false,
+            weighted: false,
+            poor: 12,
+        }
+    }
+}
+
+/// One record of a read's alignment.
+#[derive(Clone, Debug, Default)]
+pub struct DnaHit {
+    /// Sequence of the index, and the span on it (0-based, half-open).
+    pub rid: u32,
+    pub ts: u32,
+    pub te: u32,
+    /// Span on the read as sequenced.
+    pub qs: u32,
+    pub qe: u32,
+    pub reverse: bool,
+    /// `M`, `I`, `D` in the order of the reference, without clips (`len << 4 | op`).
+    pub ops: Vec<u32>,
+    /// Mismatches, inserted and deleted bases.
+    pub edits: u32,
+    pub score: i32,
+    pub mapq: u8,
+    /// Not the read's primary record (flag 2048).
+    pub supplementary: bool,
+    /// Seeds that voted for the place.
+    pub votes: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Seed {
+    q: u32,
+    len: u16,
+    occ: (u32, u32),
+}
+
+/// A piece of the read aligned in orientation `o` (0: as sequenced, 1: reverse complement),
+/// in coordinates of that orientation and of the concatenated genome.
+#[derive(Clone, Default)]
+struct Piece {
+    o: usize,
+    qa: u32,
+    qb: u32,
+    ts: u32,
+    te: u32,
+    ops: Vec<u32>,
+    edits: u32,
+    score: i32,
+    votes: u32,
+    /// The best score of another place for the same stretch of the read (0: none tried).
+    rival: i32,
+    /// Seeds that voted in this orientation, and the votes of the strongest bin that no
+    /// extension was made from.
+    cast: u32,
+    untried: u32,
+}
+
+/// Working memory of one thread.
+#[derive(Default)]
+pub struct DnaScratch {
+    codes: [Vec<u8>; 2],
+    ascii: [Vec<u8>; 2],
+    seeds: Vec<Seed>,
+    parsed: Vec<seeds::Seed>,
+    ptmp: Vec<(u64, u32, u32)>,
+    votes: Vec<(u64, u32, u32, u32, u32)>,
+    bins: Vec<(u32, usize, usize)>,
+    /// What the vote of each seed counts, by its number (rarer seeds count more).
+    weight: Vec<u8>,
+    waves: Vec<i32>,
+    gbuf: Vec<u8>,
+    abuf: Vec<u8>,
+    tmp: Vec<u32>,
+    pieces: Vec<Piece>,
+}
+
+pub struct DnaMapper {
+    pub index: Arc<GenomeIndex>,
+    pub opt: DnaOptions,
+    seeder: BaseSeeder,
+}
+
+fn push(ops: &mut Vec<u32>, len: u32, op: u32) {
+    if len == 0 {
+        return;
+    }
+    match ops.last_mut() {
+        Some(last) if *last & 15 == op => *last += len << 4,
+        _ => ops.push(len << 4 | op),
+    }
+}
+
+/// How many bases from `a[i..]` and `g[j..]` on are the same, `max` at most (a code above 3
+/// in the read matches nothing).
+#[inline]
+fn common(a: &[u8], g: &[u8], i: usize, j: usize, max: usize) -> usize {
+    let (a, g) = (&a[i..i + max], &g[j..j + max]);
+    let mut l = 0;
+    while l + 8 <= max {
+        let x = u64::from_le_bytes(a[l..l + 8].try_into().unwrap()) ^ u64::from_le_bytes(g[l..l + 8].try_into().unwrap());
+        if x != 0 {
+            return l + (x.trailing_zeros() / 8) as usize;
+        }
+        l += 8;
+    }
+    while l < max && a[l] == g[l] {
+        l += 1;
+    }
+    l
+}
+
+/// How an extension ends.
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    /// Wherever the read piece is used up, or where the score was best if it fell by `drop`.
+    Free { edit_cost: i32, drop: i32 },
+    /// At the end of both sequences.
+    Both,
+}
+
+/// Align `a` (read) from its start against `g` (genome) from its start with the fewest edits,
+/// by wavefronts: per edit count, the furthest read position reached on each diagonal.
+/// Appends the operations to `ops` (in order) and returns the read bases used, the genome bases
+/// used, the edits, and whether the end asked for was reached. With [`End::Both`], `None` when
+/// more than `cap` edits are needed.
+fn extend(a: &[u8], g: &[u8], end: End, cap: usize, waves: &mut Vec<i32>, ops: &mut Vec<u32>) -> Option<(usize, usize, u32, bool)> {
+    let (m, n) = (a.len() as i32, g.len() as i32);
+    if m == 0 || n == 0 {
+        return match end {
+            End::Free { .. } => Some((0, 0, 0, m == 0)),
+            End::Both => {
+                push(ops, m as u32, I);
+                push(ops, n as u32, D);
+                Some((m as usize, n as usize, (m + n) as u32, true))
+            }
+        };
+    }
+    let ext = |i: i32, j: i32| common(a, g, i as usize, j as usize, (m - i).min(n - j) as usize) as i32;
+    waves.clear();
+    waves.push(ext(0, 0));
+    let mut s = 0usize;
+    // The end of the alignment: edits, diagonal (genome position - read position), read position.
+    let fin: (usize, i32, i32);
+    let mut complete = true;
+    // (the best point so far, for an extension that is given up)
+    let mut best = (waves[0], 0usize, 0i32, waves[0]);
+    loop {
+        let w = &waves[s * s..];
+        match end {
+            End::Free { edit_cost, drop } => {
+                // the diagonal nearest the main one among those that used up the read
+                let done = (0..w.len()).filter(|&x| w[x] >= m).min_by_key(|&x| x.abs_diff(s));
+                if let Some(x) = done {
+                    fin = (s, x as i32 - s as i32, m);
+                    break;
+                }
+                let (x, &v) = w.iter().enumerate().max_by_key(|&(_, &v)| v).unwrap();
+                let sc = v - edit_cost * s as i32;
+                if sc > best.0 {
+                    best = (sc, s, x as i32 - s as i32, v);
+                }
+                if sc < best.0 - drop || s >= cap {
+                    fin = (best.1, best.2, best.3);
+                    complete = false;
+                    break;
+                }
+            }
+            End::Both => {
+                let kf = n - m;
+                if kf.unsigned_abs() as usize <= s && w[(kf + s as i32) as usize] >= m {
+                    fin = (s, kf, m);
+                    break;
+                }
+                if s >= cap {
+                    return None;
+                }
+            }
+        }
+        s += 1;
+        let base = s * s;
+        waves.resize(base + 2 * s + 1, NONE);
+        let (prev, cur) = waves.split_at_mut(base);
+        let prev = &prev[(s - 1) * (s - 1)..];
+        let ps = s as i32 - 1;
+        let get = |k: i32| if k < -ps || k > ps { NONE } else { prev[(k + ps) as usize] };
+        let lo = (-(s as i32)).max(-m);
+        let hi = (s as i32).min(n);
+        for k in lo..=hi {
+            // a mismatch on this diagonal, a genome base skipped, a read base left over
+            let mut v = NONE;
+            for c in [get(k) + 1, get(k - 1), get(k + 1) + 1] {
+                if c >= 0 && c <= m && c + k <= n && c + k >= 0 {
+                    v = v.max(c);
+                }
+            }
+            if v == NONE {
+                continue;
+            }
+            v += ext(v, v + k);
+            cur[(k + s as i32) as usize] = v;
+        }
+    }
+    // Walk back from the end, an edit at a time; the matches before each edit are what the
+    // diagonal ran on after it was entered.
+    let start = ops.len();
+    let (mut s, mut k, mut at) = fin;
+    let edits = s as u32;
+    loop {
+        if s == 0 {
+            if at > 0 {
+                ops.push((at as u32) << 4 | M);
+            }
+            break;
+        }
+        let ps = s as i32 - 1;
+        let prev = &waves[(s - 1) * (s - 1)..s * s];
+        let get = |k: i32| if k < -ps || k > ps { NONE } else { prev[(k + ps) as usize] };
+        let ok = |c: i32, k: i32| c >= 0 && c <= m && c + k <= n && c + k >= 0;
+        let (x, d, i) = (get(k) + 1, get(k - 1), get(k + 1) + 1);
+        let mut v = NONE;
+        for c in [x, d, i] {
+            if ok(c, k) {
+                v = v.max(c);
+            }
+        }
+        debug_assert!(v != NONE && v <= at);
+        put(ops, start, (at - v) as u32, M);
+        if ok(x, k) && x == v {
+            put(ops, start, 1, X);
+            at = v - 1;
+        } else if ok(d, k) && d == v {
+            put(ops, start, 1, D);
+            at = v;
+            k -= 1;
+        } else {
+            put(ops, start, 1, I);
+            at = v - 1;
+            k += 1;
+        }
+        s -= 1;
+    }
+    ops[start..].reverse();
+    if start > 0 && ops.len() > start && ops[start - 1] & 15 == ops[start] & 15 {
+        ops[start - 1] += ops[start] & !15;
+        ops.remove(start);
+    }
+    Some((fin.2 as usize, (fin.2 + fin.1) as usize, edits, complete))
+}
+
+/// [`push`] that joins runs only from `start` on (what is before is in the other order).
+fn put(ops: &mut Vec<u32>, start: usize, len: u32, op: u32) {
+    if len == 0 {
+        return;
+    }
+    if ops.len() > start && ops[ops.len() - 1] & 15 == op {
+        let n = ops.len() - 1;
+        ops[n] += len << 4;
+    } else {
+        ops.push(len << 4 | op);
+    }
+}
+
+/// The first `want` read bases of `ops` appended to `out`: returns the genome bases and the
+/// edits of that part.
+fn prefix(ops: &[u32], want: u32, out: &mut Vec<u32>) -> (u32, u32) {
+    let (mut q, mut t, mut e) = (0u32, 0u32, 0u32);
+    for &c in ops {
+        if q >= want {
+            break;
+        }
+        let (l, op) = (c >> 4, c & 15);
+        match op {
+            D => {
+                push(out, l, D);
+                t += l;
+                e += l;
+            }
+            _ => {
+                let l = l.min(want - q);
+                push(out, l, op);
+                q += l;
+                if op != I {
+                    t += l;
+                }
+                if op != M {
+                    e += l;
+                }
+            }
+        }
+    }
+    (t, e)
+}
+
+/// Mismatches, inserted and deleted bases of an operation list.
+fn edits_of(ops: &[u32]) -> u32 {
+    ops.iter().filter(|c| *c & 15 != M).map(|c| c >> 4).sum()
+}
+
+/// Read and genome bases an operation list covers.
+fn spans(ops: &[u32]) -> (u32, u32) {
+    let (mut q, mut t) = (0, 0);
+    for &c in ops {
+        let l = c >> 4;
+        match c & 15 {
+            M | X => {
+                q += l;
+                t += l;
+            }
+            I => q += l,
+            D => t += l,
+            _ => {}
+        }
+    }
+    (q, t)
+}
+
+impl DnaMapper {
+    pub fn new(index: Arc<GenomeIndex>, opt: DnaOptions) -> Self {
+        assert!(!index.hpc(), "map-dna needs an index without homopolymer compression");
+        DnaMapper { index, opt, seeder: BaseSeeder::new(L3_SPEC, false).unwrap() }
+    }
+
+    /// Both orientations of the read, as codes (for comparing) and as letters (for parsing;
+    /// other symbols are parsed as A, as the index does not hold them either).
+    fn prepare(&self, read: &[u8], sc: &mut DnaScratch) {
+        sc.codes[0].clear();
+        sc.codes[0].extend(read.iter().map(|&b| code(b)));
+        let fw = std::mem::take(&mut sc.codes[0]);
+        sc.codes[1].clear();
+        sc.codes[1].extend(fw.iter().rev().map(|&c| if c < 4 { 3 - c } else { 4 }));
+        sc.codes[0] = fw;
+        for o in 0..2 {
+            sc.ascii[o].clear();
+            let (codes, ascii) = (&sc.codes[o], &mut sc.ascii[o]);
+            ascii.extend(codes.iter().map(|&c| b"ACGT"[(c & 3) as usize]));
+        }
+    }
+
+    /// The votes of stretch `[ia, ib)` of orientation `o`: the stretch is cut into tiles, and the
+    /// rarest cores of each tile vote with every place the index has them. `dense`: every base
+    /// is parsed into cores; otherwise only a window in the middle of each tile.
+    fn gather(&self, sc: &mut DnaScratch, o: usize, (ia, ib): (u32, u32), dense: bool, id: &mut u32) -> u32 {
+        let mut cast = 0u32;
+        let ix = &*self.index;
+        let opt = &self.opt;
+        let span = (ib - ia) as usize;
+        let sparse = !dense && span >= 4 * opt.tile_len;
+        let tiles = if sparse { (span / opt.tile_len).min(opt.tiles) } else { opt.tiles.min(span / 128).max(1) };
+        let per = opt.per_tile.clamp(1, 4);
+        let mut whole = false;
+        for t in 0..tiles {
+            let (a, b) = (ia as usize + span * t / tiles, ia as usize + span * (t + 1) / tiles);
+            // The cores of this tile: (occurrences, read position, length, where in the index).
+            sc.seeds.clear();
+            if sparse {
+                let mid = (a + b) / 2;
+                let (wa, wb) = (mid.saturating_sub(opt.window / 2).max(a), (mid + opt.window / 2).min(b));
+                sc.parsed.clear();
+                self.seeder.seed_parsed_into(&sc.ascii[o][wa..wb], &mut sc.parsed, &mut sc.ptmp);
+                for s in &sc.parsed {
+                    sc.seeds.push(Seed { q: wa as u32 + s.start, len: (s.end - s.start).min(u16::MAX as u32) as u16, occ: ix.occ_range(s.label, false) });
+                }
+            } else {
+                if !whole {
+                    whole = true;
+                    sc.parsed.clear();
+                    self.seeder.seed_parsed_into(&sc.ascii[o][ia as usize..ib as usize], &mut sc.parsed, &mut sc.ptmp);
+                }
+                let lo = sc.parsed.partition_point(|s| ((ia + s.start) as usize) < a);
+                let hi = sc.parsed.partition_point(|s| ((ia + s.start) as usize) < b);
+                for s in &sc.parsed[lo..hi] {
+                    sc.seeds.push(Seed { q: ia + s.start, len: (s.end - s.start).min(u16::MAX as u32) as u16, occ: ix.occ_range(s.label, false) });
+                }
+            }
+            // The rarest `per` of them (those of at most `rare` occurrences first, then any
+            // under the cap; kept sorted, the rarest first).
+            let mut pick: [(u32, usize); 4] = [(u32::MAX, 0); 4];
+            for (x, s) in sc.seeds.iter().enumerate() {
+                let n = s.occ.1 - s.occ.0;
+                if n == 0 || n > opt.occ_cap {
+                    continue;
+                }
+                let mut c = (n, x);
+                for p in pick[..per].iter_mut() {
+                    if c.0 < p.0 {
+                        std::mem::swap(p, &mut c);
+                    }
+                }
+            }
+            for (j, &(n, x)) in pick[..per].iter().enumerate() {
+                if n == u32::MAX || (j > 0 && n > opt.rare) {
+                    continue;
+                }
+                let s = sc.seeds[x];
+                *id += 1;
+                sc.weight.push(if opt.weighted { (16 / n).clamp(1, 16) as u8 } else { 1 });
+                cast += sc.weight[*id as usize] as u32;
+                let (pos, _) = ix.occ(s.occ, false);
+                for &p in pos {
+                    let b = (p as i64 - s.q as i64 + (1i64 << 33)).div_euclid(BIN) as u64;
+                    let key = (o as u64) << 40 | b;
+                    sc.votes.push((key, *id, s.q, p, s.len as u32));
+                    sc.votes.push((key - 1, *id, s.q, p, s.len as u32));
+                }
+            }
+        }
+        cast
+    }
+
+    /// Extend from the seed match of read position `q0` (orientation `o`) and genome position
+    /// `p0`, `len` bases long, in both directions inside read stretch `[ia, ib)`.
+    fn walk1(&self, sc: &mut DnaScratch, o: usize, (ia, ib): (u32, u32), q0: u32, p0: u32, len: u32, floor: i32) -> Piece {
+        // (the most the score can still become, were the rest of the stretch to match)
+        let hopeless = |edits: u32| ((ib - ia) as i32 - self.opt.edit_cost * edits as i32) < floor;
+        let ix = &*self.index;
+        let (rid, _) = ix.locate(p0);
+        let (c0, c1) = (ix.offsets()[rid], ix.offsets()[rid + 1]);
+        let end = End::Free { edit_cost: self.opt.drop_cost, drop: self.opt.drop };
+        let mut edits = 0u32;
+        let mut part = std::mem::take(&mut sc.tmp);
+        // to the left, on the reversed sequences
+        let mut left: Vec<u32> = Vec::new();
+        let (mut q, mut t) = (q0, p0);
+        while q > ia && t > c0 {
+            let m = ((q - ia) as usize).min(PIECE);
+            let n = ((t - c0) as usize).min(m + m / 4 + 32);
+            ix.bases(t - n as u32, t, &mut sc.gbuf);
+            sc.gbuf.reverse();
+            sc.abuf.clear();
+            sc.abuf.extend(sc.codes[o][q as usize - m..q as usize].iter().rev());
+            part.clear();
+            let (qu, gu, e, complete) = extend(&sc.abuf, &sc.gbuf, end, m, &mut sc.waves, &mut part).unwrap();
+            if complete && m == PIECE && q - ia > PIECE as u32 {
+                let (g, e) = prefix(&part, COMMIT, &mut left);
+                q -= COMMIT;
+                t -= g;
+                edits += e;
+                if hopeless(edits) {
+                    break;
+                }
+                continue;
+            }
+            for &c in &part {
+                push(&mut left, c >> 4, c & 15);
+            }
+            q -= qu as u32;
+            t -= gu as u32;
+            edits += e;
+            if !complete || hopeless(edits) {
+                break;
+            }
+        }
+        let (qa, ts) = (q, t);
+        left.reverse();
+        let mut ops = left;
+        push(&mut ops, len, M);
+        // to the right
+        let (mut q, mut t) = (q0 + len, p0 + len);
+        while q < ib && t < c1 && !hopeless(edits) {
+            let m = ((ib - q) as usize).min(PIECE);
+            let n = ((c1 - t) as usize).min(m + m / 4 + 32);
+            ix.bases(t, t + n as u32, &mut sc.gbuf);
+            part.clear();
+            let (qu, gu, e, complete) = extend(&sc.codes[o][q as usize..q as usize + m], &sc.gbuf, end, m, &mut sc.waves, &mut part).unwrap();
+            if complete && m == PIECE && ib - q > PIECE as u32 {
+                let (g, e) = prefix(&part, COMMIT, &mut ops);
+                q += COMMIT;
+                t += g;
+                edits += e;
+                continue;
+            }
+            for &c in &part {
+                push(&mut ops, c >> 4, c & 15);
+            }
+            q += qu as u32;
+            t += gu as u32;
+            edits += e;
+            if !complete {
+                break;
+            }
+        }
+        sc.tmp = part;
+        let score = (q - qa) as i32 - self.opt.edit_cost * edits as i32;
+        Piece { o, qa, qb: q, ts, te: t, ops, edits, score, votes: 0, rival: 0, cast: 0, untried: 0 }
+    }
+
+    /// A seed match past where an extension stopped, near its diagonal: cores of windows of the
+    /// read further and further from the stop (`right`: after read position `from`, else
+    /// before it) are looked up, and the first with an occurrence within `max_gap` of
+    /// diagonal `diag` is returned as (read position, genome position, length).
+    fn reanchor(&self, sc: &mut DnaScratch, o: usize, (ia, ib): (u32, u32), from: u32, diag: i64, right: bool) -> Option<(u32, u32, u32)> {
+        let ix = &*self.index;
+        let opt = &self.opt;
+        let win = 384u32;
+        let mut off = 8u32;
+        while off < opt.max_gap {
+            let (wa, wb) = if right {
+                ((from + off).min(ib), (from + off + win).min(ib))
+            } else {
+                (from.saturating_sub(off + win).max(ia), from.saturating_sub(off).max(ia))
+            };
+            if wb < wa + 32 {
+                return None;
+            }
+            sc.parsed.clear();
+            self.seeder.seed_parsed_into(&sc.ascii[o][wa as usize..wb as usize], &mut sc.parsed, &mut sc.ptmp);
+            // (the rarest core with an occurrence near the diagonal)
+            let mut best: Option<(u32, (u32, u32, u32))> = None;
+            for s in &sc.parsed {
+                let r = ix.occ_range(s.label, false);
+                let n = r.1 - r.0;
+                if n == 0 || n > opt.occ_cap || best.is_some_and(|b| b.0 <= n) {
+                    continue;
+                }
+                let q = wa + s.start;
+                let (pos, _) = ix.occ(r, false);
+                let want = diag + q as i64;
+                let at = pos.partition_point(|&p| (p as i64) < want - opt.max_gap as i64);
+                if let Some(&p) = pos[at..].iter().take_while(|&&p| p as i64 <= want + opt.max_gap as i64).min_by_key(|&&p| (p as i64 - want).abs()) {
+                    best = Some((n, (q, p, s.end - s.start)));
+                }
+            }
+            if let Some((_, a)) = best {
+                return Some(a);
+            }
+            off = if off < win { win } else { off * 2 };
+        }
+        None
+    }
+
+    /// [`Self::walk1`], and where it stops short of an end of the stretch, the same again from
+    /// a seed match beyond the stop that lies near its diagonal, joined to it with the
+    /// insertion or deletion between: one piece for all of the stretch that follows one line.
+    fn walk(&self, sc: &mut DnaScratch, o: usize, (ia, ib): (u32, u32), q0: u32, p0: u32, len: u32, floor: i32) -> Piece {
+        let mut p = self.walk1(sc, o, (ia, ib), q0, p0, len, floor);
+        if (ib - ia) as i32 - self.opt.edit_cost * p.edits as i32 <= floor {
+            return p;
+        }
+        for _ in 0..16 {
+            if p.qb + 64 >= ib {
+                break;
+            }
+            let Some((q1, p1, l1)) = self.reanchor(sc, o, (ia, ib), p.qb, p.te as i64 - p.qb as i64, true) else { break };
+            let y = self.walk1(sc, o, (p.qb.saturating_sub(256).max(p.qa + 1).min(q1), ib), q1, p1, l1, i32::MIN);
+            // (read and genome both skip a stretch: what the read has there may lie elsewhere or
+            // on the other strand, so it is left to be placed on its own)
+            if y.qa >= p.qb + 100 && y.ts >= p.te + 100 {
+                break;
+            }
+            match self.join(sc, &p, &y) {
+                Some(j) if j.qb > p.qb => p = j,
+                _ => break,
+            }
+        }
+        for _ in 0..16 {
+            if p.qa < ia + 64 {
+                break;
+            }
+            let Some((q1, p1, l1)) = self.reanchor(sc, o, (ia, ib), p.qa, p.ts as i64 - p.qa as i64, false) else { break };
+            let x = self.walk1(sc, o, (ia, (p.qa + 256).min(p.qb - 1).max(q1 + l1)), q1, p1, l1, i32::MIN);
+            if p.qa >= x.qb + 100 && p.ts >= x.te + 100 {
+                break;
+            }
+            match self.join(sc, &x, &p) {
+                Some(j) if j.qa < p.qa => p = j,
+                _ => break,
+            }
+        }
+        p
+    }
+
+    /// Place read stretch `[ra, rb)` (as sequenced): the vote, then an extension from each
+    /// strong bin. `near`: an orientation and diagonal that is preferred when scores are close
+    /// (the piece beside this stretch).
+    fn place(&self, sc: &mut DnaScratch, len: u32, (ra, rb): (u32, u32), near: Option<(usize, i64)>, dense: bool) -> Option<Piece> {
+        let opt = &self.opt;
+        sc.votes.clear();
+        sc.weight.clear();
+        sc.weight.push(0);
+        let mut id = 0u32;
+        let range = [(ra, rb), (len - rb, len - ra)];
+        let mut cast = [0u32; 2];
+        for o in 0..2 {
+            cast[o] = self.gather(sc, o, range[o], dense, &mut id);
+        }
+        if sc.votes.is_empty() {
+            return None;
+        }
+        sc.votes.sort_unstable();
+        // Bins with their distinct seeds: (votes, first entry, entries); the strong ones only.
+        sc.bins.clear();
+        let mut top = 0;
+        let mut i = 0;
+        while i < sc.votes.len() {
+            let mut j = i;
+            let mut n = 0;
+            let mut last = 0;
+            while j < sc.votes.len() && sc.votes[j].0 == sc.votes[i].0 {
+                if sc.votes[j].1 != last {
+                    n += sc.weight[sc.votes[j].1 as usize] as u32;
+                    last = sc.votes[j].1;
+                }
+                j += 1;
+            }
+            if n * 8 >= top {
+                top = top.max(n);
+                sc.bins.push((n, i, j - i));
+            }
+            i = j;
+        }
+        sc.bins.retain(|b| b.0 * 8 >= top);
+        sc.bins.sort_unstable_by_key(|b| (std::cmp::Reverse(b.0), b.1));
+        let mut tried: Vec<Piece> = Vec::new();
+        let mut keys: Vec<u64> = Vec::new();
+        let most = if dense { 2 * opt.candidates } else { opt.candidates };
+        let mut untried = 0u32;
+        for bi in 0..sc.bins.len().min(64) {
+            let (n, at, cnt) = sc.bins[bi];
+            let key = sc.votes[at].0;
+            // (a bin beside a stronger one is the same place)
+            if keys.iter().any(|&k| k >> 40 == key >> 40 && (k & ((1 << 40) - 1)).abs_diff(key & ((1 << 40) - 1)) <= 2) {
+                continue;
+            }
+            keys.push(key);
+            let (_, _, q0, p0, sl) = sc.votes[at + cnt / 2];
+            let o = (key >> 40) as usize;
+            let poor = tried.iter().all(|p: &Piece| p.edits * opt.poor > p.qb - p.qa || (p.qb - p.qa) * 2 < rb - ra);
+            if tried.len() >= most && !(poor && tried.len() < 4 * opt.candidates) {
+                untried = untried.max(n);
+                continue;
+            }
+            // (already inside an alignment made from another bin: the same place again)
+            if tried.iter().any(|p| p.o == o && p.qa <= q0 && q0 < p.qb && p.ts <= p0 && p0 < p.te) {
+                continue;
+            }
+            // (a place that cannot come within 15% of the best so far is given up early)
+            let floor = tried.iter().map(|p: &Piece| p.score).max().map_or(i32::MIN, |b| b - b / 7);
+            let mut p = self.walk(sc, o, range[o], q0, p0, sl, floor);
+            p.votes = n;
+            p.cast = cast[o];
+            tried.push(p);
+        }
+        if opt.trace {
+            let ix = &*self.index;
+            eprintln!("  place [{ra},{rb}) dense={dense} cast={cast:?} bins={} top={top} untried={untried}", sc.bins.len());
+            for p in &tried {
+                let (rid, pos) = ix.locate(p.ts);
+                eprintln!("    o={} {}:{} q[{},{}) votes={} edits={} score={}", p.o, ix.names()[rid], pos, p.qa, p.qb, p.votes, p.edits, p.score);
+            }
+        }
+        // The best by score; a piece on the neighbor's diagonal wins when close.
+        let lean = |p: &Piece| -> i32 {
+            let d = p.ts as i64 - p.qa as i64;
+            match near {
+                Some((o, nd)) if o == p.o && (d - nd).abs() <= opt.max_gap as i64 => p.score + p.score / 8,
+                _ => p.score,
+            }
+        };
+        let bi = (0..tried.len()).max_by_key(|&x| lean(&tried[x]))?;
+        let rival = tried.iter().enumerate().filter(|&(x, _)| x != bi).map(|(_, p)| p.score).max().unwrap_or(0);
+        let mut best = tried.swap_remove(bi);
+        best.rival = rival.max(0);
+        best.untried = untried;
+        (best.qb > best.qa && best.score > 0).then_some(best)
+    }
+
+    /// Map one read: its records, the primary first.
+    pub fn map(&self, read: &[u8], sc: &mut DnaScratch) -> Vec<DnaHit> {
+        let opt = &self.opt;
+        let len = read.len() as u32;
+        if len < 50 || read.iter().filter(|&&b| code(b) > 3).count() * 2 > read.len() {
+            return Vec::new();
+        }
+        self.prepare(read, sc);
+        let mut pieces = std::mem::take(&mut sc.pieces);
+        pieces.clear();
+        // Stretches of the read still to place, as sequenced, with the piece beside each.
+        let mut todo: Vec<((u32, u32), Option<(usize, i64)>)> = vec![((0, len), None)];
+        while let Some((r, near)) = todo.pop() {
+            if pieces.len() >= opt.max_records {
+                break;
+            }
+            // Sparse first; a stretch that finds no place, or one that holds for under half of
+            // it, is tried again with all of its cores.
+            let mut got = self.place(sc, len, r, near, false);
+            let sure = |p: &Piece| (p.qb - p.qa) * 2 >= r.1 - r.0 && p.votes >= if opt.weighted { 32 } else { 3 } && p.votes * 5 >= p.cast * 2 && p.untried == 0 && p.rival * 2 < p.score;
+            if !got.as_ref().is_some_and(sure) {
+                let again = self.place(sc, len, r, near, true);
+                if again.as_ref().map_or(0, |p| p.score) > got.as_ref().map_or(0, |p| p.score) {
+                    got = again;
+                }
+            }
+            let Some(p) = got else { continue };
+            let first = pieces.is_empty();
+            let aligned = p.qb - p.qa;
+            // (a piece beside another must stand on its own: long enough and mostly matching)
+            if !first && (aligned < opt.min_rest.min(80) || p.edits * 5 > aligned) {
+                continue;
+            }
+            let (qs, qe) = if p.o == 0 { (p.qa, p.qb) } else { (len - p.qb, len - p.qa) };
+            // (orientation and diagonal of this piece seen from each side, in its own orientation)
+            let d = p.ts as i64 - p.qa as i64;
+            let de = p.te as i64 - p.qb as i64;
+            let (dl, dr) = if p.o == 0 { (d, de) } else { (de, d) };
+            if qs - r.0 >= opt.min_rest {
+                todo.push(((r.0, qs), Some((p.o, dl))));
+            }
+            if r.1 - qe >= opt.min_rest {
+                todo.push(((qe, r.1), Some((p.o, dr))));
+            }
+            pieces.push(p);
+        }
+        let hits = self.finish(sc, len, &mut pieces);
+        sc.pieces = pieces;
+        hits
+    }
+
+    /// `x` and then `y` (in the order of their orientation) as one piece, with the insertion or
+    /// deletion between them, if `y` continues `x` on the same strand of the same sequence.
+    fn join(&self, sc: &mut DnaScratch, x: &Piece, y: &Piece) -> Option<Piece> {
+        let ix = &*self.index;
+        let opt = &self.opt;
+        let same = x.o == y.o && ix.locate(x.ts).0 == ix.locate(y.ts).0;
+        let slack = 2 * PIECE as i64;
+        let gq = y.qa as i64 - x.qb as i64;
+        let gt = y.ts as i64 - x.te as i64;
+        if !(same && y.ts > x.ts && y.qa > x.qa && gq >= -slack && gt >= -slack && gq <= opt.max_gap as i64 && gt <= opt.max_gap as i64) {
+            return None;
+        }
+        // Take from the start of `y` what overlaps `x` on the read or on the genome.
+        let (mut yq, mut yt) = (y.qa, y.ts);
+        let mut rest: Vec<u32> = Vec::with_capacity(y.ops.len());
+        let mut k = 0;
+        while k < y.ops.len() && (yq < x.qb || yt < x.te) {
+            let (l, op) = (y.ops[k] >> 4, y.ops[k] & 15);
+            match op {
+                M | X => {
+                    let need = (x.qb.saturating_sub(yq)).max(x.te.saturating_sub(yt)).min(l);
+                    yq += need;
+                    yt += need;
+                    if need < l {
+                        rest.push((l - need) << 4 | op);
+                    }
+                }
+                I => yq += l,
+                _ => yt += l,
+            }
+            k += 1;
+        }
+        if yq < x.qb || yt < x.te {
+            // nothing of `y` is left
+            return Some(x.clone());
+        }
+        rest.extend_from_slice(&y.ops[k..]);
+        let trimmed = (yq - y.qa) as i32;
+        let (gq, gt) = (yq - x.qb, yt - x.te);
+        let mut ops = x.ops.clone();
+        // What lies between: aligned when both sides are short, else an insertion and a deletion.
+        let mut closed = false;
+        if gq > 0 && gt > 0 && gq <= 1000 && gt <= 1000 {
+            ix.bases(x.te, x.te + gt, &mut sc.gbuf);
+            let mut part = Vec::new();
+            let a = &sc.codes[x.o][x.qb as usize..(x.qb + gq) as usize];
+            if extend(a, &sc.gbuf, End::Both, 300, &mut sc.waves, &mut part).is_some() {
+                for &c in &part {
+                    push(&mut ops, c >> 4, c & 15);
+                }
+                closed = true;
+            }
+        }
+        if !closed {
+            push(&mut ops, gq, I);
+            push(&mut ops, gt, D);
+        }
+        for &c in &rest {
+            push(&mut ops, c >> 4, c & 15);
+        }
+        let edits = edits_of(&ops);
+        Some(Piece {
+            o: x.o,
+            qa: x.qa,
+            qb: y.qb,
+            ts: x.ts,
+            te: y.te,
+            ops,
+            edits,
+            score: x.score + y.score - trimmed - opt.edit_cost * (gq.min(30) + gt.min(30)) as i32,
+            votes: x.votes.max(y.votes),
+            rival: if x.score >= y.score { x.rival } else { y.rival },
+            cast: x.cast.max(y.cast),
+            untried: x.untried.max(y.untried),
+        })
+    }
+
+    /// Join pieces that follow one another on one strand of one sequence, and make the records.
+    fn finish(&self, sc: &mut DnaScratch, len: u32, pieces: &mut Vec<Piece>) -> Vec<DnaHit> {
+        let ix = &*self.index;
+        let opt = &self.opt;
+        if pieces.is_empty() {
+            return Vec::new();
+        }
+        // In the order of the read as sequenced.
+        let seq_start = |p: &Piece| if p.o == 0 { p.qa } else { len - p.qb };
+        pieces.sort_by_key(seq_start);
+        let mut out: Vec<Piece> = Vec::new();
+        for p in pieces.drain(..) {
+            let joined = match out.last() {
+                Some(a) if p.o == 0 => self.join(sc, a, &p),
+                Some(a) => self.join(sc, &p, a),
+                None => None,
+            };
+            match joined {
+                Some(j) => *out.last_mut().unwrap() = j,
+                None => out.push(p),
+            }
+        }
+        // Edits and score of each record, counted on its final operations.
+        let mut hits: Vec<DnaHit> = Vec::new();
+        for p in out {
+            let edits = edits_of(&p.ops);
+            let mism: u32 = p.ops.iter().filter(|c| *c & 15 == X).map(|c| c >> 4).sum();
+            let gaps: u32 = p.ops.iter().filter(|c| matches!(*c & 15, I | D)).map(|c| (c >> 4).min(30)).sum();
+            let (qspan, _) = spans(&p.ops);
+            let score = qspan as i32 - opt.edit_cost * (mism + gaps) as i32;
+            let (rid, ts) = ix.locate(p.ts);
+            let (qs, qe) = if p.o == 0 { (p.qa, p.qb) } else { (len - p.qb, len - p.qa) };
+            hits.push(DnaHit {
+                rid: rid as u32,
+                ts,
+                te: ts + (p.te - p.ts),
+                qs,
+                qe,
+                reverse: p.o == 1,
+                ops: p.ops,
+                edits,
+                score,
+                mapq: quality(score, p.rival, p.votes, p.untried),
+                supplementary: true,
+                votes: p.votes,
+            });
+        }
+        hits.sort_by_key(|h| std::cmp::Reverse(h.score));
+        hits[0].supplementary = false;
+        hits
+    }
+}
+
+/// A first mapping quality, to be replaced by a fitted one: from the lead of the score over
+/// the best other place tried (the form of minimap2's), less for a place few seeds voted for.
+fn quality(score: i32, rival: i32, votes: u32, untried: u32) -> u8 {
+    if score <= 0 {
+        return 0;
+    }
+    // (a bin with votes that was not extended from counts as a place as good as this one in
+    // proportion to its votes)
+    let x = (rival.max(0) as f64 / score as f64).max(untried as f64 / votes.max(1) as f64);
+    let lead = 1.0 - x.min(1.0);
+    let q = 40.0 * lead * (votes as f64 / 64.0).min(1.0) * (score as f64).ln();
+    q.clamp(0.0, 60.0) as u8
+}
+
+/// The operations with matches and mismatches as one `M` run.
+fn merged(ops: &[u32]) -> impl Iterator<Item = (u32, u32)> + '_ {
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        let c = *ops.get(i)?;
+        let op = if c & 15 == X { M } else { c & 15 };
+        let mut l = c >> 4;
+        i += 1;
+        while op == M && ops.get(i).is_some_and(|n| matches!(n & 15, M | X)) {
+            l += ops[i] >> 4;
+            i += 1;
+        }
+        Some((l, op))
+    })
+}
+
+fn cigar_text(h: &DnaHit, qlen: u32, eqx_clip: (u8, u8), out: &mut Vec<u8>) {
+    use std::io::Write as _;
+    let (head, tail) = if h.reverse { (qlen - h.qe, h.qs) } else { (h.qs, qlen - h.qe) };
+    if head > 0 {
+        let _ = write!(out, "{head}{}", eqx_clip.0 as char);
+    }
+    for (l, op) in merged(&h.ops) {
+        let _ = write!(out, "{l}{}", b"MID"[op as usize] as char);
+    }
+    if tail > 0 {
+        let _ = write!(out, "{tail}{}", eqx_clip.1 as char);
+    }
+}
+
+/// The PAF line of a record: the twelve columns, then `tp:A:P`, `NM`, `AS`, `nv` (seeds that
+/// voted) and `cg:Z` (without clips).
+pub fn paf_line(ix: &GenomeIndex, name: &str, qlen: u32, h: &DnaHit, out: &mut Vec<u8>) {
+    use std::io::Write as _;
+    let (qspan, tspan) = spans(&h.ops);
+    let indel: u32 = h.ops.iter().filter(|c| matches!(*c & 15, I | D)).map(|c| c >> 4).sum();
+    let matches: u32 = h.ops.iter().filter(|c| *c & 15 == M).map(|c| c >> 4).sum();
+    let mlen = matches + (h.edits - indel);
+    debug_assert!(qspan == h.qe - h.qs && tspan == h.te - h.ts);
+    let _ = write!(
+        out,
+        "{name}\t{qlen}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\ttp:A:P\tNM:i:{}\tAS:i:{}\tnv:i:{}\tcg:Z:",
+        h.qs,
+        h.qe,
+        if h.reverse { '-' } else { '+' },
+        ix.names()[h.rid as usize],
+        ix.seq_len(h.rid as usize),
+        h.ts,
+        h.te,
+        matches,
+        mlen + indel,
+        h.mapq,
+        h.edits,
+        h.score,
+        h.votes,
+    );
+    for (l, op) in merged(&h.ops) {
+        let _ = write!(out, "{l}{}", b"MID"[op as usize] as char);
+    }
+    out.push(b'\n');
+}
+
+/// The SAM records of a read's hits: soft clips, the sequence on every record, `NM`, `AS`, and
+/// `SA` when the read has more than one record.
+pub fn sam_lines(ix: &GenomeIndex, name: &str, read: &[u8], qual: Option<&[u8]>, hits: &[DnaHit], out: &mut Vec<u8>) {
+    use std::io::Write as _;
+    let qlen = read.len() as u32;
+    for (i, h) in hits.iter().enumerate() {
+        let flag = if h.reverse { 16 } else { 0 } | if h.supplementary { 2048 } else { 0 };
+        let _ = write!(out, "{name}\t{flag}\t{}\t{}\t{}\t", ix.names()[h.rid as usize], h.ts + 1, h.mapq);
+        cigar_text(h, qlen, (b'S', b'S'), out);
+        out.extend_from_slice(b"\t*\t0\t0\t");
+        if h.reverse {
+            out.extend(read.iter().rev().map(|&b| match b {
+                b'A' | b'a' => b'T',
+                b'C' | b'c' => b'G',
+                b'G' | b'g' => b'C',
+                b'T' | b't' => b'A',
+                _ => b'N',
+            }));
+        } else {
+            out.extend_from_slice(read);
+        }
+        out.push(b'\t');
+        match qual.filter(|q| q.len() == read.len()) {
+            Some(q) if h.reverse => out.extend(q.iter().rev()),
+            Some(q) => out.extend_from_slice(q),
+            None => out.push(b'*'),
+        }
+        let _ = write!(out, "\tNM:i:{}\tAS:i:{}", h.edits, h.score);
+        if hits.len() > 1 {
+            out.extend_from_slice(b"\tSA:Z:");
+            for (j, o) in hits.iter().enumerate() {
+                if j == i {
+                    continue;
+                }
+                // (as minimap2 writes it: clip, aligned read bases as M, the length difference, clip)
+                let (qspan, tspan) = spans(&o.ops);
+                let (head, tail) = if o.reverse { (qlen - o.qe, o.qs) } else { (o.qs, qlen - o.qe) };
+                let _ = write!(out, "{},{},{},", ix.names()[o.rid as usize], o.ts + 1, if o.reverse { '-' } else { '+' });
+                if head > 0 {
+                    let _ = write!(out, "{head}S");
+                }
+                let _ = write!(out, "{}M", qspan.min(tspan));
+                if tspan > qspan {
+                    let _ = write!(out, "{}D", tspan - qspan);
+                } else if qspan > tspan {
+                    let _ = write!(out, "{}I", qspan - tspan);
+                }
+                if tail > 0 {
+                    let _ = write!(out, "{tail}S");
+                }
+                let _ = write!(out, ",{},{};", o.mapq, o.edits);
+            }
+        }
+        out.push(b'\n');
+    }
+}
+
+/// The operations of a record with its soft clips, for a BAM record.
+pub fn bam_ops(h: &DnaHit, qlen: u32, out: &mut Vec<u32>) {
+    out.clear();
+    let (head, tail) = if h.reverse { (qlen - h.qe, h.qs) } else { (h.qs, qlen - h.qe) };
+    if head > 0 {
+        out.push(head << 4 | S);
+    }
+    out.extend(merged(&h.ops).map(|(l, op)| l << 4 | op));
+    if tail > 0 {
+        out.push(tail << 4 | S);
+    }
+}

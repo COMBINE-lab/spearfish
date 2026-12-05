@@ -1,0 +1,75 @@
+//! Development driver of the DNA mapper: `dna_map <index> <reads.fq> <threads> [sam]`, PAF (or
+//! SAM records) on standard output.
+
+use std::io::{BufRead, BufReader, Write};
+use std::sync::Arc;
+
+use rayon::prelude::*;
+use spearfish_splice::dna::{DnaMapper, DnaOptions, DnaScratch, paf_line, sam_lines};
+use spearfish_splice::index::GenomeIndex;
+
+fn main() -> anyhow::Result<()> {
+    let a: Vec<String> = std::env::args().collect();
+    anyhow::ensure!(a.len() >= 4, "usage: dna_map <index> <reads.fq> <threads> [sam]");
+    let sam = a.get(4).is_some_and(|x| x == "sam");
+    let mut opt = DnaOptions::default();
+    let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<i64>().ok());
+    opt.trace = std::env::var("DNA_TRACE").is_ok();
+    opt.weighted = std::env::var("DNA_WEIGHT").is_ok();
+    if let Some(v) = env("DNA_POOR") { opt.poor = v as u32 }
+    if let Some(v) = env("DNA_DROP_COST") { opt.drop_cost = v as i32 }
+    if let Some(v) = env("DNA_TILES") { opt.tiles = v as usize }
+    if let Some(v) = env("DNA_TILE_LEN") { opt.tile_len = v as usize }
+    if let Some(v) = env("DNA_WINDOW") { opt.window = v as usize }
+    if let Some(v) = env("DNA_RARE") { opt.rare = v as u32 }
+    if let Some(v) = env("DNA_PER_TILE") { opt.per_tile = v as usize }
+    if let Some(v) = env("DNA_CANDIDATES") { opt.candidates = v as usize }
+    if let Some(v) = env("DNA_DROP") { opt.drop = v as i32 }
+    if let Some(v) = env("DNA_EDIT_COST") { opt.edit_cost = v as i32 }
+    let ix = Arc::new(GenomeIndex::open(std::path::Path::new(&a[1]))?);
+    let mapper = DnaMapper::new(ix.clone(), opt);
+    rayon::ThreadPoolBuilder::new().num_threads(a[3].parse()?).build_global()?;
+    let mut lines = BufReader::with_capacity(1 << 24, std::fs::File::open(&a[2])?).lines();
+    let stdout = std::io::stdout();
+    let t0 = std::time::Instant::now();
+    let (mut reads, mut bases) = (0u64, 0u64);
+    loop {
+        let mut batch: Vec<(String, String, String)> = Vec::new();
+        while batch.len() < 4096 {
+            let Some(h) = lines.next() else { break };
+            let (h, s) = (h?, lines.next().unwrap()?);
+            lines.next();
+            let q = lines.next().unwrap()?;
+            batch.push((h[1..].split_whitespace().next().unwrap_or("").to_string(), s, q));
+        }
+        if batch.is_empty() {
+            break;
+        }
+        reads += batch.len() as u64;
+        bases += batch.iter().map(|b| b.1.len() as u64).sum::<u64>();
+        let outs: Vec<Vec<u8>> = batch
+            .par_iter()
+            .map_init(DnaScratch::default, |sc, (name, seq, qual)| {
+                if mapper.opt.trace {
+                    eprintln!("read {name}");
+                }
+                let hits = mapper.map(seq.as_bytes(), sc);
+                let mut out = Vec::new();
+                if sam {
+                    sam_lines(&ix, name, seq.as_bytes(), Some(qual.as_bytes()), &hits, &mut out);
+                } else {
+                    for h in &hits {
+                        paf_line(&ix, name, seq.len() as u32, h, &mut out);
+                    }
+                }
+                out
+            })
+            .collect();
+        let mut o = stdout.lock();
+        for b in outs {
+            o.write_all(&b)?;
+        }
+    }
+    eprintln!("{reads} reads, {:.1} Mbp in {:.2} s", bases as f64 / 1e6, t0.elapsed().as_secs_f64());
+    Ok(())
+}
