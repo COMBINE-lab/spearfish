@@ -83,6 +83,10 @@ pub struct Args {
     /// records of their own [default: 20000].
     #[arg(long, value_name = "BASES", help_heading = HEADING)]
     max_gap: Option<u32>,
+    /// Indel placement after the alignment of fewest edits: 0 none, 1 left-aligned, 2 also
+    /// clusters of edits aligned again with affine gaps, 3 every indel (development).
+    #[arg(long, value_name = "N", hide = true, help_heading = HEADING)]
+    polish: Option<u8>,
 }
 
 #[derive(Serialize)]
@@ -150,6 +154,9 @@ pub fn run(args: Args) -> Result<()> {
     let mut opts = DnaOptions::preset(preset);
     if let Some(g) = args.max_gap {
         opts.max_gap = g;
+    }
+    if let Some(p) = args.polish {
+        opts.polish = p;
     }
     // PAF on stdout when no output is named.
     let paf_path = match (&args.paf, &args.sam, &args.bam) {

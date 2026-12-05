@@ -1602,7 +1602,7 @@ impl DnaMapper {
                     let mut done = false;
                     // (a gap of 50 bases or more is a variant of its own, placed by the two
                     // extensions that met at it: it stays where it is)
-                    if gaps > 0 && edits >= 2 && longest < 50 {
+                    if gaps > 0 && (edits >= 2 || self.opt.polish >= 3) && longest < 50 {
                         ix.bases(j0, j, &mut sc.gbuf);
                         let a = &sc.codes[p.o][i0..i];
                         let w = a.len().abs_diff(sc.gbuf.len()) + 8;
@@ -1820,7 +1820,8 @@ impl DnaMapper {
 ///
 /// The estimate is written on the scale other mappers' users filter by: 30 and up, where one
 /// simulated read in twenty thousand was wrong, as 60; 25 to 30 as 30 to 60;
-/// 22 to 25 as 10 to 30; and less as under 10.
+/// 22 to 25, where about one in two hundred was, as 5 to 30; and less as under 5, since
+/// variant callers take reads from 5 up.
 fn quality(h: &DnaHit, qlen: u32, cost: i32) -> u8 {
     const W: [f64; 12] = [
         -2.8665, 5.889, -4.1796, -1.1996, 0.499, 2.2627, 1.8766, -4.1443, -0.5289, 0.3226, 0.6406, -0.9521,
@@ -1858,9 +1859,9 @@ fn quality(h: &DnaHit, qlen: u32, cost: i32) -> u8 {
     } else if q >= 25.0 {
         30.0 + (q - 25.0) * 6.0
     } else if q >= 22.0 {
-        10.0 + (q - 22.0) * 20.0 / 3.0
+        5.0 + (q - 22.0) * 25.0 / 3.0
     } else {
-        q * 9.9 / 22.0
+        q * 4.9 / 22.0
     }) as u8
 }
 

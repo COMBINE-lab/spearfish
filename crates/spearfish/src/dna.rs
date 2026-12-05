@@ -63,6 +63,8 @@ pub struct DnaOptions {
     pub drop_cost: i32,
     /// Records per read, at most.
     pub max_records: usize,
+    /// How indels are placed after the alignment of fewest edits (0 to 3; see the mapper).
+    pub polish: u8,
 }
 
 impl DnaOptions {
@@ -76,6 +78,7 @@ impl DnaOptions {
             seed_cap: d.occ_cap,
             drop_cost: if p == DnaPreset::OntNoisy { 4 } else { d.drop_cost },
             max_records: d.max_records,
+            polish: d.polish,
         }
     }
 
@@ -87,6 +90,7 @@ impl DnaOptions {
             occ_cap: self.seed_cap,
             drop_cost: self.drop_cost,
             max_records: self.max_records,
+            polish: self.polish,
             ..Default::default()
         }
     }
