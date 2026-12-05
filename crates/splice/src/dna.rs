@@ -1826,7 +1826,12 @@ impl DnaMapper {
                     if gaps > 0 && (edits >= 2 || self.opt.polish >= 3) && longest < 50 {
                         ix.bases(j0, j, &mut sc.gbuf);
                         let a = &sc.codes[p.o][i0..i];
-                        let w = a.len().abs_diff(sc.gbuf.len()) + 8;
+                        // (a stretch thick with edits may be two long gaps that cancel, which
+                        // the alignment of fewest edits wrote as mismatches: the band is made
+                        // wide enough for the gaps)
+                        let w = a.len().abs_diff(sc.gbuf.len())
+                            + 8
+                            + if edits >= 8 { edits.min(64) as usize } else { 0 };
                         let mut part = std::mem::take(&mut sc.tmp);
                         part.clear();
                         #[cfg(feature = "dev-bins")]
