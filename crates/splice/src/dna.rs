@@ -160,6 +160,8 @@ pub struct DnaHit {
     pub untried: u32,
     /// Other places tried whose score came within a twentieth of this one's.
     pub close: u32,
+    /// The share of the read's bases that its qualities say are wrong (0 without qualities).
+    pub error: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -284,6 +286,8 @@ pub struct DnaScratch {
     /// Extensions from a seed made for the read at hand, and stretches of it placed.
     walks: u32,
     places: u32,
+    /// The share of the read's bases that its qualities say are wrong (0 without qualities).
+    error: f32,
     /// Wavefront cells spent on the read at hand, and the most it may spend.
     cells: u64,
     budget: u64,
@@ -576,6 +580,21 @@ fn skips(ops: &[u32]) -> usize {
     ops.windows(2)
         .filter(|w| w[0] & 15 == I && w[0] >> 4 >= 50 && w[1] & 15 == D && w[1] >> 4 >= 50)
         .count()
+}
+
+/// The divergence of an alignment with each gap counted once whatever its length (what
+/// minimap2 writes as `de`): a read across a long deletion is as good a read as any, and its
+/// edits per base would say otherwise.
+fn gap_compressed(ops: &[u32]) -> f64 {
+    let (mut same, mut events) = (0u64, 0u64);
+    for &c in ops {
+        match c & 15 {
+            M => same += (c >> 4) as u64,
+            X => events += (c >> 4) as u64,
+            _ => events += 1,
+        }
+    }
+    events as f64 / (same + events).max(1) as f64
 }
 
 /// Mismatches, inserted and deleted bases of an operation list.
@@ -1194,10 +1213,11 @@ impl DnaMapper {
                 e[d[best.1].1]
             };
             let o = (key >> 40) as usize;
-            // (past the two strongest, a bin must have real support: three seeds and one in
-            // twenty of those that voted. A read from sequence the genome lacks has many bins
-            // of two or three chance votes, and extending from each finds nothing)
-            if tried.len() >= 2 && (n < 3 || n * 20 < cast[o]) {
+            // (past the two strongest, a bin must have real support: one seed in twenty of those
+            // that voted. A long read from sequence the genome lacks has many bins of two or
+            // three chance votes, and extending from each finds nothing; a short read has few
+            // seeds, and each of its bins counts)
+            if tried.len() >= 2 && n * 20 < cast[o] {
                 untried = untried.max(n);
                 continue;
             }
@@ -1332,6 +1352,7 @@ impl DnaMapper {
             None => 0.0,
         };
         self.tune(sc, error);
+        sc.error = error as f32;
         let hits = self.map_once(read, sc);
         let placed = hits.first().map_or(0, |h| h.qe - h.qs);
         // (a read that places for under half its length may be noisier than its qualities say)
@@ -1795,6 +1816,7 @@ impl DnaMapper {
                 cast: p.cast,
                 untried: p.untried,
                 close: p.close,
+                error: sc.error,
             });
         }
         hits.sort_by_key(|h| std::cmp::Reverse(h.score));
@@ -1815,8 +1837,11 @@ impl DnaMapper {
 /// reached a quarter of this one's score, and if so how sure the lead in edits is (the
 /// difference over its standard error, were edits to fall at random), how large in
 /// proportion, and how many places came within a twentieth of the score; the votes of
-/// places that were not tried; the edits per aligned base; the share of the read (of a
-/// primary record) that is aligned, and how many bases that is; and the seeds that voted.
+/// places that were not tried; the divergence, each gap counted once, in excess of twice what
+/// the read's base qualities predict (a noisy read at its own place diverges as much as it
+/// is noisy; one at a wrong place diverges more); the share of the read
+/// (of a primary record) that is aligned, up to half, and how many bases that is; and the
+/// seeds that voted.
 ///
 /// The estimate is written on the scale other mappers' users filter by: 30 and up, where one
 /// simulated read in twenty thousand was wrong, as 60; 25 to 30 as 30 to 60;
@@ -1824,7 +1849,7 @@ impl DnaMapper {
 /// variant callers take reads from 5 up.
 fn quality(h: &DnaHit, qlen: u32, cost: i32) -> u8 {
     const W: [f64; 12] = [
-        -2.8665, 5.889, -4.1796, -1.1996, 0.499, 2.2627, 1.8766, -4.1443, -0.5289, 0.3226, 0.6406, -0.9521,
+        -2.316, 5.6018, -4.1795, -1.6577, 1.0822, 2.3209, 3.4772, -4.4174, -0.9482, 0.4363, 0.5418, -0.4402,
     ];
     if h.score <= 0 {
         return 0;
@@ -1834,10 +1859,12 @@ fn quality(h: &DnaHit, qlen: u32, cost: i32) -> u8 {
     let lead = (score - rival) / cost as f64;
     let z = has * lead / (2.0 * h.edits as f64 + lead + 1.0).sqrt();
     let aligned = (h.qe - h.qs).max(1) as f64;
+    // (half the read aligned is as good as all of it: real reads carry adapters and are
+    // often chimeric, which says nothing about where the aligned part belongs)
     let share = if h.supplementary {
         1.0
     } else {
-        aligned / qlen.max(1) as f64
+        (aligned / qlen.max(1) as f64 / 0.5).min(1.0)
     };
     let close = h.close.min(8) as f64;
     let x = W[0]
@@ -1846,7 +1873,7 @@ fn quality(h: &DnaHit, qlen: u32, cost: i32) -> u8 {
         + W[3] * (z - 4.0).clamp(0.0, 12.0) / 12.0
         + W[4] * has * (1.0 - rival / score).min(0.3) / 0.3
         + W[5] * (h.untried as f64 / h.votes.max(1) as f64).min(1.0)
-        + W[6] * (h.edits as f64 / aligned).min(0.2) * 10.0
+        + W[6] * (gap_compressed(&h.ops) - 2.0 * h.error as f64 - 0.01).clamp(0.0, 0.2) * 10.0
         + W[7] * share
         + W[8] * (h.votes.min(20) as f64) / 20.0
         + W[9] * close.min(1.0)
@@ -1915,7 +1942,7 @@ pub fn paf_line(ix: &GenomeIndex, name: &str, qlen: u32, h: &DnaHit, out: &mut V
     debug_assert!(qspan == h.qe - h.qs && tspan == h.te - h.ts);
     let _ = write!(
         out,
-        "{name}\t{qlen}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\ttp:A:P\tNM:i:{}\tAS:i:{}\tnv:i:{}\trv:i:{}\tnc:i:{}\tnu:i:{}\tnr:i:{}\tcg:Z:",
+        "{name}\t{qlen}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\ttp:A:P\tNM:i:{}\tAS:i:{}\tnv:i:{}\trv:i:{}\tnc:i:{}\tnu:i:{}\tnr:i:{}\tde:f:{:.5}\ter:f:{:.5}\tcg:Z:",
         h.qs,
         h.qe,
         if h.reverse { '-' } else { '+' },
@@ -1933,6 +1960,8 @@ pub fn paf_line(ix: &GenomeIndex, name: &str, qlen: u32, h: &DnaHit, out: &mut V
         h.cast,
         h.untried,
         h.close,
+        gap_compressed(&h.ops),
+        h.error,
     );
     for (l, op) in merged(&h.ops) {
         let _ = write!(out, "{l}{}", b"MID"[op as usize] as char);
