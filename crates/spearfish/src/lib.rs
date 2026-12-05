@@ -31,6 +31,8 @@
 #![warn(missing_docs)]
 
 #[cfg(feature = "genome")]
+pub mod dna;
+#[cfg(feature = "genome")]
 pub mod genome;
 pub mod output;
 pub mod provenance;

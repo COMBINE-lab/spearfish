@@ -345,3 +345,55 @@ pub fn unmapped(name: &str, read: &[u8], qual: Option<&[u8]>, out: &mut Vec<u8>)
     let start = start(name, -1, -1, 0, 4680, 4, &[], read, qual, false, out);
     finish(start, out);
 }
+
+/// Append the BAM record of a DNA read's hit ([`crate::dna::DnaHit`]): soft clips, the read's
+/// sequence and qualities on every record, `NM`, `AS`, and `SA` when `sa` is not empty. `ops`
+/// is working memory. A CIGAR of more than 65,535 operations goes to the `CG` tag, with
+/// `<read length>S<reference span>N` in its place, as the format prescribes.
+#[allow(clippy::too_many_arguments)]
+pub fn record_dna(
+    ix: &GenomeIndex,
+    name: &str,
+    read: &[u8],
+    qual: Option<&[u8]>,
+    h: &crate::dna::DnaHit,
+    sa: &[u8],
+    ops: &mut Vec<u32>,
+    out: &mut Vec<u8>,
+) {
+    let _ = ix;
+    crate::dna::bam_ops(h, read.len() as u32, ops);
+    let long = ops.len() > 65535;
+    let short = [(read.len() as u32) << 4 | 4, (h.te - h.ts) << 4 | 3];
+    let flag: u16 = if h.reverse { 16 } else { 0 } | if h.supplementary { 2048 } else { 0 };
+    let start = start(
+        name,
+        h.rid as i32,
+        h.ts as i32,
+        h.mapq,
+        reg2bin(h.ts, h.te),
+        flag,
+        if long { &short } else { ops },
+        read,
+        qual,
+        h.reverse,
+        out,
+    );
+    out.extend_from_slice(b"NMi");
+    out.extend_from_slice(&(h.edits as i32).to_le_bytes());
+    out.extend_from_slice(b"ASi");
+    out.extend_from_slice(&h.score.to_le_bytes());
+    if !sa.is_empty() {
+        out.extend_from_slice(b"SAZ");
+        out.extend_from_slice(sa);
+        out.push(0);
+    }
+    if long {
+        out.extend_from_slice(b"CGBI");
+        out.extend_from_slice(&(ops.len() as u32).to_le_bytes());
+        for &c in ops.iter() {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    finish(start, out);
+}

@@ -16,19 +16,41 @@ fn main() -> anyhow::Result<()> {
     let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<i64>().ok());
     opt.trace = std::env::var("DNA_TRACE").is_ok();
     opt.weighted = std::env::var("DNA_WEIGHT").is_ok();
-    if let Some(v) = env("DNA_POOR") { opt.poor = v as u32 }
-    if let Some(v) = env("DNA_DROP_COST") { opt.drop_cost = v as i32 }
-    if let Some(v) = env("DNA_TILES") { opt.tiles = v as usize }
-    if let Some(v) = env("DNA_TILE_LEN") { opt.tile_len = v as usize }
-    if let Some(v) = env("DNA_WINDOW") { opt.window = v as usize }
-    if let Some(v) = env("DNA_RARE") { opt.rare = v as u32 }
-    if let Some(v) = env("DNA_PER_TILE") { opt.per_tile = v as usize }
-    if let Some(v) = env("DNA_CANDIDATES") { opt.candidates = v as usize }
-    if let Some(v) = env("DNA_DROP") { opt.drop = v as i32 }
-    if let Some(v) = env("DNA_EDIT_COST") { opt.edit_cost = v as i32 }
+    if let Some(v) = env("DNA_POOR") {
+        opt.poor = v as u32
+    }
+    if let Some(v) = env("DNA_DROP_COST") {
+        opt.drop_cost = v as i32
+    }
+    if let Some(v) = env("DNA_TILES") {
+        opt.tiles = v as usize
+    }
+    if let Some(v) = env("DNA_TILE_LEN") {
+        opt.tile_len = v as usize
+    }
+    if let Some(v) = env("DNA_WINDOW") {
+        opt.window = v as usize
+    }
+    if let Some(v) = env("DNA_RARE") {
+        opt.rare = v as u32
+    }
+    if let Some(v) = env("DNA_PER_TILE") {
+        opt.per_tile = v as usize
+    }
+    if let Some(v) = env("DNA_CANDIDATES") {
+        opt.candidates = v as usize
+    }
+    if let Some(v) = env("DNA_DROP") {
+        opt.drop = v as i32
+    }
+    if let Some(v) = env("DNA_EDIT_COST") {
+        opt.edit_cost = v as i32
+    }
     let ix = Arc::new(GenomeIndex::open(std::path::Path::new(&a[1]))?);
     let mapper = DnaMapper::new(ix.clone(), opt);
-    rayon::ThreadPoolBuilder::new().num_threads(a[3].parse()?).build_global()?;
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(a[3].parse()?)
+        .build_global()?;
     let mut lines = BufReader::with_capacity(1 << 24, std::fs::File::open(&a[2])?).lines();
     let stdout = std::io::stdout();
     let t0 = std::time::Instant::now();
@@ -70,6 +92,10 @@ fn main() -> anyhow::Result<()> {
             o.write_all(&b)?;
         }
     }
-    eprintln!("{reads} reads, {:.1} Mbp in {:.2} s", bases as f64 / 1e6, t0.elapsed().as_secs_f64());
+    eprintln!(
+        "{reads} reads, {:.1} Mbp in {:.2} s",
+        bases as f64 / 1e6,
+        t0.elapsed().as_secs_f64()
+    );
     Ok(())
 }

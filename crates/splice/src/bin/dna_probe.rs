@@ -38,7 +38,10 @@ fn read_genome(path: &str) -> anyhow::Result<Genome> {
             seq.extend(line.bytes().map(|b| b.to_ascii_uppercase()));
         }
     }
-    anyhow::ensure!(seq.len() < u32::MAX as usize, "genome too long for 32-bit positions");
+    anyhow::ensure!(
+        seq.len() < u32::MAX as usize,
+        "genome too long for 32-bit positions"
+    );
     Ok(Genome { seq, offset })
 }
 
@@ -87,7 +90,12 @@ fn build(g: &Genome, level: u8) -> Table {
     let mut t: Vec<(u64, u32)> = parts.into_iter().flat_map(|p| p.0).collect();
     t.par_sort_unstable();
     let mean_len = total_len as f64 / t.len().max(1) as f64;
-    Table { level, seeder, t, mean_len }
+    Table {
+        level,
+        seeder,
+        t,
+        mean_len,
+    }
 }
 
 fn occ(t: &[(u64, u32)], label: u64) -> &[(u64, u32)] {
@@ -187,14 +195,27 @@ fn hits(tb: &Table, seq: &[u8], truth: Option<(i64, i64)>, out: &mut Vec<Hit>) {
     for s in tb.seeder.seed_parsed(seq) {
         let o = occ(&tb.t, s.label);
         let lo = tb.t.partition_point(|x| x.0 < s.label) as u32;
-        let t = truth.is_some_and(|(d, tol)| o.iter().any(|x| (x.1 as i64 - s.start as i64 - d).abs() <= tol));
-        out.push(Hit { q: s.start, n: o.len() as u32, truth: t, lo, level: tb.level });
+        let t =
+            truth.is_some_and(|(d, tol)| o.iter().any(|x| (x.1 as i64 - s.start as i64 - d).abs() <= tol));
+        out.push(Hit {
+            q: s.start,
+            n: o.len() as u32,
+            truth: t,
+            lo,
+            level: tb.level,
+        });
     }
 }
 
 /// The best diagonal bin of a vote: each seed counts once for a bin and its right neighbor.
 /// Returns (correct, best votes, second votes of a bin away from the best, occurrences read).
-fn vote(tables: &[Table], per_strand: [&[Hit]; 2], true_minus: bool, d: i64, tol: i64) -> (bool, u32, u32, u64, bool) {
+fn vote(
+    tables: &[Table],
+    per_strand: [&[Hit]; 2],
+    true_minus: bool,
+    d: i64,
+    tol: i64,
+) -> (bool, u32, u32, u64, bool) {
     let mut bins: FxHashMap<(bool, i64), (u32, u32)> = FxHashMap::default();
     let mut touched = 0u64;
     let mut id = 0u32;
@@ -239,7 +260,9 @@ fn vote(tables: &[Table], per_strand: [&[Hit]; 2], true_minus: bool, d: i64, tol
             }
         }
     }
-    let ok4 = peaks.iter().any(|&(s, b)| s == true_minus && b * BIN <= d + tol && d - tol <= (b + 2) * BIN);
+    let ok4 = peaks
+        .iter()
+        .any(|&(s, b)| s == true_minus && b * BIN <= d + tol && d - tol <= (b + 2) * BIN);
     (ok, best, second, touched, ok4)
 }
 
@@ -299,10 +322,17 @@ const VOTES: [&str; 8] = [
 
 fn main() -> anyhow::Result<()> {
     let a: Vec<String> = std::env::args().collect();
-    anyhow::ensure!(a.len() >= 4, "usage: dna_probe <genome.fa> <levels> <reads.fq>...");
+    anyhow::ensure!(
+        a.len() >= 4,
+        "usage: dna_probe <genome.fa> <levels> <reads.fq>..."
+    );
     let t0 = Instant::now();
     let g = read_genome(&a[1])?;
-    let acgt = g.seq.iter().filter(|b| matches!(b, b'A' | b'C' | b'G' | b'T')).count();
+    let acgt = g
+        .seq
+        .iter()
+        .filter(|b| matches!(b, b'A' | b'C' | b'G' | b'T'))
+        .count();
     let levels: Vec<u8> = a[2].split(',').map(|x| x.parse().unwrap()).collect();
     let tables: Vec<Table> = levels.iter().map(|&l| build(&g, l)).collect();
     eprintln!("genome seeded in {:.0} s", t0.elapsed().as_secs_f64());
@@ -362,23 +392,33 @@ fn main() -> anyhow::Result<()> {
                         }
                     }
                     let capped = |li: usize, s: usize, c: u32| -> Vec<Hit> {
-                        hs[li][s].iter().filter(|x| x.n > 0 && x.n <= c).copied().collect()
+                        hs[li][s]
+                            .iter()
+                            .filter(|x| x.n > 0 && x.n <= c)
+                            .copied()
+                            .collect()
                     };
-                    let all = |s: usize, c: u32| -> Vec<Hit> { (0..nl).flat_map(|li| capped(li, s, c)).collect() };
-                    let every = |s: usize| -> Vec<Hit> { (0..nl).flat_map(|li| hs[li][s].iter().copied()).collect() };
+                    let all =
+                        |s: usize, c: u32| -> Vec<Hit> { (0..nl).flat_map(|li| capped(li, s, c)).collect() };
+                    let every =
+                        |s: usize| -> Vec<Hit> { (0..nl).flat_map(|li| hs[li][s].iter().copied()).collect() };
                     let sm = |s: usize, nt: usize, per: usize| sample(&hs[l3][s], len, 4095, nt, per);
                     let sets: [[Vec<Hit>; 2]; 8] = [
                         [capped(l3, 0, 64), capped(l3, 1, 64)],
                         [capped(l3, 0, 1000), capped(l3, 1, 1000)],
                         [sm(0, TILES, 1), sm(1, TILES, 1)],
-                        [sample(&every(0), len, 4095, TILES, 1), sample(&every(1), len, 4095, TILES, 1)],
+                        [
+                            sample(&every(0), len, 4095, TILES, 1),
+                            sample(&every(1), len, 4095, TILES, 1),
+                        ],
                         [sm(0, TILES, 2), sm(1, TILES, 2)],
                         [sm(0, 2 * TILES, 1), sm(1, 2 * TILES, 1)],
                         [sm(0, TILES, 4), sm(1, TILES, 4)],
                         [all(0, 64), all(1, 64)],
                     ];
                     for (vi, s) in sets.iter().enumerate() {
-                        let (ok, best, second, touched, ok4) = vote(&tables, [&s[0], &s[1]], r.minus, r.start, tol);
+                        let (ok, best, second, touched, ok4) =
+                            vote(&tables, [&s[0], &s[1]], r.minus, r.start, tol);
                         let sure = best >= 3 && (second as f64) <= 0.8 * best as f64;
                         t.votes[vi][0] += ok as u64;
                         t.votes[vi][1] += (ok && sure) as u64;
@@ -429,7 +469,10 @@ fn main() -> anyhow::Result<()> {
                 100.0 * sum.none[li][3] as f64 / n,
             );
         }
-        print!("starved (under 3 true L3 seeds at occ<=64): {} reads;", sum.starved);
+        print!(
+            "starved (under 3 true L3 seeds at occ<=64): {} reads;",
+            sum.starved
+        );
         for (li, tb) in tables.iter().enumerate() {
             print!(" with >=3 at L{}: {}", tb.level, sum.starved_saved[li]);
         }

@@ -2,6 +2,7 @@
 //! transcriptome or, spliced, to a genome.
 
 mod annot;
+mod dna_cmd;
 mod doctor_cmd;
 mod em;
 mod em_cmd;
@@ -113,6 +114,8 @@ enum Command {
     Map(map_cmd::Args),
     /// Map long reads, spliced, to a genome index (PAF, SAM and/or BAM output).
     MapSpliced(genome_cmd::Args),
+    /// Map long genomic DNA reads to a genome index (in development; PAF, SAM and/or BAM output).
+    MapDna(dna_cmd::Args),
     /// Show what an index holds and what built it.
     #[command(alias = "index-stats")]
     Inspect(index_cmd::InspectArgs),
@@ -195,6 +198,7 @@ fn run(command: Command) -> anyhow::Result<()> {
         Command::Index(args) => index_cmd::run(args),
         Command::Map(args) => map_cmd::run(args),
         Command::MapSpliced(args) => genome_cmd::run(args),
+        Command::MapDna(args) => dna_cmd::run(args),
         Command::Inspect(args) => index_cmd::inspect(args),
         Command::Doctor(args) => doctor_cmd::run(args),
         Command::Completions { shell } => {
