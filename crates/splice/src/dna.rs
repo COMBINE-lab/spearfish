@@ -56,8 +56,10 @@ pub struct DnaOptions {
     /// The longest insertion or deletion one record holds; pieces further apart are separate
     /// records.
     pub max_gap: u32,
-    /// Unaligned read stretches at least this long are placed on their own.
+    /// Unaligned read stretches at least this long are placed on their own; at an end of the
+    /// read, at least `min_end_rest`.
     pub min_rest: u32,
+    pub min_end_rest: u32,
     /// What an edit costs in the score of an extension, in matched bases, and how far the
     /// score may fall below its best before the extension stops.
     pub edit_cost: i32,
@@ -76,6 +78,8 @@ pub struct DnaOptions {
     /// with several edits near an indel aligned again with affine gap costs, so that one
     /// event is one gap.
     pub polish: u8,
+    /// A read that places for under half its length is tried again as a noisy read.
+    pub retry_noisy: bool,
     /// Print what each placement tried (development).
     pub trace: bool,
     /// A seed's vote counts 16 over its occurrences (at least 1); off: every vote counts 1.
@@ -98,12 +102,14 @@ impl Default for DnaOptions {
             dense_candidates: 8,
             max_gap: 20_000,
             min_rest: 100,
+            min_end_rest: 200,
             edit_cost: 4,
             drop: 100,
             drop_cost: 8,
             twins: 0,
             max_records: 16,
             polish: 2,
+            retry_noisy: true,
             trace: false,
             weighted: false,
             poor: 12,
@@ -252,6 +258,14 @@ pub struct DnaScratch {
     ptmp: Vec<(u64, u32, u32)>,
     votes: Vec<(u64, u32, u32, u32, u32)>,
     bins: Vec<(u32, usize, usize)>,
+    /// The costs in force for the read at hand (see `DnaMapper::tune`): what an edit costs
+    /// in a score, what it costs while extending, and the edits per base past which a place
+    /// is poor (one in this many).
+    edit_cost: i32,
+    drop_cost: i32,
+    poor: u32,
+    /// The read is being tried again as a noisy one: only the strongest places are tried.
+    again: bool,
     ksw: ksw2rs::Aligner,
     small: crate::base::Small,
     seg: Vec<u32>,
@@ -302,6 +316,10 @@ fn common(a: &[u8], g: &[u8], i: usize, j: usize, max: usize) -> usize {
     }
     l
 }
+
+/// Development counters: extensions to a free end (calls, wavefront cells, those given up)
+/// and between two ends (calls, cells, those that failed).
+pub static STATS: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
 /// How an extension ends.
 #[derive(Clone, Copy, PartialEq)]
@@ -373,6 +391,10 @@ fn extend(
                     break;
                 }
                 if s >= cap {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    STATS[3].fetch_add(1, Relaxed);
+                    STATS[4].fetch_add((s * s) as u64, Relaxed);
+                    STATS[5].fetch_add(1, Relaxed);
                     return None;
                 }
             }
@@ -405,6 +427,29 @@ fn extend(
             }
             v += ext(v, v + k);
             cur[(k + s as i32) as usize] = v;
+        }
+    }
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        let b = (end == End::Both) as usize * 3;
+        STATS[b].fetch_add(1, Relaxed);
+        STATS[b + 1].fetch_add((s * s) as u64, Relaxed);
+        STATS[b + 2].fetch_add(!complete as u64, Relaxed);
+        if b == 0 {
+            // (cells by the edits reached, for extensions that ended and that were given up)
+            let k = 6
+                + 2 * (if s < 16 {
+                    0
+                } else if s < 48 {
+                    1
+                } else if s < 96 {
+                    2
+                } else {
+                    3
+                })
+                + !complete as usize;
+            STATS[k].fetch_add((s * s) as u64, Relaxed);
+            let _ = fin;
         }
     }
     // Walk back from the end, an edit at a time; the matches before each edit are what the
@@ -502,6 +547,14 @@ fn prefix(ops: &[u32], want: u32, out: &mut Vec<u32>) -> (u32, u32) {
         }
     }
     (t, e)
+}
+
+/// Places where an insertion of fifty bases or more stands next to a deletion of as many: a
+/// stretch that read and genome both skip, and that was not aligned across.
+fn skips(ops: &[u32]) -> usize {
+    ops.windows(2)
+        .filter(|w| w[0] & 15 == I && w[0] >> 4 >= 50 && w[1] & 15 == D && w[1] >> 4 >= 50)
+        .count()
 }
 
 /// Mismatches, inserted and deleted bases of an operation list.
@@ -723,14 +776,20 @@ impl DnaMapper {
         floor: i32,
     ) -> Piece {
         // (the most the score can still become, were the rest of the stretch to match)
-        let hopeless = |edits: u32| ((ib - ia) as i32 - self.opt.edit_cost * edits as i32) < floor;
+        let edit_cost = sc.edit_cost;
+        let hopeless = |edits: u32| ((ib - ia) as i32 - edit_cost * edits as i32) < floor;
         let ix = &*self.index;
         let (rid, _) = ix.locate(p0);
         let (c0, c1) = (ix.offsets()[rid], ix.offsets()[rid + 1]);
         let end = End::Free {
-            edit_cost: self.opt.drop_cost,
+            edit_cost: sc.drop_cost,
             drop: self.opt.drop,
         };
+        // (the most edits a piece may take: one base in `drop_cost` and a few. Without it a
+        // stretch that differs by just under what stops an extension costs the square of its
+        // length before the score falls far enough)
+        let per = sc.drop_cost.max(1) as usize;
+        let cap = |m: usize| m / per + 16;
         let mut edits = 0u32;
         let mut part = std::mem::take(&mut sc.tmp);
         // to the left, on the reversed sequences
@@ -745,7 +804,8 @@ impl DnaMapper {
             sc.abuf
                 .extend(sc.codes[o][q as usize - m..q as usize].iter().rev());
             part.clear();
-            let (qu, gu, e, complete) = extend(&sc.abuf, &sc.gbuf, end, m, &mut sc.waves, &mut part).unwrap();
+            let (qu, gu, e, complete) =
+                extend(&sc.abuf, &sc.gbuf, end, cap(m), &mut sc.waves, &mut part).unwrap();
             if complete && m == PIECE && q - ia > PIECE as u32 {
                 let (g, e) = prefix(&part, COMMIT, &mut left);
                 q -= COMMIT;
@@ -781,7 +841,7 @@ impl DnaMapper {
                 &sc.codes[o][q as usize..q as usize + m],
                 &sc.gbuf,
                 end,
-                m,
+                cap(m),
                 &mut sc.waves,
                 &mut part,
             )
@@ -804,7 +864,7 @@ impl DnaMapper {
             }
         }
         sc.tmp = part;
-        let score = (q - qa) as i32 - self.opt.edit_cost * edits as i32;
+        let score = (q - qa) as i32 - edit_cost * edits as i32;
         Piece {
             o,
             qa,
@@ -906,7 +966,7 @@ impl DnaMapper {
         nested: bool,
     ) -> Piece {
         let mut p = self.walk1(sc, o, (ia, ib), q0, p0, len, floor);
-        if (ib - ia) as i32 - self.opt.edit_cost * p.edits as i32 <= floor {
+        if (ib - ia) as i32 - sc.edit_cost * p.edits as i32 <= floor {
             return p;
         }
         for _ in 0..16 {
@@ -923,8 +983,13 @@ impl DnaMapper {
             // the other strand, so the two sides stay apart and the stretch is placed on its
             // own. What the line is worth beyond the stretch still counts for this place when
             // places are compared.
-            if y.qa >= p.qb + 100 && y.ts >= p.te + 100 {
-                let pen = self.opt.edit_cost * (gap_cost(y.qa - p.qb) + gap_cost(y.ts - p.te)) as i32;
+            // (a noisy stretch that can be aligned across is joined below like any gap)
+            let joined = self.join(sc, &p, &y);
+            let open = joined
+                .as_ref()
+                .is_none_or(|j| skips(&j.ops) > skips(&p.ops) + skips(&y.ops));
+            if y.qa >= p.qb + 100 && y.ts >= p.te + 100 && open {
+                let pen = sc.edit_cost * (gap_cost(y.qa - p.qb) + gap_cost(y.ts - p.te)) as i32;
                 let beyond = if nested {
                     y.score
                 } else {
@@ -934,7 +999,7 @@ impl DnaMapper {
                 p.more += (beyond - pen).max(0);
                 break;
             }
-            match self.join(sc, &p, &y) {
+            match joined {
                 Some(j) if j.qb > p.qb => p = j,
                 _ => break,
             }
@@ -949,8 +1014,12 @@ impl DnaMapper {
             };
             let rx = (ia, (p.qa + 256).min(p.qb - 1).max(q1 + l1));
             let x = self.walk1(sc, o, rx, q1, p1, l1, i32::MIN);
-            if p.qa >= x.qb + 100 && p.ts >= x.te + 100 {
-                let pen = self.opt.edit_cost * (gap_cost(p.qa - x.qb) + gap_cost(p.ts - x.te)) as i32;
+            let joined = self.join(sc, &x, &p);
+            let open = joined
+                .as_ref()
+                .is_none_or(|j| skips(&j.ops) > skips(&p.ops) + skips(&x.ops));
+            if p.qa >= x.qb + 100 && p.ts >= x.te + 100 && open {
+                let pen = sc.edit_cost * (gap_cost(p.qa - x.qb) + gap_cost(p.ts - x.te)) as i32;
                 let beyond = if nested {
                     x.score
                 } else {
@@ -960,7 +1029,7 @@ impl DnaMapper {
                 p.more += (beyond - pen).max(0);
                 break;
             }
-            match self.join(sc, &x, &p) {
+            match joined {
                 Some(j) if j.qa < p.qa => p = j,
                 _ => break,
             }
@@ -1027,7 +1096,9 @@ impl DnaMapper {
         sc.bins.sort_unstable_by_key(|b| (std::cmp::Reverse(b.0), b.1));
         let mut tried: Vec<Piece> = Vec::new();
         let mut keys: Vec<u64> = Vec::new();
-        let most = if dense {
+        let most = if sc.again {
+            2
+        } else if dense {
             opt.dense_candidates
         } else {
             opt.candidates
@@ -1078,14 +1149,22 @@ impl DnaMapper {
                 e[d[best.1].1]
             };
             let o = (key >> 40) as usize;
+            // (past the two strongest, a bin must have real support: three seeds and one in
+            // twenty of those that voted. A read from sequence the genome lacks has many bins
+            // of two or three chance votes, and extending from each finds nothing)
+            if tried.len() >= 2 && (n < 3 || n * 20 < cast[o]) {
+                untried = untried.max(n);
+                continue;
+            }
             let poor = tried
                 .iter()
-                .all(|p: &Piece| p.edits * opt.poor > p.qb - p.qa || (p.qb - p.qa) * 2 < rb - ra);
+                .all(|p: &Piece| p.edits * sc.poor > p.qb - p.qa || (p.qb - p.qa) * 2 < rb - ra);
             // (a bin with nearly the votes of the strongest is a copy as likely as it: copies are
             // tried while they last, since one that matches costs little and one that does not is
             // given up early)
             let twin = n * 5 >= top * 4 && tried.len() < opt.twins;
-            if tried.len() >= most && !(poor && tried.len() < 2 * opt.dense_candidates) && !twin {
+            if tried.len() >= most && !(poor && !sc.again && tried.len() < 2 * opt.dense_candidates) && !twin
+            {
                 untried = untried.max(n);
                 continue;
             }
@@ -1149,6 +1228,9 @@ impl DnaMapper {
             .unwrap_or(0);
         let mut best = tried.swap_remove(bi);
         let whole = best.score + best.more;
+        // (a place that reaches under a quarter of this one's score is no rival: a repeat
+        // inside the read, or a seed match that extended nowhere)
+        let rival = if rival * 4 >= whole { rival } else { 0 };
         best.close = tried
             .iter()
             .filter(|p| (p.score + p.more) * 20 >= whole * 19)
@@ -1168,6 +1250,51 @@ impl DnaMapper {
 
     /// Map one read: its records, the primary first.
     pub fn map(&self, read: &[u8], sc: &mut DnaScratch) -> Vec<DnaHit> {
+        self.map_with_qualities(read, None, sc)
+    }
+
+    /// The costs for a read whose bases are wrong at rate `error` (as its base qualities say).
+    /// An accurate read is extended only through sequence that agrees closely, which is what
+    /// makes a wrong place fail fast. A noisy read needs more room: an extension through it
+    /// must not stop at its own errors, and an edit must cost little enough that its true
+    /// place still scores above nothing.
+    fn tune(&self, sc: &mut DnaScratch, error: f64) {
+        let drop = ((1.0 / (3.0 * error.max(1e-4))) as i32).clamp(3, self.opt.drop_cost.max(3));
+        sc.drop_cost = drop;
+        sc.edit_cost = (drop / 2).clamp(1, self.opt.edit_cost);
+        sc.poor = (self.opt.poor as i32).min(drop * 3 / 2).max(3) as u32;
+    }
+
+    /// [`Self::map`] with the read's base qualities (Phred+33), which say how noisy it is.
+    pub fn map_with_qualities(&self, read: &[u8], qual: Option<&[u8]>, sc: &mut DnaScratch) -> Vec<DnaHit> {
+        let error = match qual.filter(|q| q.len() == read.len() && !q.is_empty()) {
+            Some(q) => {
+                static P: std::sync::LazyLock<[f64; 256]> = std::sync::LazyLock::new(|| {
+                    std::array::from_fn(|c| 10f64.powf(-((c as f64 - 33.0).max(0.0)) / 10.0))
+                });
+                q.iter().map(|&c| P[c as usize]).sum::<f64>() / q.len() as f64
+            }
+            None => 0.0,
+        };
+        self.tune(sc, error);
+        let hits = self.map_once(read, sc);
+        let placed = hits.first().map_or(0, |h| h.qe - h.qs);
+        // (a read that places for under half its length may be noisier than its qualities say)
+        if placed as usize * 2 >= read.len() || sc.drop_cost <= 3 || !self.opt.retry_noisy {
+            return hits;
+        }
+        self.tune(sc, 0.2);
+        sc.again = true;
+        let again = self.map_once(read, sc);
+        sc.again = false;
+        if again.first().map_or(0, |h| h.qe - h.qs) > placed {
+            again
+        } else {
+            hits
+        }
+    }
+
+    fn map_once(&self, read: &[u8], sc: &mut DnaScratch) -> Vec<DnaHit> {
         let opt = &self.opt;
         let len = read.len() as u32;
         if len < 50 || read.iter().filter(|&&b| code(b) < 4).count() < 50 {
@@ -1205,7 +1332,7 @@ impl DnaMapper {
             for p in [p] {
                 let aligned = p.qb - p.qa;
                 // (a piece beside another must stand on its own: long enough and mostly matching)
-                if !first && (aligned < opt.min_rest.min(80) || p.edits * 5 > aligned) {
+                if !first && (aligned < opt.min_rest.min(80) || p.edits * sc.poor.min(5) > aligned) {
                     continue;
                 }
                 let (qs, qe) = if p.o == 0 {
@@ -1230,10 +1357,19 @@ impl DnaMapper {
             if hi == 0 {
                 continue;
             }
-            if lo - r.0 >= opt.min_rest {
+            // (an unaligned end of the read is mostly adapter or a noisy tail: it is placed on
+            // its own only if it is long; a stretch between two pieces from a hundred bases)
+            let need = |a: u32, b: u32| {
+                if a == 0 || b == len {
+                    opt.min_end_rest
+                } else {
+                    opt.min_rest
+                }
+            };
+            if lo - r.0 >= need(r.0, lo) {
                 todo.push(((r.0, lo), ends[0]));
             }
-            if r.1 - hi >= opt.min_rest {
+            if r.1 - hi >= need(hi, r.1) {
                 todo.push(((hi, r.1), ends[1]));
             }
         }
@@ -1291,11 +1427,29 @@ impl DnaMapper {
         let mut ops = x.ops.clone();
         // What lies between: aligned when both sides are short, else an insertion and a deletion.
         let mut closed = false;
-        if gq > 0 && gt > 0 && gq <= 1000 && gt <= 1000 {
+        // (what lies between is aligned if it can be with edits in at most 35% of its bases: a
+        // noisy stretch of the read does that, the other strand or other sequence does not)
+        // (a long stretch at up to 15%: the search costs the square of the edits)
+        let between = gq.max(gt) as usize;
+        let cap = if gq.min(gt) < 100 {
+            // (a short stretch on one side is no inversion or foreign piece: any alignment of
+            // it is better than a gap on each side)
+            300
+        } else if between <= 300 {
+            between * 35 / 100 + 10
+        } else {
+            (between * 15 / 100).max(115)
+        };
+        if gq > 0
+            && gt > 0
+            && gq <= 1000
+            && gt <= 1000
+            && (gq.min(gt) < 100 || gq.abs_diff(gt) as usize <= cap)
+        {
             ix.bases(x.te, x.te + gt, &mut sc.gbuf);
             let mut part = Vec::new();
             let a = &sc.codes[x.o][x.qb as usize..(x.qb + gq) as usize];
-            if extend(a, &sc.gbuf, End::Both, 300, &mut sc.waves, &mut part).is_some() {
+            if extend(a, &sc.gbuf, End::Both, cap, &mut sc.waves, &mut part).is_some() {
                 for &c in &part {
                     push(&mut ops, c >> 4, c & 15);
                 }
@@ -1318,7 +1472,7 @@ impl DnaMapper {
             te: y.te,
             ops,
             edits,
-            score: x.score + y.score - trimmed - opt.edit_cost * (gap_cost(gq) + gap_cost(gt)) as i32,
+            score: x.score + y.score - trimmed - sc.edit_cost * (gap_cost(gq) + gap_cost(gt)) as i32,
             votes: x.votes.max(y.votes),
             rival: if x.score >= y.score { x.rival } else { y.rival },
             cast: x.cast.max(y.cast),
@@ -1485,7 +1639,6 @@ impl DnaMapper {
     /// Join pieces that follow one another on one strand of one sequence, and make the records.
     fn finish(&self, sc: &mut DnaScratch, len: u32, pieces: &mut Vec<Piece>) -> Vec<DnaHit> {
         let ix = &*self.index;
-        let opt = &self.opt;
         if pieces.is_empty() {
             return Vec::new();
         }
@@ -1546,7 +1699,7 @@ impl DnaMapper {
                 .map(|c| gap_cost(c >> 4))
                 .sum();
             let (qspan, _) = spans(&p.ops);
-            let score = qspan as i32 - opt.edit_cost * (mism + gaps) as i32;
+            let score = qspan as i32 - sc.edit_cost * (mism + gaps) as i32;
             let (rid, ts) = ix.locate(p.ts);
             let (qs, qe) = if p.o == 0 {
                 (p.qa, p.qb)
@@ -1575,38 +1728,37 @@ impl DnaMapper {
         hits.sort_by_key(|h| std::cmp::Reverse(h.score));
         hits[0].supplementary = false;
         for h in hits.iter_mut() {
-            h.mapq = quality(h, len);
+            h.mapq = quality(h, len, sc.edit_cost);
         }
         hits
     }
 }
 
 /// The mapping quality of a record, from a logistic model's estimate of the chance that the
-/// place is wrong (minus ten times its logarithm). The model was fitted on 200,000 simulated
-/// HiFi and ONT reads of two human assemblies; its form was checked by fitting on half of
-/// them and testing on the other half.
+/// place is wrong (minus ten times its logarithm). The model was fitted on 400,000 simulated
+/// HiFi and ONT reads of two human assemblies, half of them cut to 150 to 8,000 bases; its
+/// form was checked by fitting on one batch and testing on another.
 ///
-/// What it weighs: whether another place was tried for the same stretch of the read, and
-/// if so how sure the lead in edits is (the difference over its standard error, were edits
-/// to fall at random), how large in proportion, and how many places came within a twentieth
-/// of the score; the votes of places that were not tried; the edits per aligned base; the
-/// share of the read (of a primary record) that is aligned; and the seeds that voted.
+/// What it weighs: whether another place was tried for the same stretch of the read and
+/// reached a quarter of this one's score, and if so how sure the lead in edits is (the
+/// difference over its standard error, were edits to fall at random), how large in
+/// proportion, and how many places came within a twentieth of the score; the votes of
+/// places that were not tried; the edits per aligned base; the share of the read (of a
+/// primary record) that is aligned, and how many bases that is; and the seeds that voted.
 ///
-/// The estimate is written on the scale other mappers' users filter by. Without a rival
-/// tried it is 45 or more, where no simulated read was wrong, and is written as 60. With
-/// one it reaches about 35 at most, because the true place is now and then not among those
-/// tried: 25 and up, where a read in two thousand was wrong, is written as 30 and up; 22 to
-/// 25 as 10 to 30; and less as under 10.
-fn quality(h: &DnaHit, qlen: u32) -> u8 {
-    const W: [f64; 11] = [
-        -10.4417, 12.2912, -3.6622, -2.6941, 0.4585, 0.755, 0.4311, -2.9619, -0.1928, -0.0011, 1.9362,
+/// The estimate is written on the scale other mappers' users filter by: 30 and up, where one
+/// simulated read in twenty thousand was wrong, as 60; 25 to 30 as 30 to 60;
+/// 22 to 25 as 10 to 30; and less as under 10.
+fn quality(h: &DnaHit, qlen: u32, cost: i32) -> u8 {
+    const W: [f64; 12] = [
+        -2.8665, 5.889, -4.1796, -1.1996, 0.499, 2.2627, 1.8766, -4.1443, -0.5289, 0.3226, 0.6406, -0.9521,
     ];
     if h.score <= 0 {
         return 0;
     }
     let (score, rival) = (h.score as f64, h.rival.clamp(0, h.score) as f64);
     let has = (h.rival > 0) as u8 as f64;
-    let lead = (score - rival) / 4.0;
+    let lead = (score - rival) / cost as f64;
     let z = has * lead / (2.0 * h.edits as f64 + lead + 1.0).sqrt();
     let aligned = (h.qe - h.qs).max(1) as f64;
     let share = if h.supplementary {
@@ -1625,13 +1777,14 @@ fn quality(h: &DnaHit, qlen: u32) -> u8 {
         + W[7] * share
         + W[8] * (h.votes.min(20) as f64) / 20.0
         + W[9] * close.min(1.0)
-        + W[10] * (close - 1.0).clamp(0.0, 7.0) / 7.0;
+        + W[10] * (close - 1.0).clamp(0.0, 7.0) / 7.0
+        + W[11] * aligned.min(2000.0) / 2000.0;
     let wrong = 1.0 / (1.0 + (-x).exp());
     let q = (-10.0 * wrong.max(1e-7).log10()).max(0.0);
-    (if q >= 45.0 {
+    (if q >= 30.0 {
         60.0
     } else if q >= 25.0 {
-        30.0 + (q - 25.0) * 1.5
+        30.0 + (q - 25.0) * 6.0
     } else if q >= 22.0 {
         10.0 + (q - 22.0) * 20.0 / 3.0
     } else {

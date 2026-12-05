@@ -15,6 +15,7 @@ fn main() -> anyhow::Result<()> {
     let mut opt = DnaOptions::default();
     let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<i64>().ok());
     opt.trace = std::env::var("DNA_TRACE").is_ok();
+    opt.retry_noisy = std::env::var("DNA_NO_RETRY").is_err();
     opt.weighted = std::env::var("DNA_WEIGHT").is_ok();
     if let Some(v) = env("DNA_POOR") {
         opt.poor = v as u32
@@ -129,6 +130,30 @@ fn main() -> anyhow::Result<()> {
         "{reads} reads, {:.1} Mbp in {:.2} s",
         bases as f64 / 1e6,
         t0.elapsed().as_secs_f64()
+    );
+    let st: Vec<u64> = spearfish_splice::dna::STATS
+        .iter()
+        .map(|x| x.load(std::sync::atomic::Ordering::Relaxed))
+        .collect();
+    eprintln!(
+        "extend free: {} calls, {} M cells, {} given up; both ends: {} calls, {} M cells, {} failed",
+        st[0],
+        st[1] / 1_000_000,
+        st[2],
+        st[3],
+        st[4] / 1_000_000,
+        st[5]
+    );
+    eprintln!(
+        "free cells (M) by edits reached, ended/given up: <16 {}/{}; 16-47 {}/{}; 48-95 {}/{}; >=96 {}/{}",
+        st[6] / 1_000_000,
+        st[7] / 1_000_000,
+        st[8] / 1_000_000,
+        st[9] / 1_000_000,
+        st[10] / 1_000_000,
+        st[11] / 1_000_000,
+        st[12] / 1_000_000,
+        st[13] / 1_000_000
     );
     Ok(())
 }

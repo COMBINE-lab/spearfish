@@ -134,6 +134,17 @@ impl DnaMapper {
     pub fn map_with(&self, seq: &[u8], scratch: &mut DnaScratch) -> Vec<DnaHit> {
         self.inner.map(seq, scratch)
     }
+
+    /// [`Self::map_with`] with the read's base qualities (Phred+33, as in FASTQ): a read they
+    /// show to be noisy is aligned with more room for its errors.
+    pub fn map_with_qualities(
+        &self,
+        seq: &[u8],
+        qual: Option<&[u8]>,
+        scratch: &mut DnaScratch,
+    ) -> Vec<DnaHit> {
+        self.inner.map_with_qualities(seq, qual, scratch)
+    }
 }
 
 /// Read counts of a file mapped by [`map_file`].
@@ -215,7 +226,9 @@ impl Clone for Processor {
 impl<Rf: paraseq::Record> paraseq::prelude::ParallelProcessor<Rf> for Processor {
     fn process_record(&mut self, record: Rf) -> paraseq::Result<()> {
         let seq = record.seq();
-        let hits = self.mapper.map_with(&seq, &mut self.scratch);
+        let hits = self
+            .mapper
+            .map_with_qualities(&seq, record.qual(), &mut self.scratch);
         self.batch_reads += 1;
         self.local.reads += 1;
         self.local.bases += seq.len() as u64;
