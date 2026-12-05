@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use seeds::BaseSeeder;
 
-use crate::index::{GenomeIndex, L3_SPEC, code};
+use crate::index::{GenomeIndex, L3_SPEC};
 
 /// CIGAR operation codes (BAM numbering).
 const M: u32 = 0;
@@ -186,6 +186,16 @@ fn vote_id(v: u64) -> u32 {
     ((v >> 10) & VOTE_ID) as u32
 }
 
+/// [`code`] by arithmetic on the letter, which the compiler turns into vector code over a
+/// read where a table costs a load per base: bits 1 and 2 of A, C, G, T (and U) in either
+/// case spell 0, 1, 3, 2 and 0, 0, 1, 1.
+#[inline(always)]
+fn code_of(b: u8) -> u8 {
+    let l = b | 0x20;
+    let base = (l == b'a') | (l == b'c') | (l == b'g') | (l == b't') | (l == b'u');
+    if base { ((b >> 1) ^ (b >> 2)) & 3 } else { 4 }
+}
+
 /// A diagonal bin with votes: the seeds that voted for it, its orientation and number (as
 /// the votes hold them, `v >> VOTE_PLACE`), and where its votes are in the sorted list.
 #[derive(Clone, Copy, Default)]
@@ -233,6 +243,9 @@ fn sort_votes(v: &mut Vec<u64>, tmp: &mut Vec<u64>) {
         std::mem::swap(v, tmp);
     }
 }
+
+/// Bins looked at per placement, at most, the strongest first.
+const MOST_BINS: usize = 128;
 
 /// Lists shorter than this are sorted by comparisons.
 const RADIX_FROM: usize = 1024;
@@ -362,10 +375,18 @@ pub struct DnaScratch {
     labels: Vec<u64>,
     tile_end: Vec<u32>,
     picks: Vec<(Seed, u32)>,
+    /// The stretches of the read at hand that seeds were picked for (orientation and whether
+    /// densely, start, end), and where in `kept` each one's seeds are.
+    asked: Vec<((u8, u32, u32), u32, u32)>,
+    kept: Vec<(Seed, u32)>,
+    /// The windows of the read at hand that were parsed for a seed past a stop (orientation,
+    /// start, end), and where in `window_cores` each one's cores are: read position, length
+    /// and occurrence range of those that may anchor.
+    windows: std::collections::HashMap<(usize, u32, u32), (u32, u32)>,
+    window_cores: Vec<(u32, u32, (u32, u32))>,
     parsed: Vec<seeds::Seed>,
     parsed4: Vec<seeds::Seed>,
     ptmp: Vec<(u64, u32, u32)>,
-    ranges: Vec<(u32, u32)>,
     votes: Vec<u64>,
     vtmp: Vec<u64>,
     /// Read position and length of each seed that votes, by its number.
@@ -727,14 +748,31 @@ impl DnaMapper {
     fn prepare(&self, read: &[u8], sc: &mut DnaScratch) -> bool {
         let [fw, rc] = &mut sc.codes;
         fw.clear();
-        fw.extend(read.iter().map(|&b| code(b)));
-        let valid = fw.iter().filter(|&&c| c < 4).count();
+        fw.extend(read.iter().map(|&b| code_of(b)));
+        // (counted in bytes over short blocks, which the compiler turns into vector code)
+        let valid: usize = fw
+            .chunks(128)
+            .map(|c| c.iter().map(|&c| (c < 4) as u8).sum::<u8>() as usize)
+            .sum();
         if valid < 50 {
             return false;
         }
-        const COMPLEMENT: [u8; 8] = [3, 2, 1, 0, 4, 4, 4, 4];
+        // The other strand, eight bases at a time as one word: its bytes turned around, then
+        // 3 minus each code that is a base (bit 2 is set in the code of any other symbol).
+        const ONES: u64 = 0x0101_0101_0101_0101;
+        let complement = |c: u8| if c < 4 { 3 - c } else { c };
         rc.clear();
-        rc.extend(fw.iter().rev().map(|&c| COMPLEMENT[(c & 7) as usize]));
+        rc.resize(fw.len(), 0);
+        let (head, tail) = rc.as_chunks_mut::<8>();
+        let (first, back) = fw.as_rchunks::<8>();
+        for (r, f) in head.iter_mut().zip(back.iter().rev()) {
+            let x = u64::from_le_bytes(*f).swap_bytes();
+            let other = (x >> 2) & ONES;
+            *r = (x ^ (3 * ONES) ^ (3 * other)).to_le_bytes();
+        }
+        for (r, &f) in tail.iter_mut().zip(first.iter().rev()) {
+            *r = complement(f);
+        }
         sc.masked = valid < read.len();
         if sc.masked {
             for o in 0..2 {
@@ -769,17 +807,83 @@ impl DnaMapper {
                 ix.prefetch_bucket(labels[k + AHEAD], false);
             }
             if !seeds[k].extra {
-                seeds[k].occ = ix.occ_range(labels[k], false);
+                seeds[k].occ = ix.occ_range_only(labels[k], false);
             }
         }
     }
 
     /// The votes of stretch `[ia, ib)` of orientation `o`: the stretch is cut into tiles, and the
     /// rarest cores of each tile vote with every place the index has them. `dense`: every base
-    /// is parsed into cores; otherwise only a window in the middle of each tile.
+    /// is parsed into cores; otherwise only a window in the middle of each tile. Returns the
+    /// seeds that voted.
     fn gather(&self, sc: &mut DnaScratch, o: usize, (ia, ib): (u32, u32), dense: bool, id: &mut u32) -> u32 {
         let mut cast = 0u32;
         let ix = &*self.index;
+        let opt = &self.opt;
+        // The seeds that vote depend on the stretch alone, and a read is often asked for the
+        // same stretch again (when it is tried again as a noisy read): they are kept.
+        let key = (o as u8 | (dense as u8) << 1, ia, ib);
+        match sc.asked.iter().find(|m| m.0 == key) {
+            Some(&(_, a, b)) => {
+                sc.picks.clear();
+                sc.picks.extend_from_slice(&sc.kept[a as usize..b as usize]);
+            }
+            None => {
+                self.pick(sc, o, (ia, ib), dense);
+                let a = sc.kept.len() as u32;
+                sc.kept.extend_from_slice(&sc.picks);
+                sc.asked.push((key, a, sc.kept.len() as u32));
+            }
+        }
+        // The seeds vote. Frequent ones (over `rare` occurrences) are thinned evenly along the
+        // stretch when together they have more than `vote_cap` occurrences: a read of a
+        // satellite has hundreds of seeds with thousands of places each, and sorting all of
+        // their votes costs far more than the read is worth.
+        let frequent: u64 = sc
+            .picks
+            .iter()
+            .filter(|p| p.1 > opt.rare)
+            .map(|p| p.1 as u64)
+            .sum();
+        let stride = (frequent / opt.vote_cap.max(1) + 1) as usize;
+        for (s, _) in sc.picks.iter().filter(|p| !p.0.extra) {
+            ix.prefetch_occ(s.occ, false);
+        }
+        let mut nth = 0usize;
+        for k in 0..sc.picks.len() {
+            let (s, n) = sc.picks[k];
+            if n > opt.rare {
+                nth += 1;
+                if !nth.is_multiple_of(stride) {
+                    continue;
+                }
+            }
+            *id += 1;
+            sc.weight.push(if opt.weighted {
+                (16 / n).clamp(1, 16) as u8
+            } else {
+                1
+            });
+            cast += sc.weight[*id as usize] as u32;
+            sc.voters.push((s.q, s.len as u32));
+            let pos = match &self.extra {
+                Some(x) if s.extra => &x.pos[s.occ.0 as usize..s.occ.1 as usize],
+                _ => ix.occ(s.occ, false).0,
+            };
+            // (the diagonal's bin and the diagonal within the bin are its high and low bits)
+            let head = (o as u64) << 63 | (*id as u64) << 10;
+            let (shift, low) = (VOTE_PLACE - BIN.trailing_zeros(), BIN as u64 - 1);
+            sc.votes.extend(pos.iter().map(|&p| {
+                let d = p as u64 + DIAG0 - s.q as u64;
+                head | (d & !low) << shift | (d & low)
+            }));
+        }
+        cast
+    }
+
+    /// The seeds of stretch `[ia, ib)` of orientation `o` that vote, into `sc.picks` with
+    /// their occurrences: the rarest cores of each tile.
+    fn pick(&self, sc: &mut DnaScratch, o: usize, (ia, ib): (u32, u32), dense: bool) {
         let opt = &self.opt;
         let span = (ib - ia) as usize;
         let sparse = !dense && span >= 4 * opt.tile_len;
@@ -881,47 +985,6 @@ impl DnaMapper {
                 sc.picks.push((tile[x], n));
             }
         }
-        // The seeds vote. Frequent ones (over `rare` occurrences) are thinned evenly along the
-        // stretch when together they have more than `vote_cap` occurrences: a read of a
-        // satellite has hundreds of seeds with thousands of places each, and sorting all of
-        // their votes costs far more than the read is worth.
-        let frequent: u64 = sc
-            .picks
-            .iter()
-            .filter(|p| p.1 > opt.rare)
-            .map(|p| p.1 as u64)
-            .sum();
-        let stride = (frequent / opt.vote_cap.max(1) + 1) as usize;
-        let mut nth = 0usize;
-        for k in 0..sc.picks.len() {
-            let (s, n) = sc.picks[k];
-            if n > opt.rare {
-                nth += 1;
-                if !nth.is_multiple_of(stride) {
-                    continue;
-                }
-            }
-            *id += 1;
-            sc.weight.push(if opt.weighted {
-                (16 / n).clamp(1, 16) as u8
-            } else {
-                1
-            });
-            cast += sc.weight[*id as usize] as u32;
-            sc.voters.push((s.q, s.len as u32));
-            let pos = match &self.extra {
-                Some(x) if s.extra => &x.pos[s.occ.0 as usize..s.occ.1 as usize],
-                _ => ix.occ(s.occ, false).0,
-            };
-            // (the diagonal's bin and the diagonal within the bin are its high and low bits)
-            let head = (o as u64) << 63 | (*id as u64) << 10;
-            let (shift, low) = (VOTE_PLACE - BIN.trailing_zeros(), BIN as u64 - 1);
-            sc.votes.extend(pos.iter().map(|&p| {
-                let d = p as u64 + DIAG0 - s.q as u64;
-                head | (d & !low) << shift | (d & low)
-            }));
-        }
-        cast
     }
 
     /// Extend from the seed match of read position `q0` (orientation `o`) and genome position
@@ -1076,28 +1139,42 @@ impl DnaMapper {
             if wb < wa + 32 {
                 return None;
             }
-            let codes = if sc.masked { &sc.pcodes[o] } else { &sc.codes[o] };
-            self.seeder
-                .seed_codes_into(&codes[wa as usize..wb as usize], &mut sc.parsed, &mut sc.ptmp);
-            // (the lookups of the window's cores a step at a time, all cores together: see `lookup`)
-            for s in &sc.parsed {
-                ix.prefetch_dir(s.label, false);
-            }
-            for s in &sc.parsed {
-                ix.prefetch_bucket(s.label, false);
-            }
-            sc.ranges.clear();
-            sc.ranges
-                .extend(sc.parsed.iter().map(|s| ix.occ_range(s.label, false)));
+            // (extensions from several places of a read tend to stop where the read does
+            // something, so the same window is often asked for again: its cores are kept)
+            let (ca, cb) = match sc.windows.get(&(o, wa, wb)) {
+                Some(&c) => c,
+                None => {
+                    let codes = if sc.masked { &sc.pcodes[o] } else { &sc.codes[o] };
+                    self.seeder.seed_codes_into(
+                        &codes[wa as usize..wb as usize],
+                        &mut sc.parsed,
+                        &mut sc.ptmp,
+                    );
+                    // (the lookups a step at a time, all cores together: see `lookup`)
+                    for s in &sc.parsed {
+                        ix.prefetch_dir(s.label, false);
+                    }
+                    for s in &sc.parsed {
+                        ix.prefetch_bucket(s.label, false);
+                    }
+                    let ca = sc.window_cores.len() as u32;
+                    for s in &sc.parsed {
+                        let r = ix.occ_range(s.label, false);
+                        let n = r.1 - r.0;
+                        if n > 0 && n <= opt.occ_cap {
+                            sc.window_cores.push((wa + s.start, s.end - s.start, r));
+                        }
+                    }
+                    let c = (ca, sc.window_cores.len() as u32);
+                    sc.windows.insert((o, wa, wb), c);
+                    c
+                }
+            };
             // (the core with an occurrence nearest the diagonal, in steps of a doubling of the
             // distance from 64 bases on; among those the rarest)
             let mut best: Option<Anchor> = None;
-            for (s, &r) in sc.parsed.iter().zip(&sc.ranges) {
+            for &(q, len, r) in &sc.window_cores[ca as usize..cb as usize] {
                 let n = r.1 - r.0;
-                if n == 0 || n > opt.occ_cap {
-                    continue;
-                }
-                let q = wa + s.start;
                 let (pos, _) = ix.occ(r, false);
                 let want = diag + q as i64;
                 let at = pos.partition_point(|&p| (p as i64) < want - opt.max_gap as i64);
@@ -1108,7 +1185,7 @@ impl DnaMapper {
                 {
                     let far = ((p as i64 - want).unsigned_abs() / 64 + 1).ilog2();
                     if best.is_none_or(|b| (far, n) < b.0) {
-                        best = Some(((far, n), (q, p, s.end - s.start)));
+                        best = Some(((far, n), (q, p, len)));
                     }
                 }
             }
@@ -1276,17 +1353,33 @@ impl DnaMapper {
                     j2 += 1;
                 }
                 // (the bin before this run's, unless the run before was that bin's own)
-                if before != k - 1 {
-                    bin(voters(&v[i..j], &[], &sc.weight), k - 1, i, j);
+                if j2 - i == 1 {
+                    // (most bins of a read from a repeat: one vote, nothing after it)
+                    let n = sc.weight[vote_id(v[i]) as usize] as u32;
+                    if before != k - 1 {
+                        bin(n, k - 1, i, j);
+                    }
+                    bin(n, k, i, j);
+                } else {
+                    if before != k - 1 {
+                        bin(voters(&v[i..j], &[], &sc.weight), k - 1, i, j);
+                    }
+                    bin(voters(&v[i..j], &v[j..j2], &sc.weight), k, i, j2);
                 }
-                bin(voters(&v[i..j], &v[j..j2], &sc.weight), k, i, j2);
                 before = k;
                 i = j;
             }
         }
         sc.bins.retain(|b| b.n * 8 >= top);
-        sc.bins
-            .sort_unstable_by_key(|b| (std::cmp::Reverse(b.n), b.place));
+        let strong = sc.bins.len();
+        // (only the first `MOST_BINS` are looked at, and what follows moves at most two of
+        // them: the rest need not be sorted)
+        let order = |b: &Bin| (std::cmp::Reverse(b.n), b.place);
+        if strong > 2 * MOST_BINS {
+            sc.bins.select_nth_unstable_by_key(MOST_BINS + 8, order);
+            sc.bins.truncate(MOST_BINS + 8);
+        }
+        sc.bins.sort_unstable_by_key(order);
         let mut tried: Vec<Piece> = Vec::new();
         let mut keys: Vec<u32> = Vec::new();
         let most = if sc.again {
@@ -1309,7 +1402,7 @@ impl DnaMapper {
             }
         }
         let mut untried = 0u32;
-        for bi in 0..sc.bins.len().min(128) {
+        for bi in 0..sc.bins.len().min(MOST_BINS) {
             let Bin {
                 n,
                 place: key,
@@ -1396,8 +1489,7 @@ impl DnaMapper {
         if opt.trace {
             let ix = &*self.index;
             eprintln!(
-                "  place [{ra},{rb}) dense={dense} cast={cast:?} bins={} top={top} untried={untried}",
-                sc.bins.len()
+                "  place [{ra},{rb}) dense={dense} cast={cast:?} bins={strong} top={top} untried={untried}"
             );
             for p in &tried {
                 let (rid, pos) = ix.locate(p.ts);
@@ -1481,10 +1573,12 @@ impl DnaMapper {
                 });
                 // (how often each quality occurs, then one product per quality: a sum over
                 // the bases one after the other waits for each addition before the next)
-                let mut count = [[0u32; 256]; 4];
-                let (four, rest) = q.as_chunks::<4>();
-                for c in four {
-                    for k in 0..4 {
+                // (eight counters in turn: runs of one quality are common, and a counter that is
+                // raised again at once waits for its own last value)
+                let mut count = [[0u32; 256]; 8];
+                let (eight, rest) = q.as_chunks::<8>();
+                for c in eight {
+                    for k in 0..8 {
                         count[k][c[k] as usize] += 1;
                     }
                 }
@@ -1492,13 +1586,17 @@ impl DnaMapper {
                     count[0][c as usize] += 1;
                 }
                 let sum: f64 = (0..256)
-                    .map(|c| (count[0][c] + count[1][c] + count[2][c] + count[3][c]) as f64 * P[c])
+                    .map(|c| count.iter().map(|t| t[c] as u64).sum::<u64>() as f64 * P[c])
                     .sum();
                 sum / q.len() as f64
             }
             None => 0.0,
         };
         self.tune(sc, error);
+        sc.asked.clear();
+        sc.kept.clear();
+        sc.windows.clear();
+        sc.window_cores.clear();
         let hits = self.map_once(read, sc);
         let placed = hits.first().map_or(0, |h| h.qe - h.qs);
         // (a read that places for under half its length may be noisier than its qualities say)
@@ -2281,6 +2379,70 @@ mod tests {
             }
         }
         assert_eq!((q, t, e), (seg.len(), g.len(), h.edits));
+    }
+
+    #[test]
+    fn codes_by_arithmetic_are_the_table() {
+        for b in 0..=255u8 {
+            assert_eq!(code_of(b), crate::index::code(b), "symbol {b}");
+        }
+    }
+
+    #[test]
+    fn both_strands_of_a_read_of_any_length() {
+        let m = mapper(&random(2000, 9));
+        let mut sc = DnaScratch::default();
+        for n in [52, 57, 64, 71, 200, 333] {
+            let mut read = random(n, n as u64);
+            read[n / 3] = b'N';
+            read[n - 1] = b'n';
+            assert!(m.prepare(&read, &mut sc));
+            let want: Vec<u8> = read.iter().map(|&b| crate::index::code(b)).collect();
+            assert_eq!(sc.codes[0], want);
+            let other: Vec<u8> = want
+                .iter()
+                .rev()
+                .map(|&c| if c < 4 { 3 - c } else { 4 })
+                .collect();
+            assert_eq!(sc.codes[1], other);
+            assert!(sc.masked && sc.pcodes[1].iter().zip(&other).all(|(&p, &c)| p == c & 3));
+        }
+        assert!(!m.prepare(&vec![b'N'; 500], &mut sc));
+    }
+
+    #[test]
+    fn votes_sort_by_place_whatever_their_number() {
+        // (a short list is sorted by comparisons, a long one by counting: the same order)
+        let mut x = 88172645463325252u64;
+        for n in [0, 1, 7, RADIX_FROM - 1, RADIX_FROM, 5 * RADIX_FROM + 3] {
+            // votes as seeds cast them: by seed number, each seed's by diagonal
+            let mut v: Vec<u64> = Vec::new();
+            let mut id = 0u64;
+            while v.len() < n {
+                id += 1;
+                let mut places: Vec<u64> = (0..1 + id % 5)
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        (x >> 40) % (3 << 20)
+                    })
+                    .collect();
+                places.sort_unstable();
+                places.dedup();
+                let o = id & 1;
+                v.extend(
+                    places
+                        .iter()
+                        .map(|d| o << 63 | (d >> 10) << VOTE_PLACE | id << 10 | (d & 1023)),
+                );
+            }
+            v.sort_by_key(|x| x >> 63);
+            let mut want = v.clone();
+            want.sort_unstable();
+            sort_votes(&mut v, &mut Vec::new());
+            assert_eq!(v, want, "{n} votes");
+        }
     }
 
     #[test]

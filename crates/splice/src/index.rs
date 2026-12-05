@@ -996,6 +996,28 @@ impl GenomeIndex {
         }
     }
 
+    /// [`Self::occ_range`] that does not ask for the occurrence list: for a caller that looks
+    /// many labels up and reads the occurrences of few of them (it asks for those with
+    /// [`Self::prefetch_occ`]).
+    #[inline]
+    pub fn occ_range_only(&self, label: u64, pairs: bool) -> (u32, u32) {
+        let (labels, dir, off, _, _, bits) = self.tables(pairs);
+        let b = (label >> (64 - bits)) as usize;
+        let (lo, hi) = (dir[b] as usize, dir[b + 1] as usize);
+        match labels[lo..hi].binary_search(&label) {
+            Ok(i) => (off[lo + i], off[lo + i + 1]),
+            Err(_) => (0, 0),
+        }
+    }
+
+    /// Asks the processor for the start of the positions of a range from
+    /// [`Self::occ_range_only`] (a hint: it reads nothing).
+    #[inline]
+    pub fn prefetch_occ(&self, range: (u32, u32), pairs: bool) {
+        let (_, _, _, pos, _, _) = self.tables(pairs);
+        prefetch(pos.as_ptr().wrapping_add(range.0 as usize));
+    }
+
     /// Occurrences (raw start, raw length) in a range from [`Self::occ_range`].
     #[inline]
     pub fn occ(&self, range: (u32, u32), pairs: bool) -> (&[u32], &[u8]) {
