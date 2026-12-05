@@ -1604,7 +1604,8 @@ impl DnaMapper {
                 let mut moved = 0u32;
                 loop {
                     let before = p.ops[x - 1];
-                    if before & 15 != M || (before >> 4) <= moved + 1 {
+                    // (the piece's first run keeps a base: a piece does not begin with a gap)
+                    if before & 15 != M || (before >> 4) <= moved + (x == 1) as u32 {
                         break;
                     }
                     let same = if op == D {
@@ -1626,6 +1627,19 @@ impl DnaMapper {
                     }
                     q -= moved;
                     t -= moved;
+                    // The run of matches before the gap may be used up: the gap then stands
+                    // beside what was before the run. If that is a gap of its kind the two
+                    // are one event, written as one, and it is moved again from the start.
+                    if p.ops[x - 1] >> 4 == 0 {
+                        p.ops.remove(x - 1);
+                        x -= 1;
+                        if x > 0 && p.ops[x - 1] & 15 == op {
+                            p.ops[x - 1] += len << 4;
+                            p.ops.remove(x);
+                            (q, t, x) = (p.qa, p.ts, 0);
+                            continue;
+                        }
+                    }
                 }
             }
             if op != D {
