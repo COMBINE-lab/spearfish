@@ -85,3 +85,4 @@ pub mod index;
 pub mod junctions;
 pub mod map;
 mod rows;
+pub mod wave;

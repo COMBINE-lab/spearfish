@@ -342,21 +342,14 @@ fn common(a: &[u8], g: &[u8], i: usize, j: usize, max: usize) -> usize {
 /// and between two ends (calls, cells, those that failed).
 pub static STATS: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
-/// How an extension ends.
-#[derive(Clone, Copy, PartialEq)]
-enum End {
-    /// Wherever the read piece is used up, or where the score was best if it fell by `drop`.
-    Free { edit_cost: i32, drop: i32 },
-    /// At the end of both sequences.
-    Both,
-}
+pub(crate) use crate::wave::End;
 
 /// Align `a` (read) from its start against `g` (genome) from its start with the fewest edits,
 /// by wavefronts: per edit count, the furthest read position reached on each diagonal.
 /// Appends the operations to `ops` (in order) and returns the read bases used, the genome bases
 /// used, the edits, and whether the end asked for was reached. With [`End::Both`], `None` when
 /// more than `cap` edits are needed.
-fn extend(
+pub(crate) fn extend(
     a: &[u8],
     g: &[u8],
     end: End,
@@ -364,6 +357,8 @@ fn extend(
     waves: &mut Vec<i32>,
     ops: &mut Vec<u32>,
 ) -> Option<(usize, usize, u32, bool)> {
+    #[cfg(feature = "dev-bins")]
+    crate::wave::dump::record(a, g, end, cap);
     let (m, n) = (a.len() as i32, g.len() as i32);
     if m == 0 || n == 0 {
         return match end {

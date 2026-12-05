@@ -1,0 +1,150 @@
+//! Benchmark of the DNA mapper's base-level kernel on alignments recorded from real reads:
+//! `dna_kernel <dump> [new|old|back] [repeats]`.
+//!
+//! The dump is written by `dna_map` with `DNA_DUMP=<file>` set (a sample of the calls of
+//! `extend`, see `wave::dump`). `new` replays them through the packed kernel, `old` through
+//! the byte-wise search, `back` through the packed kernel on reversed copies read backward
+//! (which must give the same checksum). Reported: nanoseconds per call (the best of the
+//! repeats), the cells charged, a checksum of every result, and the same by the edits a call
+//! took, since the search costs the square of them.
+
+use std::time::Instant;
+
+use spearfish_splice::wave::{self, End, Packed, Scratch, dump::Call};
+
+/// The classes calls are reported in: extensions by their edits, then closures.
+const CLASSES: [&str; 12] = [
+    "free 0", "free 1-3", "free 4-7", "free 8-15", "free 16-31", "free 32-63", "free 64-127", "free 128+",
+    "both <24", "both 24-99", "both 100+", "both failed",
+];
+
+struct Outcome {
+    class: usize,
+    edits: u32,
+    cells: u64,
+    sum: u64,
+}
+
+fn mix(h: u64, x: u64) -> u64 {
+    (h ^ x).wrapping_mul(0x100_0000_01B3).rotate_left(23)
+}
+
+fn outcome(end: End, r: Option<(usize, usize, u32, bool)>, ops: &[u32], cells: u64) -> Outcome {
+    let mut sum = 0xCBF2_9CE4_8422_2325u64;
+    let (class, edits) = match (end, r) {
+        (End::Both, None) => (11, 0),
+        (End::Both, Some(r)) => (if r.2 < 24 { 8 } else if r.2 < 100 { 9 } else { 10 }, r.2),
+        (End::Free { .. }, r) => {
+            let e = r.unwrap().2;
+            ((32 - e.leading_zeros() as usize).min(8).saturating_sub(1).min(7) + (e > 0) as usize - (e > 1) as usize, e)
+        }
+    };
+    if let Some((q, t, e, done)) = r {
+        for x in [q as u64, t as u64, e as u64, done as u64] {
+            sum = mix(sum, x);
+        }
+    }
+    for &o in ops {
+        sum = mix(sum, o as u64);
+    }
+    Outcome { class, edits, cells, sum: mix(sum, cells) }
+}
+
+fn main() -> anyhow::Result<()> {
+    let a: Vec<String> = std::env::args().collect();
+    anyhow::ensure!(a.len() >= 2, "usage: dna_kernel <dump> [new|old|back] [repeats]");
+    let kernel = a.get(2).map_or("new", |s| s.as_str());
+    let repeats: usize = a.get(3).map_or(Ok(3), |s| s.parse())?;
+    let mut calls: Vec<Call> = wave::dump::read(std::path::Path::new(&a[1]))?;
+    if kernel == "back" {
+        for c in &mut calls {
+            c.a.reverse();
+            c.g.reverse();
+        }
+    }
+    let packed: Vec<(Packed, Packed)> = if kernel == "old" {
+        Vec::new()
+    } else {
+        calls
+            .iter()
+            .map(|c| {
+                let (mut pa, mut pg) = (Packed::default(), Packed::default());
+                anyhow::ensure!(pa.set(&c.a) && pg.set(&c.g), "a call with a symbol other than a base");
+                Ok((pa, pg))
+            })
+            .collect::<anyhow::Result<_>>()?
+    };
+    let mut sc = Scratch::default();
+    let mut waves = Vec::new();
+    let mut ops = Vec::new();
+    let mut one = |k: usize, sc: &mut Scratch, ops: &mut Vec<u32>| -> Outcome {
+        let c = &calls[k];
+        ops.clear();
+        match kernel {
+            "old" => {
+                let r = wave::reference(&c.a, &c.g, c.end, c.cap, &mut waves, ops);
+                outcome(c.end, r, ops, waves.len() as u64)
+            }
+            _ => {
+                let (pa, pg) = &packed[k];
+                let back = kernel == "back";
+                let (sa, sg) = if back {
+                    (pa.backward(0, pa.len()), pg.backward(0, pg.len()))
+                } else {
+                    (pa.forward(0, pa.len()), pg.forward(0, pg.len()))
+                };
+                let r = wave::extend(sa, sg, back, c.end, c.cap, sc, ops);
+                outcome(c.end, r, ops, sc.cells)
+            }
+        }
+    };
+    // Once in the order recorded, for the outcome of each call and the time of the whole.
+    let mut total = f64::INFINITY;
+    let mut outs: Vec<Outcome> = Vec::new();
+    for _ in 0..repeats {
+        let t = Instant::now();
+        outs = (0..calls.len()).map(|k| one(k, &mut sc, &mut ops)).collect();
+        total = total.min(t.elapsed().as_secs_f64());
+    }
+    let sum = outs.iter().fold(0u64, |h, o| mix(h, o.sum));
+    let cells: u64 = outs.iter().map(|o| o.cells).sum();
+    println!(
+        "{kernel}: {} calls, {:.1} ns per call, {:.3} s in all, {:.1} M cells, checksum {sum:016x}",
+        calls.len(),
+        total * 1e9 / calls.len() as f64,
+        total,
+        cells as f64 / 1e6
+    );
+    // Then class by class, each class's calls one after the other.
+    println!("{:<12} {:>9} {:>7} {:>10} {:>11} {:>10} {:>7}", "class", "calls", "% calls", "mean edits", "cells/call", "ns/call", "% time");
+    let mut rows = Vec::new();
+    for (class, name) in CLASSES.iter().enumerate() {
+        let ks: Vec<usize> = (0..calls.len()).filter(|&k| outs[k].class == class).collect();
+        if ks.is_empty() {
+            continue;
+        }
+        let mut best = f64::INFINITY;
+        for _ in 0..repeats {
+            let t = Instant::now();
+            for &k in &ks {
+                std::hint::black_box(one(k, &mut sc, &mut ops));
+            }
+            best = best.min(t.elapsed().as_secs_f64());
+        }
+        let edits: u64 = ks.iter().map(|&k| outs[k].edits as u64).sum();
+        let cells: u64 = ks.iter().map(|&k| outs[k].cells).sum();
+        rows.push((name, ks.len(), edits, cells, best));
+    }
+    let all: f64 = rows.iter().map(|r| r.4).sum();
+    for (name, n, edits, cells, t) in rows {
+        println!(
+            "{name:<12} {n:>9} {:>7.2} {:>10.1} {:>11.0} {:>10.1} {:>7.1}",
+            100.0 * n as f64 / calls.len() as f64,
+            edits as f64 / n as f64,
+            cells as f64 / n as f64,
+            t * 1e9 / n as f64,
+            100.0 * t / all
+        );
+    }
+    Ok(())
+}

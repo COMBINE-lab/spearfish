@@ -71,6 +71,8 @@ fn main() -> anyhow::Result<()> {
     if let Some(v) = env("DNA_EDIT_COST") {
         opt.edit_cost = v as i32
     }
+    // DNA_QUAL: the base qualities set the costs, as the command does.
+    let with_qual = std::env::var("DNA_QUAL").is_ok();
     let slow: f64 = std::env::var("DNA_SLOW")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -126,7 +128,11 @@ fn main() -> anyhow::Result<()> {
                     eprintln!("read {name}");
                 }
                 let t = std::time::Instant::now();
-                let hits = mapper.map(seq.as_bytes(), sc);
+                let hits = if with_qual {
+                    mapper.map_with_qualities(seq.as_bytes(), Some(qual.as_bytes()), sc)
+                } else {
+                    mapper.map(seq.as_bytes(), sc)
+                };
                 let ms = t.elapsed().as_secs_f64() * 1e3;
                 if slow > 0.0 {
                     eprintln!("time\t{ms:.2}\t{}\t{}\t{name}", seq.len(), hits.len());
@@ -152,6 +158,7 @@ fn main() -> anyhow::Result<()> {
         bases as f64 / 1e6,
         t0.elapsed().as_secs_f64()
     );
+    spearfish_splice::wave::dump::flush();
     let st: Vec<u64> = spearfish_splice::dna::STATS
         .iter()
         .map(|x| x.load(std::sync::atomic::Ordering::Relaxed))
