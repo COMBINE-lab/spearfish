@@ -1347,6 +1347,7 @@ impl DnaMapper {
             // (read and genome positions of the open segment's start, and of what has been read)
             let (mut i0, mut j0, mut i, mut j) = (p.qa as usize, p.ts, p.qa as usize, p.ts);
             let n = ops.len();
+            #[allow(clippy::needless_range_loop)]
             for x in 0..=n {
                 let (len, op) = if x < n { (ops[x] >> 4, ops[x] & 15) } else { (0, M) };
                 // A run of 16 matches or more ends a segment: 8 of them close it, 8 open the next.
@@ -1373,7 +1374,9 @@ impl DnaMapper {
                         }
                     }
                     let mut done = false;
-                    if gaps > 0 && edits >= 2 {
+                    // (a gap of 50 bases or more is a variant of its own, placed by the two
+                    // extensions that met at it: it stays where it is)
+                    if gaps > 0 && edits >= 2 && longest < 50 {
                         ix.bases(j0, j, &mut sc.gbuf);
                         let a = &sc.codes[p.o][i0..i];
                         let w = a.len().abs_diff(sc.gbuf.len()) + 8;
@@ -1508,8 +1511,9 @@ impl DnaMapper {
             // Where the reference has another symbol than a base (the index holds some base
             // there), nothing matches: such positions of a match run are mismatches.
             let runs = ix.n_runs();
-            let first = runs.as_chunks::<2>().0.partition_point(|r| r[1] <= p.ts);
-            if runs.chunks_exact(2).nth(first).is_some_and(|r| r[0] < p.te) {
+            let runs = runs.as_chunks::<2>().0;
+            let first = runs.partition_point(|r| r[1] <= p.ts);
+            if runs.get(first).is_some_and(|r| r[0] < p.te) {
                 let old = std::mem::take(&mut p.ops);
                 let mut t = p.ts;
                 for &c in &old {
@@ -1522,7 +1526,7 @@ impl DnaMapper {
                         continue;
                     }
                     let end = t + l;
-                    for r in runs.chunks_exact(2).skip(first).take_while(|r| r[0] < end) {
+                    for r in runs[first..].iter().take_while(|r| r[0] < end) {
                         let (a, b) = (r[0].clamp(t, end), r[1].clamp(t, end));
                         push(&mut p.ops, a - t, M);
                         push(&mut p.ops, b - a, X);
