@@ -780,7 +780,7 @@ impl DnaMapper {
             let (s, n) = sc.picks[k];
             if n > opt.rare {
                 nth += 1;
-                if nth % stride != 0 {
+                if !nth.is_multiple_of(stride) {
                     continue;
                 }
             }
@@ -1363,7 +1363,14 @@ impl DnaMapper {
         sc.walks = 0;
         sc.places = 0;
         sc.cells = 0;
-        sc.budget = opt.cells_per_base * len as u64 + 100_000;
+        // (a noisy read needs more cells for the same bases: they grow with the square of the
+        // edits a piece takes)
+        let noise = if sc.again {
+            1
+        } else {
+            (8 / sc.drop_cost.clamp(1, 8)) as u64
+        };
+        sc.budget = opt.cells_per_base * noise * noise * len as u64 + 100_000;
         while let Some((r, near)) = todo.pop() {
             if pieces.len() >= opt.max_records || sc.places >= opt.max_places {
                 break;
@@ -1511,7 +1518,9 @@ impl DnaMapper {
             let a = &sc.codes[x.o][x.qb as usize..(x.qb + gq) as usize];
             let fit = sc.cells < sc.budget
                 && extend(a, &sc.gbuf, End::Both, cap, &mut sc.waves, &mut part).is_some();
-            sc.cells += sc.waves.len() as u64;
+            // (what joins two pieces is charged a quarter: it is what a variant costs, and a read
+            // with a few variants must not run out before one that fits nowhere does)
+            sc.cells += sc.waves.len() as u64 / 4;
             if fit {
                 for &c in &part {
                     push(&mut ops, c >> 4, c & 15);
