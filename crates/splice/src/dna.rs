@@ -1658,6 +1658,58 @@ impl DnaMapper {
         })
     }
 
+    /// Gaps of one event that stand apart in a repeat, written as one. A gap may be moved right
+    /// while the base after it is its first base; when it can be moved all the way to the next
+    /// gap of its kind, the two are the same event (an insertion of three repeat units and a
+    /// part of a fourth, say, which the search wrote as the units here and the part there).
+    fn gather_gaps(&self, sc: &mut DnaScratch, p: &mut Piece) {
+        let ix = &*self.index;
+        let a = &sc.codes[p.o];
+        let (mut q, mut t) = (p.qa, p.ts);
+        let mut x = 0;
+        while x < p.ops.len() {
+            let (len, op) = (p.ops[x] >> 4, p.ops[x] & 15);
+            if (op == I || op == D)
+                && x + 2 < p.ops.len()
+                && p.ops[x + 1] & 15 == M
+                && p.ops[x + 2] & 15 == op
+                && p.ops[x + 1] >> 4 <= 64
+            {
+                let run = p.ops[x + 1] >> 4;
+                let all = (0..run).all(|k| {
+                    if op == D {
+                        ix.base(t + k) == ix.base(t + k + len)
+                    } else {
+                        a[(q + k) as usize] == a[(q + k + len) as usize]
+                    }
+                });
+                if all {
+                    // (the run of matches goes before the gap; the two gaps become one, which
+                    // is looked at again, for the next gap may be of the same event too)
+                    p.ops[x] = run << 4 | M;
+                    p.ops[x + 1] = (len + (p.ops[x + 2] >> 4)) << 4 | op;
+                    p.ops.remove(x + 2);
+                    if x > 0 && p.ops[x - 1] & 15 == M {
+                        p.ops[x - 1] += run << 4;
+                        p.ops.remove(x);
+                    } else {
+                        x += 1;
+                    }
+                    q += run;
+                    t += run;
+                    continue;
+                }
+            }
+            if op != D {
+                q += len;
+            }
+            if op != I {
+                t += len;
+            }
+            x += 1;
+        }
+    }
+
     /// Every gap as far left as it goes: while the base before it is the gap's last base, the
     /// gap moves one base left and that base goes to its right (it still matches).
     fn left_align(&self, sc: &mut DnaScratch, p: &mut Piece) {
@@ -1732,6 +1784,7 @@ impl DnaMapper {
         const CUT: u32 = 8;
         // (first, so that gaps of one event that the search left apart, each at the right end
         // of the same repeat, come together and are aligned again as one)
+        self.gather_gaps(sc, p);
         self.left_align(sc, p);
         if self.opt.polish >= 2 && p.ops.iter().any(|c| matches!(c & 15, I | D)) {
             let ops = std::mem::take(&mut p.ops);
@@ -1839,6 +1892,7 @@ impl DnaMapper {
             sc.out = ops;
             p.ops = out;
         }
+        self.gather_gaps(sc, p);
         self.left_align(sc, p);
         p.edits = edits_of(&p.ops);
     }
