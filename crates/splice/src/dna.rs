@@ -45,6 +45,8 @@ pub struct DnaOptions {
     pub window: usize,
     /// Seeds with at most this many occurrences are taken before any with more.
     pub rare: u32,
+    /// The occurrences that the frequent seeds of one stretch and orientation vote with, at most.
+    pub vote_cap: u64,
     /// Seeds of a tile that vote: its rarest ones.
     pub per_tile: usize,
     /// Seeds with more occurrences than this do not vote.
@@ -71,6 +73,14 @@ pub struct DnaOptions {
     /// (0: no more than other bins; trying 48 placed a few more reads of tandem arrays for a
     /// sixth more time).
     pub twins: usize,
+    /// Extensions from a seed per read, at most, and stretches placed. A read from a satellite
+    /// the genome holds another version of has hundreds of places that all fit badly; past
+    /// this much work the best found so far stands.
+    pub max_walks: u32,
+    pub max_places: u32,
+    /// Wavefront cells a read may spend per base (and 100,000 besides). A read that aligns
+    /// spends a few; one that fits nowhere well could spend thousands of times more.
+    pub cells_per_base: u64,
     /// Records per read, at most.
     pub max_records: usize,
     /// How indels are placed after the alignment of fewest edits: 0 as it left them; 1 each
@@ -96,6 +106,7 @@ impl Default for DnaOptions {
             tile_len: 1024,
             window: 256,
             rare: 64,
+            vote_cap: 40_000,
             per_tile: 2,
             occ_cap: 5000,
             candidates: 4,
@@ -107,6 +118,9 @@ impl Default for DnaOptions {
             drop: 100,
             drop_cost: 8,
             twins: 0,
+            max_walks: 32,
+            max_places: 10,
+            cells_per_base: 32,
             max_records: 16,
             polish: 2,
             retry_noisy: true,
@@ -253,6 +267,7 @@ pub struct DnaScratch {
     codes: [Vec<u8>; 2],
     ascii: [Vec<u8>; 2],
     seeds: Vec<Seed>,
+    picks: Vec<(Seed, u32)>,
     parsed: Vec<seeds::Seed>,
     parsed4: Vec<seeds::Seed>,
     ptmp: Vec<(u64, u32, u32)>,
@@ -266,6 +281,12 @@ pub struct DnaScratch {
     poor: u32,
     /// The read is being tried again as a noisy one: only the strongest places are tried.
     again: bool,
+    /// Extensions from a seed made for the read at hand, and stretches of it placed.
+    walks: u32,
+    places: u32,
+    /// Wavefront cells spent on the read at hand, and the most it may spend.
+    cells: u64,
+    budget: u64,
     ksw: ksw2rs::Aligner,
     small: crate::base::Small,
     seg: Vec<u32>,
@@ -633,6 +654,7 @@ impl DnaMapper {
             opt.tiles.min(span / 128).max(1)
         };
         let per = opt.per_tile.clamp(1, 4);
+        sc.picks.clear();
         let mut whole = false;
         let mut whole4 = false;
         for t in 0..tiles {
@@ -739,24 +761,45 @@ impl DnaMapper {
                 if n == u32::MAX || (j > 0 && n > opt.rare) {
                     continue;
                 }
-                let s = sc.seeds[x];
-                *id += 1;
-                sc.weight.push(if opt.weighted {
-                    (16 / n).clamp(1, 16) as u8
-                } else {
-                    1
-                });
-                cast += sc.weight[*id as usize] as u32;
-                let pos = match &self.extra {
-                    Some(x) if s.extra => &x.pos[s.occ.0 as usize..s.occ.1 as usize],
-                    _ => ix.occ(s.occ, false).0,
-                };
-                for &p in pos {
-                    let b = (p as i64 - s.q as i64 + (1i64 << 33)).div_euclid(BIN) as u64;
-                    let key = (o as u64) << 40 | b;
-                    sc.votes.push((key, *id, s.q, p, s.len as u32));
-                    sc.votes.push((key - 1, *id, s.q, p, s.len as u32));
+                sc.picks.push((sc.seeds[x], n));
+            }
+        }
+        // The seeds vote. Frequent ones (over `rare` occurrences) are thinned evenly along the
+        // stretch when together they have more than `vote_cap` occurrences: a read of a
+        // satellite has hundreds of seeds with thousands of places each, and sorting all of
+        // their votes costs far more than the read is worth.
+        let frequent: u64 = sc
+            .picks
+            .iter()
+            .filter(|p| p.1 > opt.rare)
+            .map(|p| p.1 as u64)
+            .sum();
+        let stride = (frequent / opt.vote_cap.max(1) + 1) as usize;
+        let mut nth = 0usize;
+        for k in 0..sc.picks.len() {
+            let (s, n) = sc.picks[k];
+            if n > opt.rare {
+                nth += 1;
+                if nth % stride != 0 {
+                    continue;
                 }
+            }
+            *id += 1;
+            sc.weight.push(if opt.weighted {
+                (16 / n).clamp(1, 16) as u8
+            } else {
+                1
+            });
+            cast += sc.weight[*id as usize] as u32;
+            let pos = match &self.extra {
+                Some(x) if s.extra => &x.pos[s.occ.0 as usize..s.occ.1 as usize],
+                _ => ix.occ(s.occ, false).0,
+            };
+            for &p in pos {
+                let b = (p as i64 - s.q as i64 + (1i64 << 33)).div_euclid(BIN) as u64;
+                let key = (o as u64) << 40 | b;
+                sc.votes.push((key, *id, s.q, p, s.len as u32));
+                sc.votes.push((key - 1, *id, s.q, p, s.len as u32));
             }
         }
         cast
@@ -795,7 +838,7 @@ impl DnaMapper {
         // to the left, on the reversed sequences
         let mut left: Vec<u32> = Vec::new();
         let (mut q, mut t) = (q0, p0);
-        while q > ia && t > c0 {
+        while q > ia && t > c0 && sc.cells < sc.budget {
             let m = ((q - ia) as usize).min(PIECE);
             let n = ((t - c0) as usize).min(m + m / 4 + 32);
             ix.bases(t - n as u32, t, &mut sc.gbuf);
@@ -806,6 +849,7 @@ impl DnaMapper {
             part.clear();
             let (qu, gu, e, complete) =
                 extend(&sc.abuf, &sc.gbuf, end, cap(m), &mut sc.waves, &mut part).unwrap();
+            sc.cells += sc.waves.len() as u64;
             if complete && m == PIECE && q - ia > PIECE as u32 {
                 let (g, e) = prefix(&part, COMMIT, &mut left);
                 q -= COMMIT;
@@ -832,7 +876,7 @@ impl DnaMapper {
         push(&mut ops, len, M);
         // to the right
         let (mut q, mut t) = (q0 + len, p0 + len);
-        while q < ib && t < c1 && !hopeless(edits) {
+        while q < ib && t < c1 && !hopeless(edits) && sc.cells < sc.budget {
             let m = ((ib - q) as usize).min(PIECE);
             let n = ((c1 - t) as usize).min(m + m / 4 + 32);
             ix.bases(t, t + n as u32, &mut sc.gbuf);
@@ -846,6 +890,7 @@ impl DnaMapper {
                 &mut part,
             )
             .unwrap();
+            sc.cells += sc.waves.len() as u64;
             if complete && m == PIECE && ib - q > PIECE as u32 {
                 let (g, e) = prefix(&part, COMMIT, &mut ops);
                 q += COMMIT;
@@ -1175,6 +1220,16 @@ impl DnaMapper {
             {
                 continue;
             }
+            let most_walks = if sc.again {
+                opt.max_walks / 4
+            } else {
+                opt.max_walks
+            };
+            if (sc.cells >= sc.budget || sc.walks >= most_walks) && !tried.is_empty() {
+                untried = untried.max(n);
+                continue;
+            }
+            sc.walks += 1;
             // (a place that cannot come within 15% of the best so far is given up early)
             let floor = tried
                 .iter()
@@ -1305,10 +1360,15 @@ impl DnaMapper {
         pieces.clear();
         // Stretches of the read still to place, as sequenced, with the piece beside each.
         let mut todo: Vec<Todo> = vec![((0, len), None)];
+        sc.walks = 0;
+        sc.places = 0;
+        sc.cells = 0;
+        sc.budget = opt.cells_per_base * len as u64 + 100_000;
         while let Some((r, near)) = todo.pop() {
-            if pieces.len() >= opt.max_records {
+            if pieces.len() >= opt.max_records || sc.places >= opt.max_places {
                 break;
             }
+            sc.places += 1;
             // Sparse first; a stretch that finds no place, or one that holds for under half of
             // it, is tried again with all of its cores.
             let mut got = self.place(sc, len, r, near, false);
@@ -1449,7 +1509,10 @@ impl DnaMapper {
             ix.bases(x.te, x.te + gt, &mut sc.gbuf);
             let mut part = Vec::new();
             let a = &sc.codes[x.o][x.qb as usize..(x.qb + gq) as usize];
-            if extend(a, &sc.gbuf, End::Both, cap, &mut sc.waves, &mut part).is_some() {
+            let fit = sc.cells < sc.budget
+                && extend(a, &sc.gbuf, End::Both, cap, &mut sc.waves, &mut part).is_some();
+            sc.cells += sc.waves.len() as u64;
+            if fit {
                 for &c in &part {
                     push(&mut ops, c >> 4, c & 15);
                 }

@@ -29,6 +29,18 @@ fn main() -> anyhow::Result<()> {
     if let Some(v) = env("DNA_POLISH") {
         opt.polish = v as u8
     }
+    if let Some(v) = env("DNA_VOTE_CAP") {
+        opt.vote_cap = v as u64
+    }
+    if let Some(v) = env("DNA_CELLS") {
+        opt.cells_per_base = v as u64
+    }
+    if let Some(v) = env("DNA_MAX_WALKS") {
+        opt.max_walks = v as u32
+    }
+    if let Some(v) = env("DNA_MAX_PLACES") {
+        opt.max_places = v as u32
+    }
     if let Some(v) = env("DNA_TWINS") {
         opt.twins = v as usize
     }
@@ -59,6 +71,10 @@ fn main() -> anyhow::Result<()> {
     if let Some(v) = env("DNA_EDIT_COST") {
         opt.edit_cost = v as i32
     }
+    let slow: f64 = std::env::var("DNA_SLOW")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.0);
     let ix = Arc::new(GenomeIndex::open(std::path::Path::new(&a[1]))?);
     rayon::ThreadPoolBuilder::new()
         .num_threads(a[3].parse()?)
@@ -109,7 +125,12 @@ fn main() -> anyhow::Result<()> {
                 if mapper.opt.trace {
                     eprintln!("read {name}");
                 }
+                let t = std::time::Instant::now();
                 let hits = mapper.map(seq.as_bytes(), sc);
+                let ms = t.elapsed().as_secs_f64() * 1e3;
+                if slow > 0.0 {
+                    eprintln!("time\t{ms:.2}\t{}\t{}\t{name}", seq.len(), hits.len());
+                }
                 let mut out = Vec::new();
                 if sam {
                     sam_lines(&ix, name, seq.as_bytes(), Some(qual.as_bytes()), &hits, &mut out);
