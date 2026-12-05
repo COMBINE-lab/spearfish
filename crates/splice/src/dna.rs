@@ -824,8 +824,10 @@ impl DnaMapper {
         let ix = &*self.index;
         let opt = &self.opt;
         // The seeds that vote depend on the stretch alone, and a read is often asked for the
-        // same stretch again (when it is tried again as a noisy read): they are kept.
-        let key = (o as u8 | (dense as u8) << 1, ia, ib);
+        // same stretch again (when it is tried again as a noisy read; and a short stretch is
+        // parsed whole on the first try as on the second): they are kept.
+        let whole = dense || ((ib - ia) as usize) < 4 * opt.tile_len;
+        let key = (o as u8 | (whole as u8) << 1, ia, ib);
         match sc.asked.iter().find(|m| m.0 == key) {
             Some(&(_, a, b)) => {
                 sc.picks.clear();
@@ -2198,21 +2200,38 @@ fn merged(ops: &[u32]) -> impl Iterator<Item = (u32, u32)> + '_ {
     })
 }
 
+/// `n` in decimal and the letter `op` after it: an operation of a CIGAR string. A read has
+/// thousands of them, and the formatting machinery costs several times the digits.
+#[inline]
+fn cigar_op(n: u32, op: u8, out: &mut Vec<u8>) {
+    let mut text = [0u8; 11];
+    text[10] = op;
+    let (mut at, mut n) = (10, n);
+    loop {
+        at -= 1;
+        text[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&text[at..]);
+}
+
 fn cigar_text(h: &DnaHit, qlen: u32, eqx_clip: (u8, u8), out: &mut Vec<u8>) {
-    use std::io::Write as _;
     let (head, tail) = if h.reverse {
         (qlen - h.qe, h.qs)
     } else {
         (h.qs, qlen - h.qe)
     };
     if head > 0 {
-        let _ = write!(out, "{head}{}", eqx_clip.0 as char);
+        cigar_op(head, eqx_clip.0, out);
     }
     for (l, op) in merged(&h.ops) {
-        let _ = write!(out, "{l}{}", b"MID"[op as usize] as char);
+        cigar_op(l, b"MID"[op as usize], out);
     }
     if tail > 0 {
-        let _ = write!(out, "{tail}{}", eqx_clip.1 as char);
+        cigar_op(tail, eqx_clip.1, out);
     }
 }
 
@@ -2252,7 +2271,7 @@ pub fn paf_line(ix: &GenomeIndex, name: &str, qlen: u32, h: &DnaHit, out: &mut V
         h.close,
     );
     for (l, op) in merged(&h.ops) {
-        let _ = write!(out, "{l}{}", b"MID"[op as usize] as char);
+        cigar_op(l, b"MID"[op as usize], out);
     }
     out.push(b'\n');
 }
@@ -2281,19 +2300,30 @@ pub fn sam_lines(
         cigar_text(h, qlen, (b'S', b'S'), out);
         out.extend_from_slice(b"\t*\t0\t0\t");
         if h.reverse {
-            out.extend(read.iter().rev().map(|&b| match b {
-                b'A' | b'a' => b'T',
-                b'C' | b'c' => b'G',
-                b'G' | b'g' => b'C',
-                b'T' | b't' => b'A',
-                _ => b'N',
+            // (complemented in place of the copy, then turned around: two passes of vector
+            // code, where one pass from the end goes a base at a time)
+            let at = out.len();
+            out.extend(read.iter().map(|&b| {
+                let l = b | 0x20;
+                if (l == b'a') | (l == b't') {
+                    (b & 0xdf) ^ 0x15
+                } else if (l == b'c') | (l == b'g') {
+                    (b & 0xdf) ^ 0x04
+                } else {
+                    b'N'
+                }
             }));
+            out[at..].reverse();
         } else {
             out.extend_from_slice(read);
         }
         out.push(b'\t');
         match qual.filter(|q| q.len() == read.len()) {
-            Some(q) if h.reverse => out.extend(q.iter().rev()),
+            Some(q) if h.reverse => {
+                let at = out.len();
+                out.extend_from_slice(q);
+                out[at..].reverse();
+            }
             Some(q) => out.extend_from_slice(q),
             None => out.push(b'*'),
         }
@@ -2432,6 +2462,42 @@ mod tests {
             }
         }
         assert_eq!((q, t, e), (seg.len(), g.len(), h.edits));
+    }
+
+    #[test]
+    fn cigar_operations_and_the_other_strand_in_sam() {
+        let mut out = Vec::new();
+        for n in [0, 7, 10, 99, 100, 65_535, 1_000_000, u32::MAX] {
+            out.clear();
+            cigar_op(n, b'M', &mut out);
+            assert_eq!(String::from_utf8(out.clone()).unwrap(), format!("{n}M"));
+        }
+        // a reverse record carries the other strand, its symbols that are no bases as N
+        let g = random(3000, 11);
+        let m = mapper(&g);
+        let mut read = revcomp(&g[500..2500]);
+        read[1000] = b'n';
+        read[3] = b'c';
+        let qual: Vec<u8> = (0..read.len()).map(|i| b'!' + (i % 40) as u8).collect();
+        let hits = m.map(&read, &mut DnaScratch::default());
+        assert!(hits.len() == 1 && hits[0].reverse);
+        out.clear();
+        sam_lines(&m.index, "r", &read, Some(&qual), &hits, &mut out);
+        let text = String::from_utf8(out).unwrap();
+        let fields: Vec<&str> = text.trim_end().split('\t').collect();
+        let want: Vec<u8> = read
+            .iter()
+            .rev()
+            .map(|&b| match b {
+                b'A' | b'a' => b'T',
+                b'C' | b'c' => b'G',
+                b'G' | b'g' => b'C',
+                b'T' | b't' => b'A',
+                _ => b'N',
+            })
+            .collect();
+        assert_eq!(fields[9].as_bytes(), &want[..]);
+        assert!(fields[10].bytes().eq(qual.iter().rev().copied()));
     }
 
     #[test]
