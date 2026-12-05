@@ -872,6 +872,14 @@ impl GenomeIndex {
         out.truncate(n);
     }
 
+    /// The whole concatenated sequence as it is stored: two bits a base, 32 bases a word,
+    /// the first base lowest (what [`Self::word`] reads from).
+    #[inline]
+    pub fn packed(&self) -> &[u64] {
+        // SAFETY: see `Raw`.
+        unsafe { &*self.n.seq }
+    }
+
     /// The 32 bases from `p` on, packed two bits each with the first base lowest (bases past
     /// the end of the genome read as A).
     #[inline]
