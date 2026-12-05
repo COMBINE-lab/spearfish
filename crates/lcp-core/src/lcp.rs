@@ -897,17 +897,33 @@ fn spans_core<T: Sym, M: Masks>(s: &[T], add: usize, spans: &mut Vec<(usize, usi
     let mut prev_end = usize::MAX;
     let mut blk = 0;
     while blk < m {
-        let end = (blk + 64).min(m);
+        let mut end = (blk + 64).min(m);
         let (mut core, mut run, mut changes) = (0u64, 0u64, 0u64);
-        // Whole interior blocks (every position has a symbol on each side) in SIMD.
-        let simd = if M::simd::<T>() && blk > 0 && blk + 67 <= n {
-            // SAFETY: the CPU has the level's features (the caller's entry point is compiled
-            // for them), and s[blk - 1..blk + 67] is in bounds.
-            (core, run, changes) = unsafe { M::masks(s, blk) };
-            true
-        } else {
-            false
-        };
+        // Whole interior blocks (every position has a symbol on each side) in SIMD. A short
+        // sequence is all edges if blocks start at multiples of 64, so the first position,
+        // which has no symbol before it, is scanned alone and the blocks start at the
+        // second; and the last block is laid to end three symbols before the end of the
+        // sequence, over positions already done, which are shifted out of its masks.
+        let mut simd = false;
+        if M::simd::<T>() && n >= 68 {
+            if blk == 0 {
+                end = 1;
+            } else if blk + 67 <= n {
+                // SAFETY: the CPU has the level's features (the caller's entry point is
+                // compiled for them), and s[blk - 1..blk + 67] is in bounds.
+                (core, run, changes) = unsafe { M::masks(s, blk) };
+                simd = true;
+            } else if blk + 3 < n {
+                let from = n - 67;
+                // SAFETY: as above; `from >= 1` and s[from - 1..n] is in bounds.
+                let (c, r, ch) = unsafe { M::masks(s, from) };
+                // (`from < blk < from + 64`: the shift is 1 to 63)
+                let done = blk - from;
+                (core, run, changes) = (c >> done, r >> done, ch >> done);
+                end = from + 64;
+                simd = true;
+            }
+        }
         for i in (blk..end).filter(|_| !simd) {
             let (a, b, c) = (s[i], s[i + 1], s[i + 2]);
             let (l, r) = (s[i.saturating_sub(1)], s[(i + 3).min(n - 1)]);
@@ -991,6 +1007,41 @@ mod tests {
             run |= (((a != b) & (b == c)) as u64) << (i - blk);
         }
         (core, run, changes)
+    }
+
+    /// Every length around the block sizes, on alphabets of two to four symbols (runs,
+    /// extrema and ties in every position of the first, the inner and the last block).
+    #[test]
+    fn every_length_equals_rules() {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x >> 33
+        };
+        for n in 0..420usize {
+            for symbols in [2u64, 3, 4] {
+                for _ in 0..6 {
+                    let b: Vec<u8> = (0..n).map(|_| (next() % symbols) as u8).collect();
+                    // (wide values that differ only in their high or their low bits)
+                    let w: Vec<u64> = b
+                        .iter()
+                        .map(|&c| [1, 1 << 63, (1 << 63) + 1, u64::MAX][c as usize])
+                        .collect();
+                    let (mut want_b, mut want_w) = (Vec::new(), Vec::new());
+                    parse_rules(&b, |lo, hi| want_b.push((lo, hi)));
+                    parse_rules(&w, |lo, hi| want_w.push((lo + 2, hi + 2)));
+                    for level in crate::simd::supported() {
+                        let (mut got_b, mut got_w) = (Vec::new(), Vec::new());
+                        parse_spans(level, &b, 0, &mut got_b);
+                        parse_spans(level, &w, 2, &mut got_w);
+                        assert_eq!(got_b, want_b, "{n} symbols of {symbols} at {level}");
+                        assert_eq!(got_w, want_w, "{n} wide symbols of {symbols} at {level}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
