@@ -48,7 +48,7 @@ impl DnaPreset {
 }
 
 /// Settings of the DNA mapper.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct DnaOptions {
     /// The longest insertion or deletion one record holds.
@@ -67,6 +67,9 @@ pub struct DnaOptions {
     pub polish: u8,
     /// Mismatch, gap-open and gap-extension costs of the affine re-alignment (match 2).
     pub polish_costs: (i8, i8, i8),
+    /// The share of wrong bases expected of a read without base qualities (or with the same
+    /// quality at every base); the mapping quality compares a read's divergence with it.
+    pub typical_error: f32,
 }
 
 impl DnaOptions {
@@ -82,6 +85,11 @@ impl DnaOptions {
             max_records: d.max_records,
             polish: d.polish,
             polish_costs: d.polish_costs,
+            typical_error: match p {
+                DnaPreset::Hifi => d.typical_error,
+                DnaPreset::Ont => 0.01,
+                DnaPreset::OntNoisy => 0.05,
+            },
         }
     }
 
@@ -95,6 +103,7 @@ impl DnaOptions {
             max_records: self.max_records,
             polish: self.polish,
             polish_costs: self.polish_costs,
+            typical_error: self.typical_error,
             ..Default::default()
         }
     }

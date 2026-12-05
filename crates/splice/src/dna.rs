@@ -100,6 +100,23 @@ pub struct DnaOptions {
     /// While the best place tried has more than one edit in this many aligned bases, further
     /// bins are tried (up to four times `candidates`).
     pub poor: u32,
+    /// A read up to this long is short. A short read has few cores, so the two rarest of
+    /// each tile say little about where else it could lie: all of its cores vote, and the
+    /// places are tried once, as many as when all cores vote.
+    pub short: u32,
+    /// A short read with fewer cores of at most `rare` occurrences than this lets its
+    /// frequent cores vote as well, the rarest first, up to `short_votes` occurrences per
+    /// base: it lies in a repeat, and only they can tell its copies apart. With more rare
+    /// cores, those alone vote.
+    pub short_rare: usize,
+    pub short_votes: u64,
+    /// Places tried for a short read while the best two are within a tenth of one
+    /// another: it has several copies, and each further one costs little to try.
+    pub short_tries: usize,
+    /// The share of wrong bases expected of a read that says nothing about its own (no
+    /// base qualities, or the same quality at every base). The mapping quality compares
+    /// a read's divergence with the error it claims.
+    pub typical_error: f32,
 }
 
 impl Default for DnaOptions {
@@ -131,6 +148,11 @@ impl Default for DnaOptions {
             trace: false,
             weighted: false,
             poor: 12,
+            short: 2048,
+            short_rare: 16,
+            short_votes: 40,
+            short_tries: 32,
+            typical_error: 0.002,
         }
     }
 }
@@ -164,7 +186,14 @@ pub struct DnaHit {
     pub untried: u32,
     /// Other places tried whose score came within a twentieth of this one's.
     pub close: u32,
-    /// The share of the read's bases that its qualities say are wrong (0 without qualities).
+    /// The votes of the strongest other place, tried or not.
+    pub second: u32,
+    /// Seeds that voted for the place and occur once in the genome, and the fewest
+    /// occurrences of any seed that voted for it.
+    pub unique: u32,
+    pub min_occ: u32,
+    /// The share of the read's bases expected to be wrong: what its qualities say, or
+    /// [`DnaOptions::typical_error`] when they say nothing.
     pub error: f32,
 }
 
@@ -354,6 +383,11 @@ struct Piece {
     untried: u32,
     /// Other places tried whose score came within a twentieth of this one's.
     close: u32,
+    /// The votes of the strongest other bin, tried or not; and of the seeds that voted for
+    /// this one, how many occur once in the genome, and the fewest occurrences of any.
+    second: u32,
+    unique: u32,
+    min_occ: u32,
     /// What the same line is worth past a stretch that read and genome both skip (kept apart
     /// from the piece; see `walk`).
     more: i32,
@@ -395,8 +429,8 @@ pub struct DnaScratch {
     ptmp: Vec<(u64, u32, u32)>,
     votes: Vec<u64>,
     vtmp: Vec<u64>,
-    /// Read position and length of each seed that votes, by its number.
-    voters: Vec<(u32, u32)>,
+    /// Read position, length and occurrences of each seed that votes, by its number.
+    voters: Vec<(u32, u32, u32)>,
     bins: Vec<Bin>,
     runs: Vec<(u32, u32, u32)>,
     /// A bit per seed that votes, by its number; all clear between uses.
@@ -973,7 +1007,7 @@ impl DnaMapper {
                 1
             });
             cast += sc.weight[*id as usize] as u32;
-            sc.voters.push((s.q, s.len as u32));
+            sc.voters.push((s.q, s.len as u32, n));
             let pos = match &self.extra {
                 Some(x) if s.extra => &x.pos[s.occ.0 as usize..s.occ.1 as usize],
                 _ => ix.occ(s.occ, false).0,
@@ -1067,6 +1101,33 @@ impl DnaMapper {
             sc.tile_end.push(sc.seeds.len() as u32);
         }
         self.lookup(sc);
+        if sc.codes[0].len() <= opt.short as usize {
+            // A short read: every core that may vote does. Its rare cores are enough when
+            // there are many; otherwise the frequent ones are added, the rarest first, while
+            // their occurrences fit the budget (sorting the votes is what they cost).
+            sc.picks.extend(sc.seeds.iter().filter_map(|s| {
+                let n = s.occ.1 - s.occ.0;
+                (n > 0 && n <= opt.occ_cap).then_some((*s, n))
+            }));
+            let rare = sc.picks.iter().filter(|p| p.1 <= opt.rare).count();
+            if rare >= opt.short_rare {
+                sc.picks.retain(|p| p.1 <= opt.rare);
+            } else {
+                let budget = (opt.short_votes * span as u64).max(2000);
+                sc.picks.sort_unstable_by_key(|p| (p.1, p.0.q));
+                let (mut sum, mut keep) = (0u64, 0usize);
+                for p in &sc.picks {
+                    sum += p.1 as u64;
+                    if p.1 > opt.rare && sum > budget {
+                        break;
+                    }
+                    keep += 1;
+                }
+                sc.picks.truncate(keep);
+                sc.picks.sort_unstable_by_key(|p| p.0.q);
+            }
+            return;
+        }
         let mut first = 0usize;
         for t in 0..tiles {
             let tile = &sc.seeds[first..sc.tile_end[t] as usize];
@@ -1203,6 +1264,9 @@ impl DnaMapper {
             cast: 0,
             untried: 0,
             close: 0,
+            second: 0,
+            unique: 0,
+            min_occ: 0,
             more: 0,
         }
     }
@@ -1397,7 +1461,7 @@ impl DnaMapper {
         sc.weight.clear();
         sc.weight.push(0);
         sc.voters.clear();
-        sc.voters.push((0, 0));
+        sc.voters.push((0, 0, 0));
         let mut id = 0u32;
         let range = [(ra, rb), (len - rb, len - ra)];
         let mut cast = [0u32; 2];
@@ -1417,6 +1481,7 @@ impl DnaMapper {
         // sorted list.
         sc.bins.clear();
         let mut top = 0;
+        let short = len <= opt.short;
         let most = if sc.again {
             2
         } else if dense {
@@ -1548,7 +1613,10 @@ impl DnaMapper {
                 }
             }
         }
-        let mut untried = 0u32;
+        // (bins past those looked at are untried as well; the strongest of them is the first)
+        let mut untried = sc.bins.get(MOST_BINS).map_or(0, |b| b.n);
+        // (where in the sorted votes the bin of each place tried lies)
+        let mut spans: Vec<(u32, u32)> = Vec::new();
         for bi in 0..sc.bins.len().min(MOST_BINS) {
             let Bin {
                 n,
@@ -1577,7 +1645,24 @@ impl DnaMapper {
             // tried while they last, since one that matches costs little and one that does not is
             // given up early)
             let twin = n * 5 >= top * 4 && tried.len() < opt.twins;
-            if tried.len() >= most && !(poor && !sc.again && tried.len() < 2 * opt.dense_candidates) && !twin
+            // (a short read whose two best places are within a tenth of one another has
+            // several copies: the remaining bins may hold a better one, and are cheap to try)
+            let contest = short && !sc.again && tried.len() < opt.short_tries && {
+                let mut top2 = [0i32; 2];
+                for p in &tried {
+                    let v = p.score + p.more;
+                    if v > top2[0] {
+                        top2 = [v, top2[0]];
+                    } else if v > top2[1] {
+                        top2[1] = v;
+                    }
+                }
+                top2[1] > 0 && top2[1] * 10 >= top2[0] * 9
+            };
+            if tried.len() >= most
+                && !(poor && !sc.again && tried.len() < 2 * opt.dense_candidates)
+                && !twin
+                && !contest
             {
                 untried = untried.max(n);
                 continue;
@@ -1603,7 +1688,7 @@ impl DnaMapper {
                     }
                 }
                 let (diag, id) = (d[best.1] >> 29, d[best.1] & VOTE_ID);
-                let (q, len) = sc.voters[id as usize];
+                let (q, len, _) = sc.voters[id as usize];
                 (q, (diag + q as u64 - DIAG0) as u32, len)
             };
             // (already inside an alignment made from another bin: the same place again)
@@ -1633,6 +1718,7 @@ impl DnaMapper {
             p.votes = n;
             p.cast = cast[o];
             tried.push(p);
+            spans.push((lo, hi));
         }
         if opt.trace {
             let ix = &*self.index;
@@ -1674,6 +1760,21 @@ impl DnaMapper {
             .max()
             .unwrap_or(0);
         let mut best = tried.swap_remove(bi);
+        let (lo, hi) = spans.swap_remove(bi);
+        // What the vote alone says about other places: the strongest other bin, tried or
+        // not, and how rare the seeds of this one are.
+        best.second = tried.iter().map(|p| p.votes).max().unwrap_or(0).max(untried);
+        best.min_occ = u32::MAX;
+        let mut last = 0;
+        for &v in &sc.votes[lo as usize..hi as usize] {
+            let id = vote_id(v);
+            if id != last {
+                last = id;
+                let n = sc.voters[id as usize].2;
+                best.unique += (n == 1) as u32;
+                best.min_occ = best.min_occ.min(n);
+            }
+        }
         let whole = best.score + best.more;
         // (a place that reaches under a quarter of this one's score is no rival: a repeat
         // inside the read, or a seed match that extended nowhere)
@@ -1733,17 +1834,25 @@ impl DnaMapper {
                 for &c in rest {
                     count[0][c as usize] += 1;
                 }
-                let sum: f64 = (0..256)
-                    .map(|c| count.iter().map(|t| t[c] as u64).sum::<u64>() as f64 * P[c])
-                    .sum();
-                sum / q.len() as f64
+                let total = |c: usize| count.iter().map(|t| t[c] as u64).sum::<u64>();
+                // (one quality at every base is a placeholder, as files converted from
+                // FASTA carry: it says nothing about the read)
+                if (0..256).any(|c| total(c) == q.len() as u64) {
+                    0.0
+                } else {
+                    (0..256).map(|c| total(c) as f64 * P[c]).sum::<f64>() / q.len() as f64
+                }
             }
             None => 0.0,
         };
         // (every quality gives a positive error, so zero means none)
         sc.qual_error = (error > 0.0).then_some(error);
         self.tune(sc, error);
-        sc.error = error as f32;
+        sc.error = if error > 0.0 {
+            error as f32
+        } else {
+            self.opt.typical_error
+        };
         sc.asked.clear();
         sc.kept.clear();
         sc.windows.clear();
@@ -1792,8 +1901,13 @@ impl DnaMapper {
             }
             sc.places += 1;
             // Sparse first; a stretch that finds no place, or one that holds for under half of
-            // it, is tried again with all of its cores.
-            let mut got = self.place(sc, len, r, near, false);
+            // it, is tried again with all of its cores. (All cores of a short read vote in
+            // either case: it is placed once, the second way.)
+            let mut got = if len <= opt.short {
+                None
+            } else {
+                self.place(sc, len, r, near, false)
+            };
             let sure = |p: &Piece| {
                 (p.qb - p.qa) * 2 >= r.1 - r.0
                     && p.votes >= if opt.weighted { 32 } else { 3 }
@@ -1974,6 +2088,9 @@ impl DnaMapper {
             cast: x.cast.max(y.cast),
             untried: x.untried.max(y.untried),
             close: x.close.max(y.close),
+            second: if x.score >= y.score { x.second } else { y.second },
+            unique: if x.score >= y.score { x.unique } else { y.unique },
+            min_occ: if x.score >= y.score { x.min_occ } else { y.min_occ },
             more: x.more + y.more,
         })
     }
@@ -2309,6 +2426,9 @@ impl DnaMapper {
                 cast: p.cast,
                 untried: p.untried,
                 close: p.close,
+                second: p.second,
+                unique: p.unique,
+                min_occ: p.min_occ,
                 error: sc.error,
             });
         }
@@ -2322,28 +2442,37 @@ impl DnaMapper {
 }
 
 /// The mapping quality of a record, from a logistic model's estimate of the chance that the
-/// place is wrong (minus ten times its logarithm). The model was fitted on 400,000 simulated
-/// HiFi and ONT reads of two human assemblies, half of them cut to 150 to 8,000 bases; its
-/// form was checked by fitting on one batch and testing on another.
+/// place is wrong (minus ten times its logarithm).
 ///
-/// What it weighs: whether another place was tried for the same stretch of the read and
-/// reached a quarter of this one's score, and if so how sure the lead in edits is (the
-/// difference over its standard error, were edits to fall at random), how large in
-/// proportion, and how many places came within a twentieth of the score; the votes of
-/// places that were not tried; the divergence, each gap counted once, in excess of twice what
-/// the read's base qualities predict (a noisy read at its own place diverges as much as it
-/// is noisy; one at a wrong place diverges more); the share of the read
-/// (of a primary record) that is aligned, up to half, and how many bases that is; and the
-/// seeds that voted.
+/// A place can be wrong in two ways, and the model weighs the evidence against each. The
+/// true place may never have been tried: against that speak a lead in votes over the
+/// strongest other bin, tried or not, and over the strongest bin that was not tried, and
+/// seeds that are rare in the genome (one that occurs once leaves no other place for itself).
+/// Or another place that was tried is the true one: against that speaks the lead in edits
+/// over the best of them, measured by its standard error were edits to fall at random (a
+/// place that reached under a quarter of the score is no rival). A place is doubted further
+/// when the read diverges from it by more than twice the error the read claims, or by more
+/// than that error and one base in a hundred if that is less (a read at its own place
+/// diverges as much as it is noisy, one at a copy by more), when much of its
+/// alignment lies in long gaps, when few bases are aligned, and when part of the read is
+/// left out (of a primary record: the rest may fit another place whole).
 ///
-/// The estimate is written on the scale other mappers' users filter by: 30 and up, where one
-/// simulated read in twenty thousand was wrong, as 60; 25 to 30 as 30 to 60;
-/// 22 to 25, where about one in two hundred was, as 5 to 30; and less as under 5, since
-/// variant callers take reads from 5 up.
+/// The weights were fitted on simulated HiFi and ONT reads of two human assemblies, half of
+/// them cut to 150 to 8,000 bases, together with real reads of both kinds labelled by two
+/// other mappers (right where both place the read here with their highest confidence, wrong
+/// where either is confident of another place); the form was checked by fitting on one
+/// half and testing on the other.
+///
+/// The estimate is written on the scale other mappers' users filter by: `SCALE` pairs
+/// estimates with what is written, linear in between. The pairs for 10, 30 and 60 lie where
+/// few of the reads kept were wrong, or placed apart from a confident place of those
+/// mappers. Estimates under the second pair, where about one read in twenty is wrong, are
+/// written under 5, since variant callers take reads from 5 up.
 fn quality(h: &DnaHit, qlen: u32, cost: i32) -> u8 {
     const W: [f64; 12] = [
-        -2.316, 5.6018, -4.1795, -1.6577, 1.0822, 2.3209, 3.4772, -4.4174, -0.9482, 0.4363, 0.5418, -0.4402,
+        -0.5039, -4.2138, 2.6049, -2.8589, 1.3322, -0.7746, -0.633, 3.1363, 1.8483, 1.164, 0.76, -2.5834,
     ];
+    const SCALE: [(f64, f64); 5] = [(0.0, 0.0), (12.0, 4.0), (13.0, 10.0), (17.0, 30.0), (24.0, 60.0)];
     if h.score <= 0 {
         return 0;
     }
@@ -2352,37 +2481,40 @@ fn quality(h: &DnaHit, qlen: u32, cost: i32) -> u8 {
     let lead = (score - rival) / cost as f64;
     let z = has * lead / (2.0 * h.edits as f64 + lead + 1.0).sqrt();
     let aligned = (h.qe - h.qs).max(1) as f64;
-    // (half the read aligned is as good as all of it: real reads carry adapters and are
-    // often chimeric, which says nothing about where the aligned part belongs)
+    // (a record beside the primary one is a part of the read by its nature)
     let share = if h.supplementary {
         1.0
     } else {
-        (aligned / qlen.max(1) as f64 / 0.5).min(1.0)
+        (aligned / qlen.max(1) as f64).min(1.0)
     };
-    let close = h.close.min(8) as f64;
+    let votes = h.votes as f64;
+    let over_second = (votes - h.second as f64).max(0.0);
+    let over_untried = (votes - h.untried as f64).max(0.0);
+    let divergence = gap_compressed(&h.ops);
+    let claimed = h.error as f64;
+    let excess = (divergence - (2.0 * claimed).min(claimed + 0.01)).max(0.0);
+    // (the bases of gaps past the first of each, over the aligned bases)
+    let in_gaps = ((h.edits as f64 - divergence * aligned) / aligned).max(0.0);
     let x = W[0]
-        + W[1] * has
-        + W[2] * z.min(4.0) / 4.0
-        + W[3] * (z - 4.0).clamp(0.0, 12.0) / 12.0
-        + W[4] * has * (1.0 - rival / score).min(0.3) / 0.3
-        + W[5] * (h.untried as f64 / h.votes.max(1) as f64).min(1.0)
-        + W[6] * (gap_compressed(&h.ops) - 2.0 * h.error as f64 - 0.01).clamp(0.0, 0.2) * 10.0
-        + W[7] * share
-        + W[8] * (h.votes.min(20) as f64) / 20.0
-        + W[9] * close.min(1.0)
-        + W[10] * (close - 1.0).clamp(0.0, 7.0) / 7.0
-        + W[11] * aligned.min(2000.0) / 2000.0;
+        + W[1] * over_second.min(4.0) / 4.0
+        + W[2] * (h.min_occ.clamp(1, 256) as f64).log2() / 8.0
+        + W[3] * z.min(4.0) / 4.0
+        + W[4] * in_gaps.min(0.05) / 0.05
+        + W[5] * over_untried.min(2.0) / 2.0
+        + W[6] * aligned.min(2000.0) / 2000.0
+        + W[7] * has
+        + W[8] * excess.min(0.01) / 0.01
+        + W[9] * (excess - 0.01).clamp(0.0, 0.03) / 0.03
+        + W[10] * (excess - 0.04).clamp(0.0, 0.16) / 0.16
+        + W[11] * share;
     let wrong = 1.0 / (1.0 + (-x).exp());
     let q = (-10.0 * wrong.max(1e-7).log10()).max(0.0);
-    (if q >= 30.0 {
-        60.0
-    } else if q >= 25.0 {
-        30.0 + (q - 25.0) * 6.0
-    } else if q >= 22.0 {
-        5.0 + (q - 22.0) * 25.0 / 3.0
-    } else {
-        q * 4.9 / 22.0
-    }) as u8
+    let k = SCALE.partition_point(|s| s.0 <= q);
+    if k == SCALE.len() {
+        return 60;
+    }
+    let ((q0, m0), (q1, m1)) = (SCALE[k - 1], SCALE[k]);
+    (m0 + (q - q0) * (m1 - m0) / (q1 - q0)) as u8
 }
 
 /// The operations with matches and mismatches as one `M` run.
@@ -2436,8 +2568,11 @@ fn cigar_text(h: &DnaHit, qlen: u32, eqx_clip: (u8, u8), out: &mut Vec<u8>) {
     }
 }
 
-/// The PAF line of a record: the twelve columns, then `tp:A:P`, `NM`, `AS`, `nv` (seeds that
-/// voted) and `cg:Z` (without clips).
+/// The PAF line of a record: the twelve columns, then `tp:A:P`, `NM`, `AS`, what the mapping
+/// quality is made from (`nv` seeds that voted, `rv` the rival's score, `nc` seeds cast, `nu`
+/// votes of the strongest untried place, `nr` close rivals, `sb` votes of the strongest other
+/// place, `u1` seeds that occur once, `mo` fewest occurrences of a seed, `de` divergence with
+/// each gap counted once, `er` the error the read claims) and `cg:Z` (without clips).
 pub fn paf_line(ix: &GenomeIndex, name: &str, qlen: u32, h: &DnaHit, out: &mut Vec<u8>) {
     use std::io::Write as _;
     let (qspan, tspan) = spans(&h.ops);
@@ -2452,7 +2587,7 @@ pub fn paf_line(ix: &GenomeIndex, name: &str, qlen: u32, h: &DnaHit, out: &mut V
     debug_assert!(qspan == h.qe - h.qs && tspan == h.te - h.ts);
     let _ = write!(
         out,
-        "{name}\t{qlen}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\ttp:A:P\tNM:i:{}\tAS:i:{}\tnv:i:{}\trv:i:{}\tnc:i:{}\tnu:i:{}\tnr:i:{}\tde:f:{:.5}\ter:f:{:.5}\tcg:Z:",
+        "{name}\t{qlen}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\ttp:A:P\tNM:i:{}\tAS:i:{}\tnv:i:{}\trv:i:{}\tnc:i:{}\tnu:i:{}\tnr:i:{}\tsb:i:{}\tu1:i:{}\tmo:i:{}\tde:f:{:.5}\ter:f:{:.5}\tcg:Z:",
         h.qs,
         h.qe,
         if h.reverse { '-' } else { '+' },
@@ -2470,6 +2605,9 @@ pub fn paf_line(ix: &GenomeIndex, name: &str, qlen: u32, h: &DnaHit, out: &mut V
         h.cast,
         h.untried,
         h.close,
+        h.second,
+        h.unique,
+        h.min_occ,
         gap_compressed(&h.ops),
         h.error,
     );
@@ -2811,6 +2949,47 @@ mod tests {
             assert!(!h.supplementary && h.mapq >= 30);
             check(h, &rd, &g);
         }
+    }
+
+    #[test]
+    fn a_short_read_is_sure_of_a_place_only_when_it_has_no_copy() {
+        // A stretch that the genome holds twice, a base apart in two hundred: a short read
+        // of one copy matches it exactly and the other nearly, so its place is in doubt
+        // whichever it is given; a short read from elsewhere has one place.
+        let mut g = random(80_000, 3);
+        let copy: Vec<u8> = g[10_000..12_000].to_vec();
+        g[50_000..52_000].copy_from_slice(&copy);
+        for k in (50_100..52_000).step_by(200) {
+            g[k] = if g[k] == b'A' { b'C' } else { b'A' };
+        }
+        let m = mapper(&g);
+        let mut sc = DnaScratch::default();
+        let alone = m.map(&g[30_000..30_400], &mut sc);
+        assert_eq!((alone[0].ts, alone[0].te, alone[0].edits), (30_000, 30_400, 0));
+        assert_eq!(alone[0].mapq, 60);
+        assert!(alone[0].rival == 0 && alone[0].second == 0 && alone[0].unique > 0);
+        let twin = m.map(&g[10_500..10_900], &mut sc);
+        assert_eq!((twin[0].ts, twin[0].te, twin[0].edits), (10_500, 10_900, 0));
+        // (the other copy was tried, and reached nearly the same score)
+        assert!(twin[0].rival > 0 && twin[0].second > 0);
+        assert!(twin[0].mapq < alone[0].mapq);
+    }
+
+    #[test]
+    fn one_quality_at_every_base_says_nothing_of_the_read() {
+        let g = random(60_000, 5);
+        let m = mapper(&g);
+        let mut sc = DnaScratch::default();
+        let read = &g[20_000..23_000];
+        let same = vec![b'I'; read.len()];
+        let hits = m.map_with_qualities(read, Some(&same), &mut sc);
+        assert_eq!(sc.quality_error(), None);
+        assert_eq!(hits[0].error, m.opt.typical_error);
+        let mut mixed = same.clone();
+        mixed[7] = b'5';
+        let hits = m.map_with_qualities(read, Some(&mixed), &mut sc);
+        assert!(sc.quality_error().is_some_and(|e| e > 0.0));
+        assert!(hits[0].error > 0.0 && hits[0].error != m.opt.typical_error);
     }
 
     #[test]
