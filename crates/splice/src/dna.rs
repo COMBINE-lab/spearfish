@@ -1318,14 +1318,24 @@ impl DnaMapper {
         // sorted list.
         sc.bins.clear();
         let mut top = 0;
-        // The two strongest bins of each orientation.
+        let most = if sc.again {
+            2
+        } else if dense {
+            opt.dense_candidates
+        } else {
+            opt.candidates
+        };
+        // The two strongest bins of each orientation (found only when they are used below).
         let mut lead = [[Bin::default(); 2]; 2];
+        let leaders = dense && most >= 4;
         {
             let v = &sc.votes[..];
             let place = |i: usize| (v[i] >> VOTE_PLACE) as u32;
             // The runs of votes with one orientation and bin: (that place, where the run
-            // starts, its seeds). The strongest bin has at least the seeds of the strongest
-            // run, which says early which bins are too weak to keep.
+            // starts, its seeds). A bin has at least the seeds of its own run, so the
+            // strongest run says early which bins are too weak to keep, and the second
+            // strongest run of an orientation which are weaker than its two leaders.
+            let mut floor = [[0u32; 2]; 2];
             sc.runs.clear();
             let mut i = 0;
             while i < v.len() {
@@ -1341,6 +1351,12 @@ impl DnaMapper {
                 }
                 sc.runs.push((k, start as u32, n));
                 top = top.max(n);
+                let f = &mut floor[(k >> 24) as usize];
+                if n > f[0] {
+                    *f = [n, f[0]];
+                } else if n > f[1] {
+                    f[1] = n;
+                }
             }
             sc.runs.push((u32::MAX, v.len() as u32, 0));
             // (a bin is kept if it has an eighth of the seeds of the strongest so far; returns
@@ -1368,17 +1384,19 @@ impl DnaMapper {
                 if k >> 24 != o {
                     (second, o) = (0, k >> 24);
                 }
+                // Most runs of a read with a clear place are far too weak to matter, with
+                // the next run's seeds and all: no bin of theirs is kept, and none can be
+                // one of the two leaders.
+                let most = n + if next == k + 1 { n2 } else { 0 };
+                if most * 8 < *top && (!leaders || most <= second || most < floor[o as usize][1]) {
+                    continue;
+                }
                 // (the bin before this run's, unless the run before was that bin's own)
                 if r == 0 || sc.runs[r - 1].0 != k - 1 {
-                    second = bin(n, k - 1, lo, mid, top);
+                    bin(n, k - 1, lo, mid, top);
                 }
                 if next != k + 1 {
                     second = bin(n, k, lo, mid, top);
-                    continue;
-                }
-                // (a bin that, were its two runs of different seeds, would still be too weak
-                // to keep and no stronger than the two that lead, needs no count)
-                if (n + n2) * 8 < *top && n + n2 <= second {
                     continue;
                 }
                 let hi = sc.runs[r + 2].1;
@@ -1403,13 +1421,6 @@ impl DnaMapper {
         sc.bins.sort_unstable_by_key(order);
         let mut tried: Vec<Piece> = Vec::new();
         let mut keys: Vec<u32> = Vec::new();
-        let most = if sc.again {
-            2
-        } else if dense {
-            opt.dense_candidates
-        } else {
-            opt.candidates
-        };
         // When every core voted, the two strongest bins of the weaker strand are tried among the
         // first, weak as they may be beside the other strand's: where one strand's seeds are
         // mostly too frequent to vote, as in some satellites, the place is among them.
