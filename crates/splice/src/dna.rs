@@ -392,6 +392,7 @@ pub struct DnaScratch {
     /// Read position and length of each seed that votes, by its number.
     voters: Vec<(u32, u32)>,
     bins: Vec<Bin>,
+    runs: Vec<(u32, u32, u32)>,
     diags: Vec<u64>,
     /// The costs in force for the read at hand (see `DnaMapper::tune`): what an edit costs
     /// in a score, what it costs while extending, and the edits per base past which a place
@@ -1322,16 +1323,34 @@ impl DnaMapper {
         {
             let v = &sc.votes[..];
             let place = |i: usize| (v[i] >> VOTE_PLACE) as u32;
-            let mut bin = |n: u32, place: u32, lo: usize, hi: usize| {
-                let b = Bin {
-                    n,
-                    place,
-                    lo: lo as u32,
-                    hi: hi as u32,
-                };
-                if n * 8 >= top {
-                    top = top.max(n);
-                    sc.bins.push(b);
+            // The runs of votes with one orientation and bin: (that place, where the run
+            // starts, its seeds). The strongest bin has at least the seeds of the strongest
+            // run, which says early which bins are too weak to keep.
+            sc.runs.clear();
+            let mut i = 0;
+            while i < v.len() {
+                let k = place(i);
+                let (start, mut n, mut last) = (i, 0u32, 0u32);
+                while i < v.len() && place(i) == k {
+                    let id = vote_id(v[i]);
+                    if id != last {
+                        n += sc.weight[id as usize] as u32;
+                        last = id;
+                    }
+                    i += 1;
+                }
+                sc.runs.push((k, start as u32, n));
+                top = top.max(n);
+            }
+            sc.runs.push((u32::MAX, v.len() as u32, 0));
+            // (a bin is kept if it has an eighth of the seeds of the strongest so far; returns
+            // the seeds of the second strongest of its orientation)
+            let (bins, top) = (&mut sc.bins, &mut top);
+            let mut bin = |n: u32, place: u32, lo: u32, hi: u32, top: &mut u32| {
+                let b = Bin { n, place, lo, hi };
+                if n * 8 >= *top {
+                    *top = n.max(*top);
+                    bins.push(b);
                 }
                 let l = &mut lead[(place >> 24) as usize];
                 if n > l[0].n {
@@ -1340,34 +1359,36 @@ impl DnaMapper {
                 } else if n > l[1].n {
                     l[1] = b;
                 }
+                l[1].n
             };
-            let (mut i, mut before) = (0, u32::MAX);
-            while i < v.len() {
-                let k = place(i);
-                let mut j = i + 1;
-                while j < v.len() && place(j) == k {
-                    j += 1;
-                }
-                let mut j2 = j;
-                while j2 < v.len() && place(j2) == k + 1 {
-                    j2 += 1;
+            // (the second strongest bin so far of the orientation at hand)
+            let (mut second, mut o) = (0, 0);
+            for r in 0..sc.runs.len() - 1 {
+                let ((k, lo, n), (next, mid, n2)) = (sc.runs[r], sc.runs[r + 1]);
+                if k >> 24 != o {
+                    (second, o) = (0, k >> 24);
                 }
                 // (the bin before this run's, unless the run before was that bin's own)
-                if j2 - i == 1 {
-                    // (most bins of a read from a repeat: one vote, nothing after it)
-                    let n = sc.weight[vote_id(v[i]) as usize] as u32;
-                    if before != k - 1 {
-                        bin(n, k - 1, i, j);
-                    }
-                    bin(n, k, i, j);
-                } else {
-                    if before != k - 1 {
-                        bin(voters(&v[i..j], &[], &sc.weight), k - 1, i, j);
-                    }
-                    bin(voters(&v[i..j], &v[j..j2], &sc.weight), k, i, j2);
+                if r == 0 || sc.runs[r - 1].0 != k - 1 {
+                    second = bin(n, k - 1, lo, mid, top);
                 }
-                before = k;
-                i = j;
+                if next != k + 1 {
+                    second = bin(n, k, lo, mid, top);
+                    continue;
+                }
+                // (a bin that, were its two runs of different seeds, would still be too weak
+                // to keep and no stronger than the two that lead, needs no count)
+                if (n + n2) * 8 < *top && n + n2 <= second {
+                    continue;
+                }
+                let hi = sc.runs[r + 2].1;
+                let (a, b) = (&v[lo as usize..mid as usize], &v[mid as usize..hi as usize]);
+                let both = if a.len() == 1 && b.len() == 1 {
+                    n + if vote_id(a[0]) != vote_id(b[0]) { n2 } else { 0 }
+                } else {
+                    voters(a, b, &sc.weight)
+                };
+                second = bin(both, k, lo, hi, top);
             }
         }
         sc.bins.retain(|b| b.n * 8 >= top);
