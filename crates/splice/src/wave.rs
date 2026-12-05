@@ -1002,8 +1002,8 @@ pub mod dump {
         pub cap: usize,
     }
 
-    pub fn record(a: &[u8], g: &[u8], end: End, cap: usize) {
-        let sink = SINK.get_or_init(|| {
+    fn sink() -> &'static Option<Sink> {
+        SINK.get_or_init(|| {
             let path = std::env::var_os("DNA_DUMP")?;
             let every = std::env::var("DNA_DUMP_EVERY")
                 .ok()
@@ -1011,8 +1011,16 @@ pub mod dump {
                 .unwrap_or(16);
             let f = std::fs::File::create(path).expect("DNA_DUMP: cannot create the file");
             Some((Mutex::new(std::io::BufWriter::with_capacity(1 << 20, f)), every))
-        });
-        let Some((out, every)) = sink else { return };
+        })
+    }
+
+    /// Whether calls are being recorded.
+    pub fn active() -> bool {
+        sink().is_some()
+    }
+
+    pub fn record(a: &[u8], g: &[u8], end: End, cap: usize) {
+        let Some((out, every)) = sink() else { return };
         if CALLS.fetch_add(1, Relaxed) % every != 0 {
             return;
         }

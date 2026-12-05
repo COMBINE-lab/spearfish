@@ -298,6 +298,13 @@ pub struct DnaScratch {
     abuf: Vec<u8>,
     tmp: Vec<u32>,
     pieces: Vec<Piece>,
+    /// Both orientations of the read packed two bits a base, for the base-level kernel, and
+    /// whether the read is all A, C, G, T (the packed kernel takes only such reads).
+    packed: [crate::wave::Packed; 2],
+    clean: bool,
+    wave: crate::wave::Scratch,
+    /// What the last alignment is charged in wavefront cells (see `DnaMapper::align`).
+    charge: u64,
 }
 
 pub struct DnaMapper {
@@ -632,6 +639,69 @@ impl DnaMapper {
             let (codes, ascii) = (&sc.codes[o], &mut sc.ascii[o]);
             ascii.extend(codes.iter().map(|&c| b"ACGT"[(c & 3) as usize]));
         }
+        sc.clean = true;
+        for o in 0..2 {
+            sc.clean &= sc.packed[o].set(&sc.codes[o]);
+        }
+    }
+
+    /// One call of the base-level kernel: `m` bases of the read in orientation `o` against
+    /// `n` bases of the genome, both from (`q`, `t`) on, or with `left` both before (`q`,
+    /// `t`) and aligned backward from there. The operations are appended to `part` in the
+    /// order aligned; the result is that of [`extend`]. `sc.charge` is set to the wavefront
+    /// cells the call is charged.
+    ///
+    /// A read of the four bases only is compared as packed words, straight from the index.
+    /// Any other read goes through the byte-wise search, for which the genome is decoded
+    /// (and for `left` both sequences reversed): a symbol that is no base must match nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn align(
+        &self,
+        sc: &mut DnaScratch,
+        o: usize,
+        (q, m): (u32, usize),
+        (t, n): (u32, usize),
+        left: bool,
+        end: End,
+        cap: usize,
+        part: &mut Vec<u32>,
+    ) -> Option<(usize, usize, u32, bool)> {
+        let ix = &*self.index;
+        let (q, t) = (q as usize, t as usize);
+        // (while calls are recorded for the kernel benchmark, all go through the byte-wise
+        // search, which is where they are recorded)
+        #[cfg(feature = "dev-bins")]
+        let packed = !crate::wave::dump::active();
+        #[cfg(not(feature = "dev-bins"))]
+        let packed = true;
+        if packed && sc.clean && m.max(n).max(cap) <= crate::wave::LONGEST {
+            let read = &sc.packed[o];
+            let (a, at) = if left { (read.backward(q - m, q), t) } else { (read.forward(q, q + m), t) };
+            let g = crate::wave::Side {
+                words: ix.packed(),
+                at,
+                len: n,
+            };
+            let r = crate::wave::extend(a, g, left, end, cap, &mut sc.wave, part);
+            if m > 0 && n > 0 {
+                sc.charge = sc.wave.cells;
+            }
+            return r;
+        }
+        let r = if left {
+            ix.bases((t - n) as u32, t as u32, &mut sc.gbuf);
+            sc.gbuf.reverse();
+            sc.abuf.clear();
+            sc.abuf.extend(sc.codes[o][q - m..q].iter().rev());
+            extend(&sc.abuf, &sc.gbuf, end, cap, &mut sc.waves, part)
+        } else {
+            ix.bases(t as u32, (t + n) as u32, &mut sc.gbuf);
+            extend(&sc.codes[o][q..q + m], &sc.gbuf, end, cap, &mut sc.waves, part)
+        };
+        if m > 0 && n > 0 {
+            sc.charge = sc.waves.len() as u64;
+        }
+        r
     }
 
     /// The votes of stretch `[ia, ib)` of orientation `o`: the stretch is cut into tiles, and the
@@ -836,15 +906,11 @@ impl DnaMapper {
         while q > ia && t > c0 && sc.cells < sc.budget {
             let m = ((q - ia) as usize).min(PIECE);
             let n = ((t - c0) as usize).min(m + m / 4 + 32);
-            ix.bases(t - n as u32, t, &mut sc.gbuf);
-            sc.gbuf.reverse();
-            sc.abuf.clear();
-            sc.abuf
-                .extend(sc.codes[o][q as usize - m..q as usize].iter().rev());
             part.clear();
-            let (qu, gu, e, complete) =
-                extend(&sc.abuf, &sc.gbuf, end, cap(m), &mut sc.waves, &mut part).unwrap();
-            sc.cells += sc.waves.len() as u64;
+            let (qu, gu, e, complete) = self
+                .align(sc, o, (q, m), (t, n), true, end, cap(m), &mut part)
+                .unwrap();
+            sc.cells += sc.charge;
             if complete && m == PIECE && q - ia > PIECE as u32 {
                 let (g, e) = prefix(&part, COMMIT, &mut left);
                 q -= COMMIT;
@@ -874,18 +940,11 @@ impl DnaMapper {
         while q < ib && t < c1 && !hopeless(edits) && sc.cells < sc.budget {
             let m = ((ib - q) as usize).min(PIECE);
             let n = ((c1 - t) as usize).min(m + m / 4 + 32);
-            ix.bases(t, t + n as u32, &mut sc.gbuf);
             part.clear();
-            let (qu, gu, e, complete) = extend(
-                &sc.codes[o][q as usize..q as usize + m],
-                &sc.gbuf,
-                end,
-                cap(m),
-                &mut sc.waves,
-                &mut part,
-            )
-            .unwrap();
-            sc.cells += sc.waves.len() as u64;
+            let (qu, gu, e, complete) = self
+                .align(sc, o, (q, m), (t, n), false, end, cap(m), &mut part)
+                .unwrap();
+            sc.cells += sc.charge;
             if complete && m == PIECE && ib - q > PIECE as u32 {
                 let (g, e) = prefix(&part, COMMIT, &mut ops);
                 q += COMMIT;
@@ -1508,14 +1567,23 @@ impl DnaMapper {
             && gt <= 1000
             && (gq.min(gt) < 100 || gq.abs_diff(gt) as usize <= cap)
         {
-            ix.bases(x.te, x.te + gt, &mut sc.gbuf);
             let mut part = Vec::new();
-            let a = &sc.codes[x.o][x.qb as usize..(x.qb + gq) as usize];
             let fit = sc.cells < sc.budget
-                && extend(a, &sc.gbuf, End::Both, cap, &mut sc.waves, &mut part).is_some();
+                && self
+                    .align(
+                        sc,
+                        x.o,
+                        (x.qb, gq as usize),
+                        (x.te, gt as usize),
+                        false,
+                        End::Both,
+                        cap,
+                        &mut part,
+                    )
+                    .is_some();
             // (what joins two pieces is charged a quarter: it is what a variant costs, and a read
             // with a few variants must not run out before one that fits nowhere does)
-            sc.cells += sc.waves.len() as u64 / 4;
+            sc.cells += sc.charge / 4;
             if fit {
                 for &c in &part {
                     push(&mut ops, c >> 4, c & 15);
