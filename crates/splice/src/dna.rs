@@ -71,6 +71,11 @@ pub struct DnaOptions {
     pub twins: usize,
     /// Records per read, at most.
     pub max_records: usize,
+    /// How indels are placed after the alignment of fewest edits: 0 as it left them; 1 each
+    /// moved as far left as it goes (the convention of variant files); 2 also, stretches
+    /// with several edits near an indel aligned again with affine gap costs, so that one
+    /// event is one gap.
+    pub polish: u8,
     /// Print what each placement tried (development).
     pub trace: bool,
     /// A seed's vote counts 16 over its occurrences (at least 1); off: every vote counts 1.
@@ -98,6 +103,7 @@ impl Default for DnaOptions {
             drop_cost: 8,
             twins: 0,
             max_records: 16,
+            polish: 2,
             trace: false,
             weighted: false,
             poor: 12,
@@ -246,6 +252,10 @@ pub struct DnaScratch {
     ptmp: Vec<(u64, u32, u32)>,
     votes: Vec<(u64, u32, u32, u32, u32)>,
     bins: Vec<(u32, usize, usize)>,
+    ksw: ksw2rs::Aligner,
+    small: crate::base::Small,
+    seg: Vec<u32>,
+    out: Vec<u32>,
     /// What the vote of each seed counts, by its number (rarer seeds count more).
     weight: Vec<u8>,
     waves: Vec<i32>,
@@ -1318,6 +1328,157 @@ impl DnaMapper {
         })
     }
 
+    /// Indels as callers expect them. The alignment of fewest edits may write one event as
+    /// several gaps with matches by chance between them, and puts a gap in a repeat wherever
+    /// the search met it. With `polish` 2, each stretch with an indel and another edit within
+    /// 16 bases is aligned again with affine gap costs (a long gap by the second, cheaper
+    /// cost); then every gap is moved as far left as its sequence lets it.
+    fn polish(&self, sc: &mut DnaScratch, p: &mut Piece) {
+        let ix = &*self.index;
+        if self.opt.polish == 0 {
+            return;
+        }
+        const CUT: u32 = 8;
+        if self.opt.polish >= 2 && p.ops.iter().any(|c| matches!(c & 15, I | D)) {
+            let ops = std::mem::take(&mut p.ops);
+            let mut out = std::mem::take(&mut sc.out);
+            out.clear();
+            sc.seg.clear();
+            // (read and genome positions of the open segment's start, and of what has been read)
+            let (mut i0, mut j0, mut i, mut j) = (p.qa as usize, p.ts, p.qa as usize, p.ts);
+            let n = ops.len();
+            for x in 0..=n {
+                let (len, op) = if x < n { (ops[x] >> 4, ops[x] & 15) } else { (0, M) };
+                // A run of 16 matches or more ends a segment: 8 of them close it, 8 open the next.
+                let cut = x == n || (op == M && len >= 2 * CUT);
+                let head = if cut { len.min(CUT) } else { len };
+                if head > 0 {
+                    push(&mut sc.seg, head, op);
+                    if op != D {
+                        i += head as usize;
+                    }
+                    if op != I {
+                        j += head;
+                    }
+                }
+                if cut {
+                    let (mut gaps, mut edits, mut longest) = (0u32, 0u32, 0u32);
+                    for &o in &sc.seg {
+                        if o & 15 != M {
+                            edits += 1;
+                            if o & 15 != X {
+                                gaps += 1;
+                                longest = longest.max(o >> 4);
+                            }
+                        }
+                    }
+                    let mut done = false;
+                    if gaps > 0 && edits >= 2 {
+                        ix.bases(j0, j, &mut sc.gbuf);
+                        let a = &sc.codes[p.o][i0..i];
+                        let w = a.len().abs_diff(sc.gbuf.len()) + 8;
+                        let mut part = std::mem::take(&mut sc.tmp);
+                        part.clear();
+                        if (longest >= 10
+                            && crate::base::window(&mut sc.small, a, &sc.gbuf, 8, true, &mut part))
+                            || crate::base::affine(&mut sc.ksw, a, &sc.gbuf, w as i32, &mut part)
+                        {
+                            // (the kernels write matches and mismatches alike as M)
+                            let (mut q, mut t) = (0usize, 0usize);
+                            for &c in &part {
+                                let l = (c >> 4) as usize;
+                                match c & 15 {
+                                    M => {
+                                        for k in 0..l {
+                                            push(&mut out, 1, if a[q + k] == sc.gbuf[t + k] { M } else { X });
+                                        }
+                                        q += l;
+                                        t += l;
+                                    }
+                                    I => {
+                                        push(&mut out, l as u32, I);
+                                        q += l;
+                                    }
+                                    _ => {
+                                        push(&mut out, l as u32, D);
+                                        t += l;
+                                    }
+                                }
+                            }
+                            done = true;
+                        }
+                        sc.tmp = part;
+                    }
+                    if !done {
+                        for &o in &sc.seg {
+                            push(&mut out, o >> 4, o & 15);
+                        }
+                    }
+                    sc.seg.clear();
+                    // (the middle of a long run stays as it is; its last 8 open the next segment)
+                    let rest = len - head;
+                    let keep = rest.saturating_sub(CUT);
+                    push(&mut out, keep, M);
+                    i += keep as usize;
+                    j += keep;
+                    (i0, j0) = (i, j);
+                    let tail = rest - keep;
+                    if tail > 0 {
+                        push(&mut sc.seg, tail, M);
+                        i += tail as usize;
+                        j += tail;
+                    }
+                }
+            }
+            sc.out = ops;
+            p.ops = out;
+        }
+        // Every gap as far left as it goes: while the base before it is the gap's last base,
+        // the gap moves one base left and that base goes to its right (it still matches).
+        let a = &sc.codes[p.o];
+        let (mut q, mut t) = (p.qa, p.ts);
+        let mut x = 0;
+        while x < p.ops.len() {
+            let (len, op) = (p.ops[x] >> 4, p.ops[x] & 15);
+            if (op == I || op == D) && x > 0 && x + 1 < p.ops.len() {
+                let mut moved = 0u32;
+                loop {
+                    let before = p.ops[x - 1];
+                    if before & 15 != M || (before >> 4) <= moved + 1 {
+                        break;
+                    }
+                    let same = if op == D {
+                        ix.base(t - moved - 1) == ix.base(t - moved - 1 + len)
+                    } else {
+                        a[(q - moved - 1) as usize] == a[(q - moved - 1 + len) as usize]
+                    };
+                    if !same {
+                        break;
+                    }
+                    moved += 1;
+                }
+                if moved > 0 {
+                    p.ops[x - 1] -= moved << 4;
+                    if p.ops[x + 1] & 15 == M {
+                        p.ops[x + 1] += moved << 4;
+                    } else {
+                        p.ops.insert(x + 1, moved << 4 | M);
+                    }
+                    q -= moved;
+                    t -= moved;
+                }
+            }
+            if op != D {
+                q += len;
+            }
+            if op != I {
+                t += len;
+            }
+            x += 1;
+        }
+        p.edits = edits_of(&p.ops);
+    }
+
     /// Join pieces that follow one another on one strand of one sequence, and make the records.
     fn finish(&self, sc: &mut DnaScratch, len: u32, pieces: &mut Vec<Piece>) -> Vec<DnaHit> {
         let ix = &*self.index;
@@ -1342,7 +1503,36 @@ impl DnaMapper {
         }
         // Edits and score of each record, counted on its final operations.
         let mut hits: Vec<DnaHit> = Vec::new();
-        for p in out {
+        for mut p in out {
+            self.polish(sc, &mut p);
+            // Where the reference has another symbol than a base (the index holds some base
+            // there), nothing matches: such positions of a match run are mismatches.
+            let runs = ix.n_runs();
+            let first = runs.as_chunks::<2>().0.partition_point(|r| r[1] <= p.ts);
+            if runs.chunks_exact(2).nth(first).is_some_and(|r| r[0] < p.te) {
+                let old = std::mem::take(&mut p.ops);
+                let mut t = p.ts;
+                for &c in &old {
+                    let (l, op) = (c >> 4, c & 15);
+                    if op != M {
+                        push(&mut p.ops, l, op);
+                        if op != I {
+                            t += l;
+                        }
+                        continue;
+                    }
+                    let end = t + l;
+                    for r in runs.chunks_exact(2).skip(first).take_while(|r| r[0] < end) {
+                        let (a, b) = (r[0].clamp(t, end), r[1].clamp(t, end));
+                        push(&mut p.ops, a - t, M);
+                        push(&mut p.ops, b - a, X);
+                        t = b;
+                    }
+                    push(&mut p.ops, end - t, M);
+                    t = end;
+                }
+                p.edits = edits_of(&p.ops);
+            }
             let edits = edits_of(&p.ops);
             let mism: u32 = p.ops.iter().filter(|c| *c & 15 == X).map(|c| c >> 4).sum();
             let gaps: u32 = p
