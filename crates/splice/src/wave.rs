@@ -7,9 +7,21 @@
 //! packed genome and from the read packed once in each orientation: nothing is decoded per
 //! piece, and an extension to the left reads the same words backward.
 //!
-//! [`extend`] gives the same alignment, operation for operation, as the byte-wise search it
-//! replaces (`dna::extend`, kept for reads with symbols other than A, C, G, T and as the
-//! reference of the tests).
+//! Where read and genome differ, the search costs the square of the edits, a cell per
+//! diagonal and edit count. Three things keep a cell cheap and the cells few:
+//!
+//! - a wave is made from the one before a register of cells at a time (`step`), and on
+//!   x86-64 the runs of matches of a wave are counted a register at a time too, with the
+//!   words of every cell's position gathered at once (`x86::runs_avx512`, `x86::runs_avx2`);
+//! - positions are kept in 16 bits, so the table the alignment is traced back through is a
+//!   quarter of the cells of a square table of the edits, two bytes each;
+//! - between two fixed ends only the diagonals that can still come back to the last one are
+//!   computed, and a bit-vector pass (`distance`) says how many edits that takes, or that
+//!   it takes too many, at a cost that does not grow with the answer.
+//!
+//! [`extend`] gives the same alignment, operation for operation, and charges the same cells
+//! as the byte-wise search it replaces (`dna::extend`, kept for reads with symbols other
+//! than A, C, G, T and as the reference of the tests).
 
 /// CIGAR operation codes (BAM numbering; `X` is a mismatch).
 const M: u32 = 0;
@@ -724,16 +736,58 @@ fn step_plain(prev: &[i16], cur: &mut [i16], m: i16, top: i16) {
 }
 
 avx2_variant! {
-    /// [`step_plain`], built again for AVX2 and for AVX-512 (the loop is plain and the compiler
-    /// vectorizes it for each; on aarch64 the one copy is vectorized with NEON, which is
-    /// part of the baseline).
-    fn step_wide = step_plain, step_x86(prev: &[i16], cur: &mut [i16], m: i16, top: i16) -> ()
+    /// [`step_plain`], built again for AVX2 and for AVX-512: the loop is plain and the
+    /// compiler vectorizes it for each.
+    fn step_auto = step_plain, step_x86(prev: &[i16], cur: &mut [i16], m: i16, top: i16) -> ()
+}
+
+/// [`step_plain`] eight cells at a time with NEON (the compiler leaves the plain loop cell
+/// by cell on aarch64). At least eight cells; the cells that do not fill a register are
+/// covered by one more that ends with the wave.
+#[cfg(target_arch = "aarch64")]
+fn step_neon(prev: &[i16], cur: &mut [i16], m: i16, top: i16) {
+    use std::arch::aarch64::*;
+    let n = cur.len();
+    assert!(n >= 8 && prev.len() >= n + 2);
+    const IOTA: [i16; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+    // SAFETY: NEON is part of the aarch64 baseline. Every round reads `prev[x0..x0 + 10]`
+    // and writes `cur[x0..x0 + 8]` with `x0 + 8 <= n`, inside the two slices as asserted.
+    unsafe {
+        let iota = vld1q_s16(IOTA.as_ptr());
+        let (one, none, most) = (vdupq_n_s16(1), vdupq_n_s16(NONE), vdupq_n_s16(m));
+        let mut x0 = 0;
+        loop {
+            let lim = vminq_s16(most, vsubq_s16(vdupq_n_s16(top.wrapping_sub(x0 as i16)), iota));
+            let p = prev.as_ptr().add(x0);
+            let a = vaddq_s16(vld1q_s16(p.add(1)), one);
+            let b = vld1q_s16(p);
+            let c = vaddq_s16(vld1q_s16(p.add(2)), one);
+            let a = vbslq_s16(vcgtq_s16(a, lim), none, a);
+            let b = vbslq_s16(vcgtq_s16(b, lim), none, b);
+            let c = vbslq_s16(vcgtq_s16(c, lim), none, c);
+            vst1q_s16(cur.as_mut_ptr().add(x0), vmaxq_s16(vmaxq_s16(a, b), c));
+            if x0 + 8 >= n {
+                break;
+            }
+            x0 = (x0 + 8).min(n - 8);
+        }
+    }
+}
+
+/// A wave stepped with the widest registers the processor has (and `SPEARFISH_SIMD` allows).
+#[inline]
+fn step_wide(prev: &[i16], cur: &mut [i16], m: i16, top: i16) {
+    #[cfg(target_arch = "aarch64")]
+    if cur.len() >= 8 && crate::simd_level() == lcp_core::simd::Level::Neon {
+        return step_neon(prev, cur, m, top);
+    }
+    step_auto(prev, cur, m, top)
 }
 
 #[inline(always)]
 fn step(prev: &[i16], cur: &mut [i16], m: i16, top: i16) {
-    // (a short wave is stepped cell by cell and is not worth the call)
-    if cur.len() < GROUP {
+    // (a short wave is not worth the call)
+    if cur.len() < 8 {
         step_plain(prev, cur, m, top)
     } else {
         step_wide(prev, cur, m, top)
@@ -1084,6 +1138,9 @@ pub mod dump {
         pub g: Vec<u8>,
         pub end: End,
         pub cap: usize,
+        /// Set for a stretch recorded by [`record_polish`]: the longest gap it had (`cap` is
+        /// then the band).
+        pub polish: Option<u32>,
     }
 
     fn sink() -> &'static Option<Sink> {
@@ -1124,10 +1181,64 @@ pub mod dump {
         out.lock().unwrap().write_all(&rec).unwrap();
     }
 
+    static POLISH: OnceLock<Option<Sink>> = OnceLock::new();
+    static POLISHED: AtomicU64 = AtomicU64::new(0);
+
+    /// A sample of the stretches aligned again with affine gap costs, for the same benchmark
+    /// (`DNA_DUMP_POLISH=<file>`, one in `DNA_DUMP_EVERY`): read and genome codes, the band,
+    /// and the longest gap the edit alignment had there.
+    pub fn record_polish(a: &[u8], g: &[u8], band: usize, longest: u32) {
+        let sink = POLISH.get_or_init(|| {
+            let path = std::env::var_os("DNA_DUMP_POLISH")?;
+            let every = std::env::var("DNA_DUMP_EVERY")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(16);
+            let f = std::fs::File::create(path).expect("DNA_DUMP_POLISH: cannot create the file");
+            Some((Mutex::new(std::io::BufWriter::with_capacity(1 << 20, f)), every))
+        });
+        let Some((out, every)) = sink else { return };
+        if !POLISHED.fetch_add(1, Relaxed).is_multiple_of(*every) {
+            return;
+        }
+        let mut rec = Vec::with_capacity(21 + a.len() + g.len());
+        rec.push(2u8);
+        rec.extend_from_slice(&(longest as i32).to_le_bytes());
+        rec.extend_from_slice(&0i32.to_le_bytes());
+        rec.extend_from_slice(&(band as u32).to_le_bytes());
+        rec.extend_from_slice(&(a.len() as u32).to_le_bytes());
+        rec.extend_from_slice(&(g.len() as u32).to_le_bytes());
+        rec.extend_from_slice(a);
+        rec.extend_from_slice(g);
+        out.lock().unwrap().write_all(&rec).unwrap();
+    }
+
+    /// Working memory of [`polish`].
+    #[derive(Default)]
+    pub struct PolishScratch {
+        ksw: ksw2rs::Aligner,
+        small: crate::base::Small,
+    }
+
+    /// A recorded stretch (a [`Call`] of [`read`] whose `polish` is set) aligned as the
+    /// mapper does: `own` with the plain banded table of this crate alone, otherwise that
+    /// table with two gap costs for a stretch with a long gap and the vector kernel of
+    /// `ksw2rs` for the rest. Returns whether an alignment was made.
+    pub fn polish(c: &Call, own: bool, sc: &mut PolishScratch, ops: &mut Vec<u32>) -> bool {
+        let longest = c.polish.unwrap();
+        if own {
+            return crate::base::window(&mut sc.small, &c.a, &c.g, c.cap, longest >= 10, ops);
+        }
+        (longest >= 10 && crate::base::window(&mut sc.small, &c.a, &c.g, 8, true, ops))
+            || crate::base::affine(&mut sc.ksw, &c.a, &c.g, c.cap as i32, ops)
+    }
+
     /// Writes out what is buffered (the program's end does not).
     pub fn flush() {
-        if let Some(Some((out, _))) = SINK.get() {
-            out.lock().unwrap().flush().unwrap();
+        for sink in [&SINK, &POLISH] {
+            if let Some(Some((out, _))) = sink.get() {
+                out.lock().unwrap().flush().unwrap();
+            }
         }
     }
 
@@ -1160,6 +1271,7 @@ pub mod dump {
                 g,
                 end,
                 cap: num(9) as usize,
+                polish: (head[0] == 2).then(|| num(1)),
             });
         }
         Ok(calls)

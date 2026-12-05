@@ -904,7 +904,7 @@ impl DnaMapper {
         let cap = |m: usize| m / per + 16;
         let mut edits = 0u32;
         let mut part = std::mem::take(&mut sc.tmp);
-        // to the left, on the reversed sequences
+        // to the left, both sequences read backward from the seed
         let mut left: Vec<u32> = Vec::new();
         let (mut q, mut t) = (q0, p0);
         while q > ia && t > c0 && sc.cells < sc.budget {
@@ -1675,6 +1675,8 @@ impl DnaMapper {
                         let w = a.len().abs_diff(sc.gbuf.len()) + 8;
                         let mut part = std::mem::take(&mut sc.tmp);
                         part.clear();
+                        #[cfg(feature = "dev-bins")]
+                        crate::wave::dump::record_polish(a, &sc.gbuf, w, longest);
                         if (longest >= 10
                             && crate::base::window(&mut sc.small, a, &sc.gbuf, 8, true, &mut part))
                             || crate::base::affine(&mut sc.ksw, a, &sc.gbuf, w as i32, &mut part)
@@ -2227,6 +2229,41 @@ mod tests {
             );
             assert!(!h.supplementary && h.mapq >= 30);
             check(h, &rd, &g);
+        }
+    }
+
+    #[test]
+    fn a_read_with_another_symbol_aligns_as_one_with_a_mismatch_there() {
+        // A read of the four bases is compared as packed words, any other through the
+        // byte-wise search: the two must align alike, with the other symbol a mismatch.
+        let g = random(60_000, 5);
+        let m = mapper(&g);
+        let mut sc = DnaScratch::default();
+        let mut read = g[30_000..37_000].to_vec();
+        read.remove(5000);
+        read.insert(2500, b'A');
+        read[4000] = if read[4000] == b'C' { b'G' } else { b'C' };
+        read[1000] = if read[1000] == b'A' { b'T' } else { b'A' };
+        for reverse in [false, true] {
+            let rd = if reverse { revcomp(&read) } else { read.clone() };
+            let mut ot = rd.clone();
+            ot[if reverse { rd.len() - 1001 } else { 1000 }] = b'N';
+            let hits = m.map(&rd, &mut sc);
+            assert!(sc.clean);
+            let hits_other = m.map(&ot, &mut sc);
+            assert!(!sc.clean);
+            assert_eq!((hits.len(), hits_other.len()), (1, 1));
+            let (h, o) = (&hits[0], &hits_other[0]);
+            assert_eq!(
+                (h.ts, h.te, h.qs, h.qe, h.reverse),
+                (30_000, 37_000, 0, 7000, reverse)
+            );
+            assert_eq!(
+                (h.ts, h.te, h.qs, h.qe, h.reverse, h.edits, &h.ops),
+                (o.ts, o.te, o.qs, o.qe, o.reverse, o.edits, &o.ops)
+            );
+            check(h, &rd, &g);
+            // (the other read has the same operations, which were just checked)
         }
     }
 

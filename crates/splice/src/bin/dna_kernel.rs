@@ -92,6 +92,9 @@ fn main() -> anyhow::Result<()> {
     let kernel = a.get(2).map_or("new", |s| s.as_str());
     let repeats: usize = a.get(3).map_or(Ok(3), |s| s.parse())?;
     let mut calls: Vec<Call> = wave::dump::read(std::path::Path::new(&a[1]))?;
+    if calls.first().is_some_and(|c| c.polish.is_some()) {
+        return polish(&calls, repeats);
+    }
     if kernel == "back" {
         for c in &mut calls {
             c.a.reverse();
@@ -190,5 +193,60 @@ fn main() -> anyhow::Result<()> {
             100.0 * t / all
         );
     }
+    Ok(())
+}
+
+/// The stretches recorded from the indel polish (`DNA_DUMP_POLISH`): the mapper's kernels
+/// (`ksw2rs` with one gap cost, this crate's banded table for a stretch with a long gap)
+/// against the banded table alone, and how often the two give another alignment.
+fn polish(calls: &[Call], repeats: usize) -> anyhow::Result<()> {
+    let mut sc = wave::dump::PolishScratch::default();
+    let mut sums = [0u64; 2];
+    let mut ops = Vec::new();
+    for (v, own) in [false, true].into_iter().enumerate() {
+        let mut best = f64::INFINITY;
+        for _ in 0..repeats {
+            let mut sum = 0u64;
+            let t = Instant::now();
+            for c in calls {
+                ops.clear();
+                let done = wave::dump::polish(c, own, &mut sc, &mut ops);
+                sum = mix(sum, done as u64);
+                for &o in &ops {
+                    sum = mix(sum, o as u64);
+                }
+            }
+            best = best.min(t.elapsed().as_secs_f64());
+            sums[v] = sum;
+        }
+        println!(
+            "{}: {} stretches, {:.1} ns per stretch, checksum {:016x}",
+            if own {
+                "banded table alone"
+            } else {
+                "as the mapper (ksw2rs)"
+            },
+            calls.len(),
+            best * 1e9 / calls.len() as f64,
+            sums[v]
+        );
+    }
+    let (mut differ, mut long, mut bases) = (0usize, 0usize, 0usize);
+    let (mut x, mut y) = (Vec::new(), Vec::new());
+    for c in calls {
+        x.clear();
+        y.clear();
+        let dx = wave::dump::polish(c, false, &mut sc, &mut x);
+        let dy = wave::dump::polish(c, true, &mut sc, &mut y);
+        differ += ((dx, &x) != (dy, &y)) as usize;
+        long += (c.polish.unwrap() >= 10) as usize;
+        bases += c.a.len();
+    }
+    println!(
+        "mean read bases {:.1}; with a gap of 10 or more {:.1}%; alignments that differ between the two {:.2}%",
+        bases as f64 / calls.len() as f64,
+        100.0 * long as f64 / calls.len() as f64,
+        100.0 * differ as f64 / calls.len() as f64
+    );
     Ok(())
 }
