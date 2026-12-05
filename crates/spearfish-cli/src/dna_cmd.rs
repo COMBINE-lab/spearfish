@@ -239,6 +239,15 @@ pub fn run(args: Args) -> Result<()> {
         c.reads as f64 / secs,
         c.bases as f64 / 1e6 / secs
     );
+    log::info!("map: read noise: {}", c.noise.evidence());
+    // (the settings for noisy reads only cost time on reads that are clearly not noisy; the
+    // other two presets are the same settings today, so a mix-up between them is harmless)
+    if preset == DnaPreset::OntNoisy && c.noise.clearly_recent() {
+        log::warn!(
+            "--preset ont-noisy is for reads of about 95% identity, and these look like reads of a recent chemistry: {}. --preset ont maps them faster.",
+            c.noise.evidence()
+        );
+    }
     if let Some(m) = &meta_path {
         let abs = |p: &Path| {
             if p.as_os_str() == "-" {

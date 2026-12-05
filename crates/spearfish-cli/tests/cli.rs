@@ -1544,3 +1544,122 @@ fn genome_index_and_spliced_map_on_toy() {
         "{err}"
     );
 }
+
+/// Reads `n` reads of 2,000 bases from `genome` with errors at `rate` (a third each
+/// substitutions, insertions and deletions), as FASTQ with varying qualities or as FASTA.
+fn noisy_reads(genome: &str, rate: f64, n: usize, fastq: bool) -> String {
+    let g: Vec<u8> = genome
+        .lines()
+        .filter(|l| !l.starts_with('>'))
+        .flat_map(|l| l.trim().bytes())
+        .map(|b| b.to_ascii_uppercase())
+        .collect();
+    let mut x = 12345u64;
+    let mut rnd = || {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (x >> 33) as f64 / (1u64 << 31) as f64
+    };
+    let mut out = String::new();
+    for i in 0..n {
+        let a = (rnd() * (g.len() - 2000) as f64) as usize;
+        let mut r = Vec::new();
+        for &c in &g[a..a + 2000] {
+            let e = rnd();
+            if e < rate / 3.0 {
+                r.push(match c {
+                    b'A' => b'C',
+                    b'C' => b'G',
+                    b'G' => b'T',
+                    _ => b'A',
+                });
+            } else if e < rate * 2.0 / 3.0 {
+                r.extend([c, b"ACGT"[(rnd() * 4.0) as usize]]);
+            } else if e >= rate {
+                r.push(c);
+            }
+        }
+        let r = String::from_utf8(r).unwrap();
+        if fastq {
+            let q: String = (0..r.len())
+                .map(|_| ['I', '?', 'I', '5'][(rnd() * 4.0) as usize])
+                .collect();
+            out += &format!("@r{i}\n{r}\n+\n{q}\n");
+        } else {
+            out += &format!(">r{i}\n{r}\n");
+        }
+    }
+    out
+}
+
+/// `map-dna` measures how noisy the reads are, records it, and warns about reads noisier than
+/// the chemistries it is made for, and about the noisy-read preset on clean reads.
+#[test]
+fn map_dna_warns_about_noisy_reads() {
+    use std::ffi::OsStr;
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("dna_noise_cli");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let idx = dir.join("toy.sfg");
+    let genome = std::fs::read_to_string(toy_file("genome.fa")).unwrap();
+    let (clean, noisy) = (dir.join("clean.fq"), dir.join("noisy.fa"));
+    std::fs::write(&clean, noisy_reads(&genome, 0.01, 200, true)).unwrap();
+    std::fs::write(&noisy, noisy_reads(&genome, 0.08, 200, false)).unwrap();
+    let o = |s: &'static str| OsStr::new(s);
+    let gpath = toy_file("genome.fa");
+    let (ok, _, err) = spearfish(&[
+        o("index"),
+        o("--genome"),
+        gpath.as_os_str(),
+        o("-o"),
+        idx.as_os_str(),
+    ]);
+    assert!(ok, "{err}");
+    let run = |reads: &PathBuf, preset: &'static str| {
+        let paf = dir.join("out.paf");
+        let (ok, _, err) = spearfish(&[
+            o("map-dna"),
+            idx.as_os_str(),
+            reads.as_os_str(),
+            o("-t"),
+            o("2"),
+            o("--preset"),
+            o(preset),
+            o("--paf"),
+            paf.as_os_str(),
+        ]);
+        assert!(ok, "{err}");
+        let meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("out.paf.meta.json")).unwrap()).unwrap();
+        (err, meta["stats"]["noise"].clone())
+    };
+
+    let (err, noise) = run(&clean, "ont");
+    assert!(!err.contains("warning"), "{err}");
+    assert!(err.contains("read noise: median divergence"), "{err}");
+    assert_eq!(noise["verdict"], "recent", "{noise}");
+    assert_eq!(noise["reads"], 200);
+    assert_eq!(noise["reads_with_qualities"], 200);
+    assert!(noise["confident_reads"].as_u64().unwrap() >= 100, "{noise}");
+    assert!(noise["divergence_median"].as_f64().unwrap() < 0.015, "{noise}");
+
+    // The noisy-read preset on clean reads only costs time.
+    let (err, _) = run(&clean, "ont-noisy");
+    assert!(
+        err.contains("warning: --preset ont-noisy is for reads of about 95% identity"),
+        "{err}"
+    );
+
+    // Reads of 92% identity, without qualities: the divergence alone tells.
+    let (err, noise) = run(&noisy, "ont");
+    assert!(
+        err.contains("these reads look noisier (all 200 reads)") && err.contains("use another mapper"),
+        "{err}"
+    );
+    assert_eq!(err.matches("warning:").count(), 1, "{err}");
+    assert_eq!(noise["verdict"], "noisy", "{noise}");
+    assert_eq!(noise["reads_with_qualities"], 0);
+    assert!(noise["quality_error_median"].is_null());
+    assert!(noise["divergence_median"].as_f64().unwrap() > 0.05, "{noise}");
+}

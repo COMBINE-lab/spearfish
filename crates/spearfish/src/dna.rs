@@ -10,7 +10,7 @@ use std::io::Write as _;
 #[cfg(feature = "fasta")]
 use std::path::Path;
 #[cfg(feature = "fasta")]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(feature = "fasta")]
 use std::sync::{Arc, Mutex};
 
@@ -151,8 +151,8 @@ impl DnaMapper {
     }
 }
 
-/// Read counts of a file mapped by [`map_file`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+/// Read counts of a file mapped by [`map_file`], and how noisy its reads look.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct DnaCounts {
     /// Reads in the file.
@@ -169,6 +169,8 @@ pub struct DnaCounts {
     pub bases: u64,
     /// Read bases in the primary records.
     pub aligned_bases: u64,
+    /// How noisy the reads look (filled in at the end of the run).
+    pub noise: NoiseSummary,
 }
 
 impl DnaCounts {
@@ -180,6 +182,293 @@ impl DnaCounts {
         self.alignments += o.alignments;
         self.bases += o.bases;
         self.aligned_bases += o.aligned_bases;
+    }
+}
+
+// How noisy the reads of a run are, told from the reads themselves.
+//
+// The mapper is made for recent chemistries, whose reads differ from the genome at a few bases
+// in a hundred or fewer. Reads of an older chemistry (ONT R9, PacBio CLR) map poorly, and
+// nothing in the output says why, so a run measures two things on the way. The base qualities
+// of a read claim an error rate. And a read placed with confidence shows how far it is from the
+// genome in fact: its edits over its aligned bases. True variation and large insertions or
+// deletions add edits too, so gaps of 50 bases or more are left out, and the statistic is the
+// median over reads, which a minority of unusual reads does not move. Both are kept as
+// histograms, which threads add together.
+
+/// Bins of the noise histograms: each a twentieth of a percent wide, up to 30% (the last bin
+/// holds 30% and more).
+const NOISE_BIN: f64 = 0.0005;
+const NOISE_BINS: usize = 600;
+/// A primary record counts toward the observed divergence when its mapping quality and its
+/// aligned read bases reach these: a read placed with doubt may be compared with the wrong copy
+/// of a repeat, and a short alignment says little.
+const CONFIDENT_MAPQ: u8 = 30;
+const CONFIDENT_BASES: u32 = 1000;
+/// Insertions and deletions this long are variation (or a join of two places), not errors.
+const LONG_GAP: u64 = 50;
+/// The median divergence from which reads are noisier than the supported chemistries. It lies
+/// between the noisiest reads of recent chemistries and reads of about 95% identity, with room
+/// on both sides.
+const NOISY_DIVERGENCE: f64 = 0.03;
+/// Reads of a sample far from the reference differ from it as much as noisy reads do, but their
+/// qualities say they are clean. So where there are qualities, they must claim at least this
+/// median error too before the reads are called noisy. It lies between what the noisiest reads
+/// of recent chemistries claim and what reads of about 95% identity claim.
+const NOISY_QUALITY_AGREES: f64 = 0.025;
+/// With too few reads placed with confidence to measure, the qualities alone call the reads
+/// noisy from this median claimed error, far above what reads of recent chemistries claim.
+const NOISY_QUALITY_ALONE: f64 = 0.05;
+/// The shares reported beside the medians: reads claiming more than this error, and reads
+/// placed with confidence that differ from the genome by this much or more.
+const QUALITY_SHARE_FROM: f64 = 0.05;
+/// Reads (placed with confidence, or with qualities) a verdict needs at the end of a run, and
+/// early in it. The early verdict is given once this many reads are placed with confidence, or
+/// once twenty times as many reads are in, whichever comes first.
+const NOISE_MIN_READS: u64 = 100;
+const NOISE_EARLY_READS: u64 = 1000;
+
+#[derive(Clone, Debug)]
+struct Hist(Vec<u64>);
+
+impl Default for Hist {
+    fn default() -> Self {
+        Hist(vec![0; NOISE_BINS + 1])
+    }
+}
+
+impl Hist {
+    fn bin(x: f64) -> usize {
+        ((x / NOISE_BIN + 1e-9) as usize).min(NOISE_BINS)
+    }
+
+    fn add(&mut self, x: f64) {
+        self.0[Self::bin(x)] += 1;
+    }
+
+    fn n(&self) -> u64 {
+        self.0.iter().sum()
+    }
+
+    fn merge(&mut self, o: &Hist) {
+        for (a, b) in self.0.iter_mut().zip(&o.0) {
+            *a += b;
+        }
+    }
+
+    /// The median, as the middle of its bin (none for an empty histogram).
+    fn median(&self) -> Option<f64> {
+        let n = self.n();
+        let mut seen = 0;
+        for (i, &h) in self.0.iter().enumerate() {
+            seen += h;
+            if seen * 2 > n {
+                return Some(if i == NOISE_BINS {
+                    NOISE_BINS as f64 * NOISE_BIN
+                } else {
+                    (i as f64 + 0.5) * NOISE_BIN
+                });
+            }
+        }
+        None
+    }
+
+    /// The share of values at `x` or more (`x` on a bin boundary).
+    fn share_from(&self, x: f64) -> Option<f64> {
+        let n = self.n();
+        (n > 0).then(|| self.0[Self::bin(x)..].iter().sum::<u64>() as f64 / n as f64)
+    }
+}
+
+/// The divergence from the genome of a read's primary record if it is placed with confidence:
+/// its edits over its alignment columns, both without gaps of [`LONG_GAP`] bases or more.
+fn divergence(h: &DnaHit) -> Option<f64> {
+    if h.supplementary || h.mapq < CONFIDENT_MAPQ || h.qe - h.qs < CONFIDENT_BASES {
+        return None;
+    }
+    let (mut cols, mut long) = (0u64, 0u64);
+    for &c in &h.ops {
+        let n = (c >> 4) as u64;
+        cols += n;
+        // (BAM operation codes: 0 is a match or mismatch, 1 and 2 an insertion and a deletion)
+        if c & 15 != 0 && n >= LONG_GAP {
+            long += n;
+        }
+    }
+    let edits = (h.edits as u64).saturating_sub(long);
+    (cols > long).then(|| edits as f64 / (cols - long) as f64)
+}
+
+/// Noise statistics of reads, gathered while they are mapped (see [`NoiseSummary`]).
+#[derive(Clone, Debug, Default)]
+pub struct DnaNoise {
+    reads: u64,
+    qual: Hist,
+    div: Hist,
+}
+
+impl DnaNoise {
+    /// Count one read: its base qualities (Phred+33; none for FASTA), the error rate they claim
+    /// (see [`DnaScratch::quality_error`]) and its records, the primary first.
+    pub fn add_read(&mut self, qual: Option<&[u8]>, quality_error: Option<f64>, hits: &[DnaHit]) {
+        self.reads += 1;
+        // (qualities that are the same at every base, as made for reads converted from FASTA,
+        // claim nothing; real ones differ within a few bases, so the check stops early)
+        if let (Some(q), Some(e)) = (qual, quality_error)
+            && q.iter().any(|&c| c != q[0])
+        {
+            self.qual.add(e);
+        }
+        if let Some(d) = hits.first().and_then(divergence) {
+            self.div.add(d);
+        }
+    }
+
+    /// Add the statistics of other reads.
+    pub fn merge(&mut self, o: &DnaNoise) {
+        self.reads += o.reads;
+        self.qual.merge(&o.qual);
+        self.div.merge(&o.div);
+    }
+
+    fn clear(&mut self) {
+        self.reads = 0;
+        self.qual.0.fill(0);
+        self.div.0.fill(0);
+    }
+
+    /// Reads placed with confidence so far.
+    fn confident(&self) -> u64 {
+        self.div.n()
+    }
+
+    /// The statistics, and a verdict if at least `min_reads` reads were placed with confidence
+    /// (or, failing that, had qualities).
+    pub fn summary(&self, min_reads: u64) -> NoiseSummary {
+        let mut s = NoiseSummary {
+            reads: self.reads,
+            reads_with_qualities: self.qual.n(),
+            quality_error_median: self.qual.median(),
+            quality_error_over_5pct: self.qual.share_from(QUALITY_SHARE_FROM),
+            confident_reads: self.div.n(),
+            divergence_median: self.div.median(),
+            divergence_from_3pct: self.div.share_from(NOISY_DIVERGENCE),
+            verdict: NoiseVerdict::Unknown,
+        };
+        s.verdict = s.decide(min_reads);
+        s
+    }
+}
+
+/// What the noise statistics say of a run's reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum NoiseVerdict {
+    /// Too few reads to tell.
+    #[default]
+    Unknown,
+    /// As accurate as the supported chemistries (PacBio HiFi; ONT R10.4.1 or later).
+    Recent,
+    /// Noisier: an older chemistry (ONT R9, PacBio CLR) or a run of poor reads.
+    Noisy,
+}
+
+/// How noisy the reads of a run look. Shares are fractions; error rates are per base.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct NoiseSummary {
+    /// Reads counted.
+    pub reads: u64,
+    /// Reads whose base qualities vary along the read (constant qualities say nothing).
+    pub reads_with_qualities: u64,
+    /// The median over those reads of the error rate their qualities claim (the mean of
+    /// 10^(-Q/10) over a read's bases).
+    pub quality_error_median: Option<f64>,
+    /// The share of those reads claiming more than 5%.
+    pub quality_error_over_5pct: Option<f64>,
+    /// Reads whose primary record has a mapping quality of 30 or more over 1,000 read bases or
+    /// more.
+    pub confident_reads: u64,
+    /// The median over those reads of their divergence from the genome (edits over alignment
+    /// columns, without gaps of 50 bases or more).
+    pub divergence_median: Option<f64>,
+    /// The share of those reads at 3% or more.
+    pub divergence_from_3pct: Option<f64>,
+    /// What the statistics say.
+    pub verdict: NoiseVerdict,
+}
+
+impl NoiseSummary {
+    /// The verdict, from at least `min_reads` reads. The divergence of reads placed with
+    /// confidence is the direct evidence; qualities, where they vary, must agree with it (or,
+    /// with too few reads placed with confidence, decide alone at a higher bar).
+    fn decide(&self, min_reads: u64) -> NoiseVerdict {
+        let q = self
+            .quality_error_median
+            .filter(|_| self.reads_with_qualities >= min_reads.max(1));
+        match self.divergence_median {
+            Some(d) if self.confident_reads >= min_reads.max(1) => {
+                if d >= NOISY_DIVERGENCE && q.is_none_or(|q| q >= NOISY_QUALITY_AGREES) {
+                    NoiseVerdict::Noisy
+                } else {
+                    NoiseVerdict::Recent
+                }
+            }
+            _ if q.is_some_and(|q| q >= NOISY_QUALITY_ALONE) => NoiseVerdict::Noisy,
+            _ => NoiseVerdict::Unknown,
+        }
+    }
+
+    /// Whether the reads are clearly within the supported range, far from the bar for noisy
+    /// ones: then a setting for noisy reads only costs time.
+    pub fn clearly_recent(&self) -> bool {
+        self.verdict == NoiseVerdict::Recent
+            && self.divergence_median.is_some_and(|d| d < NOISY_DIVERGENCE / 2.0)
+            && self
+                .quality_error_median
+                .is_none_or(|q| q < NOISY_QUALITY_AGREES / 2.0)
+    }
+
+    /// The evidence in words, for a log line: "median divergence 0.7% over 15837 confidently
+    /// placed reads, 6.7% of them at 3% or more; base qualities claim a median error of 0.3%,
+    /// 7.6% of reads over 5%".
+    pub fn evidence(&self) -> String {
+        let pct = |x: Option<f64>| x.map_or("-".to_string(), |x| format!("{:.1}%", 100.0 * x));
+        let mut t = match self.divergence_median {
+            Some(_) => format!(
+                "median divergence {} over {} confidently placed reads, {} of them at 3% or more",
+                pct(self.divergence_median),
+                self.confident_reads,
+                pct(self.divergence_from_3pct)
+            ),
+            None => "no confidently placed read".to_string(),
+        };
+        if self.reads_with_qualities > 0 {
+            t += &format!(
+                "; base qualities claim a median error of {}, {} of reads over 5%",
+                pct(self.quality_error_median),
+                pct(self.quality_error_over_5pct)
+            );
+        }
+        t
+    }
+
+    /// The warning for noisy reads; `early` while the run goes on.
+    fn warning(&self, early: bool) -> String {
+        format!(
+            "map-dna is made for PacBio HiFi and ONT R10.4.1 or later (about 98% identity or \
+             better), and these reads look noisier ({}): {}. For ONT R9 or PacBio CLR reads, use \
+             another mapper (such as minimap2 -x map-ont or -x map-pb); for ONT reads of about 95% \
+             identity, --preset ont-noisy is a setting to try. If the sample itself differs this \
+             much from the reference, ignore this warning.",
+            if early {
+                format!("first {} reads; the run goes on", self.reads)
+            } else {
+                format!("all {} reads", self.reads)
+            },
+            self.evidence()
+        )
     }
 }
 
@@ -199,6 +488,11 @@ struct Processor {
     total: Arc<Mutex<DnaCounts>>,
     progress: Option<Arc<AtomicU64>>,
     local: DnaCounts,
+    /// Noise statistics of this thread's reads not yet added to the total; until the early
+    /// verdict is given, they are added after every batch.
+    noise: DnaNoise,
+    noise_total: Arc<Mutex<DnaNoise>>,
+    early_done: Arc<AtomicBool>,
     batch_reads: u64,
     ops: Vec<u32>,
     sa: Vec<u8>,
@@ -219,6 +513,9 @@ impl Clone for Processor {
             total: self.total.clone(),
             progress: self.progress.clone(),
             local: DnaCounts::default(),
+            noise: DnaNoise::default(),
+            noise_total: self.noise_total.clone(),
+            early_done: self.early_done.clone(),
             batch_reads: 0,
             ops: Vec::new(),
             sa: Vec::new(),
@@ -233,6 +530,8 @@ impl<Rf: paraseq::Record> paraseq::prelude::ParallelProcessor<Rf> for Processor 
         let hits = self
             .mapper
             .map_with_qualities(&seq, record.qual(), &mut self.scratch);
+        self.noise
+            .add_read(record.qual(), self.scratch.quality_error(), &hits);
         self.batch_reads += 1;
         self.local.reads += 1;
         self.local.bases += seq.len() as u64;
@@ -300,12 +599,32 @@ impl<Rf: paraseq::Record> paraseq::prelude::ParallelProcessor<Rf> for Processor 
             p.fetch_add(self.batch_reads, Ordering::Relaxed);
         }
         self.batch_reads = 0;
+        // (early in the run, the statistics are pooled after every batch, so that a run of
+        // noisy reads is called out while the user can still stop it)
+        if !self.early_done.load(Ordering::Relaxed) {
+            let mut t = self.noise_total.lock().unwrap();
+            t.merge(&self.noise);
+            self.noise.clear();
+            if !self.early_done.load(Ordering::Relaxed)
+                && (t.confident() >= NOISE_EARLY_READS || t.reads >= 20 * NOISE_EARLY_READS)
+            {
+                self.early_done.store(true, Ordering::Relaxed);
+                let s = t.summary(NOISE_EARLY_READS);
+                drop(t);
+                log::debug!("read noise, first {} reads: {}", s.reads, s.evidence());
+                if s.verdict == NoiseVerdict::Noisy {
+                    log::warn!("{}", s.warning(true));
+                }
+            }
+        }
         Ok(())
     }
 
     fn on_thread_complete(&mut self) -> paraseq::Result<()> {
         self.total.lock().unwrap().add(&self.local);
         self.local = DnaCounts::default();
+        self.noise_total.lock().unwrap().merge(&self.noise);
+        self.noise.clear();
         Ok(())
     }
 }
@@ -343,6 +662,7 @@ pub fn map_file(
         o.lock().unwrap().write_all(&z)?;
     }
     let total = Arc::new(Mutex::new(DnaCounts::default()));
+    let noise_total = Arc::new(Mutex::new(DnaNoise::default()));
     let mut proc = Processor {
         mapper: mapper.clone(),
         scratch: DnaScratch::default(),
@@ -355,6 +675,9 @@ pub fn map_file(
         total: total.clone(),
         progress,
         local: DnaCounts::default(),
+        noise: DnaNoise::default(),
+        noise_total: noise_total.clone(),
+        early_done: Arc::new(AtomicBool::new(false)),
         batch_reads: 0,
         ops: Vec::new(),
         sa: Vec::new(),
@@ -367,6 +690,185 @@ pub fn map_file(
     for o in [&paf, &sam, &bam].into_iter().flatten() {
         o.lock().unwrap().flush()?;
     }
-    let t = *total.lock().unwrap();
+    let mut t = *total.lock().unwrap();
+    t.noise = noise_total.lock().unwrap().summary(NOISE_MIN_READS);
+    if t.noise.verdict == NoiseVerdict::Noisy {
+        log::warn!("{}", t.noise.warning(false));
+    }
     Ok(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A primary record over `m` matched columns with `x` mismatches and the given gaps
+    /// (insertions positive, deletions negative).
+    fn hit(m: u32, x: u32, gaps: &[i32], mapq: u8) -> DnaHit {
+        let mut ops = vec![m << 4];
+        let mut edits = x;
+        let mut qlen = m;
+        for &g in gaps {
+            let n = g.unsigned_abs();
+            ops.push(n << 4 | if g > 0 { 1 } else { 2 });
+            ops.push(10 << 4);
+            edits += n;
+            qlen += 10 + if g > 0 { n } else { 0 };
+        }
+        DnaHit {
+            qs: 0,
+            qe: qlen,
+            ops,
+            edits,
+            mapq,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn divergence_leaves_out_long_gaps_and_doubtful_records() {
+        // 1,000 columns, 10 mismatches, a 2-base deletion: 12 edits in 1,012 columns (+10 matched
+        // after the gap).
+        let d = divergence(&hit(1000, 10, &[-2], 60)).unwrap();
+        assert!((d - 12.0 / 1012.0).abs() < 1e-12, "{d}");
+        // A 300-base insertion is variation: the same divergence as without it.
+        let d2 = divergence(&hit(1000, 10, &[-2, 300], 60)).unwrap();
+        assert!((d2 - 12.0 / 1022.0).abs() < 1e-12, "{d2}");
+        // A 49-base insertion counts.
+        let d3 = divergence(&hit(1000, 0, &[49], 60)).unwrap();
+        assert!((d3 - 49.0 / 1059.0).abs() < 1e-12, "{d3}");
+        assert!(divergence(&hit(1000, 10, &[], 29)).is_none());
+        assert!(divergence(&hit(999, 10, &[], 60)).is_none());
+        let mut s = hit(5000, 10, &[], 60);
+        s.supplementary = true;
+        assert!(divergence(&s).is_none());
+    }
+
+    #[test]
+    fn histogram_median_and_shares() {
+        let mut h = Hist::default();
+        assert_eq!(h.median(), None);
+        assert_eq!(h.share_from(0.03), None);
+        for x in [0.001, 0.002, 0.0101, 0.03, 0.5] {
+            h.add(x);
+        }
+        // (the middle of the bin of 1.01%)
+        assert!((h.median().unwrap() - 0.01025).abs() < 1e-12);
+        assert_eq!(h.share_from(0.03), Some(0.4));
+        let mut g = Hist::default();
+        g.add(0.4);
+        g.add(0.4);
+        h.merge(&g);
+        assert_eq!(h.median(), Some(0.03 + NOISE_BIN / 2.0));
+        g.add(0.4);
+        assert_eq!(g.median(), Some(0.3));
+    }
+
+    fn summary(confident: u64, div: f64, quals: u64, q: f64) -> NoiseSummary {
+        NoiseSummary {
+            reads: confident.max(quals),
+            reads_with_qualities: quals,
+            quality_error_median: (quals > 0).then_some(q),
+            confident_reads: confident,
+            divergence_median: (confident > 0).then_some(div),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_verdict() {
+        use NoiseVerdict::*;
+        let v = |c, d, n, q| summary(c, d, n, q).decide(NOISE_MIN_READS);
+        // Recent reads, with or without qualities.
+        assert_eq!(v(5000, 0.007, 5000, 0.003), Recent);
+        assert_eq!(v(5000, 0.017, 5000, 0.017), Recent);
+        assert_eq!(v(5000, 0.029, 0, 0.0), Recent);
+        // Noisy reads: the divergence, and qualities that agree or are missing.
+        assert_eq!(v(5000, 0.047, 5000, 0.036), Noisy);
+        assert_eq!(v(5000, 0.03, 5000, 0.025), Noisy);
+        assert_eq!(v(5000, 0.05, 5000, 0.02), Recent);
+        assert_eq!(v(5000, 0.1, 0, 0.0), Noisy);
+        // Clean qualities on reads far from the genome: a distant sample, not noisy reads.
+        assert_eq!(v(5000, 0.05, 5000, 0.002), Recent);
+        // A measured divergence overrules pessimistic qualities.
+        assert_eq!(v(5000, 0.01, 5000, 0.08), Recent);
+        // Too few reads placed with confidence: qualities alone, at the higher bar.
+        assert_eq!(v(50, 0.1, 5000, 0.09), Noisy);
+        assert_eq!(v(50, 0.1, 5000, 0.04), Unknown);
+        assert_eq!(v(50, 0.1, 0, 0.0), Unknown);
+        assert_eq!(v(0, 0.0, 50, 0.2), Unknown);
+        assert_eq!(v(0, 0.0, 0, 0.0), Unknown);
+        assert_eq!(summary(999, 0.1, 0, 0.0).decide(NOISE_EARLY_READS), Unknown);
+        assert_eq!(summary(1000, 0.1, 0, 0.0).decide(NOISE_EARLY_READS), Noisy);
+    }
+
+    #[test]
+    fn clearly_recent_reads() {
+        let s = |c, d, n, q| {
+            let mut s = summary(c, d, n, q);
+            s.verdict = s.decide(NOISE_MIN_READS);
+            s.clearly_recent()
+        };
+        assert!(s(5000, 0.007, 5000, 0.003));
+        assert!(s(5000, 0.003, 0, 0.0));
+        assert!(!s(5000, 0.016, 5000, 0.017));
+        assert!(!s(5000, 0.007, 5000, 0.013));
+        assert!(!s(5000, 0.05, 5000, 0.04));
+        assert!(!s(50, 0.007, 5000, 0.003));
+    }
+
+    /// Reads as a recent run has them, a twelfth of them noisy, then a run of noisy reads.
+    #[test]
+    fn a_noisy_minority_does_not_make_a_noisy_run() {
+        let mut noise = DnaNoise::default();
+        let good = hit(10_000, 70, &[-3, 2], 60);
+        let bad = hit(10_000, 600, &[-3, 2], 60);
+        let (ok_q, bad_q): (&[u8], &[u8]) = (b"55?5+5", b"+++,++");
+        for i in 0..1200 {
+            let (h, q, e) = if i % 12 == 0 {
+                (&bad, bad_q, 0.08)
+            } else {
+                (&good, ok_q, 0.004)
+            };
+            noise.add_read(Some(q), Some(e), std::slice::from_ref(h));
+        }
+        // (unmapped reads and reads without qualities count only as reads)
+        noise.add_read(None, None, &[]);
+        let s = noise.summary(NOISE_MIN_READS);
+        assert_eq!(
+            (s.reads, s.reads_with_qualities, s.confident_reads),
+            (1201, 1200, 1200)
+        );
+        assert_eq!(s.verdict, NoiseVerdict::Recent);
+        assert!((s.divergence_from_3pct.unwrap() - 0.1 / 1.2).abs() < 1e-9);
+        assert!((s.quality_error_over_5pct.unwrap() - 0.1 / 1.2).abs() < 1e-9);
+        assert!(
+            s.evidence()
+                .contains("1200 confidently placed reads, 8.3% of them at 3% or more")
+        );
+
+        let mut more = DnaNoise::default();
+        for _ in 0..1300 {
+            more.add_read(Some(bad_q), Some(0.08), std::slice::from_ref(&bad));
+        }
+        noise.merge(&more);
+        let s = noise.summary(NOISE_MIN_READS);
+        assert_eq!(s.verdict, NoiseVerdict::Noisy);
+        assert!(s.warning(false).contains("all 2501 reads"));
+        assert!(s.warning(true).contains("first 2501 reads; the run goes on"));
+    }
+
+    /// Qualities that are the same at every base claim nothing.
+    #[test]
+    fn constant_qualities_are_ignored() {
+        let mut noise = DnaNoise::default();
+        let bad = hit(10_000, 600, &[], 60);
+        for _ in 0..200 {
+            noise.add_read(Some(b"IIIIII"), Some(1e-4), std::slice::from_ref(&bad));
+        }
+        let s = noise.summary(NOISE_MIN_READS);
+        assert_eq!((s.reads_with_qualities, s.quality_error_median), (0, None));
+        assert_eq!(s.verdict, NoiseVerdict::Noisy);
+        assert!(!s.evidence().contains("qualities"));
+    }
 }
