@@ -65,6 +65,8 @@ pub struct DnaOptions {
     pub max_records: usize,
     /// How indels are placed after the alignment of fewest edits (0 to 3; see the mapper).
     pub polish: u8,
+    /// Mismatch, gap-open and gap-extension costs of the affine re-alignment (match 2).
+    pub polish_costs: (i8, i8, i8),
 }
 
 impl DnaOptions {
@@ -79,6 +81,7 @@ impl DnaOptions {
             drop_cost: if p == DnaPreset::OntNoisy { 4 } else { d.drop_cost },
             max_records: d.max_records,
             polish: d.polish,
+            polish_costs: d.polish_costs,
         }
     }
 
@@ -91,6 +94,7 @@ impl DnaOptions {
             drop_cost: self.drop_cost,
             max_records: self.max_records,
             polish: self.polish,
+            polish_costs: self.polish_costs,
             ..Default::default()
         }
     }

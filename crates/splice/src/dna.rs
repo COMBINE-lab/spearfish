@@ -90,6 +90,9 @@ pub struct DnaOptions {
     pub polish: u8,
     /// A read that places for under half its length is tried again as a noisy read.
     pub retry_noisy: bool,
+    /// The costs of the affine re-alignment of `polish`: mismatch, gap open, gap extension,
+    /// beside a match of 2. Callers were trained on alignments made with these.
+    pub polish_costs: (i8, i8, i8),
     /// Print what each placement tried (development).
     pub trace: bool,
     /// A seed's vote counts 16 over its occurrences (at least 1); off: every vote counts 1.
@@ -123,6 +126,7 @@ impl Default for DnaOptions {
             cells_per_base: 32,
             max_records: 16,
             polish: 2,
+            polish_costs: (4, 4, 2),
             retry_noisy: true,
             trace: false,
             weighted: false,
@@ -1631,7 +1635,14 @@ impl DnaMapper {
                         part.clear();
                         if (longest >= 10
                             && crate::base::window(&mut sc.small, a, &sc.gbuf, 8, true, &mut part))
-                            || crate::base::affine(&mut sc.ksw, a, &sc.gbuf, w as i32, &mut part)
+                            || crate::base::affine_scored(
+                                &mut sc.ksw,
+                                a,
+                                &sc.gbuf,
+                                w as i32,
+                                self.opt.polish_costs,
+                                &mut part,
+                            )
                         {
                             // (the kernels write matches and mismatches alike as M)
                             let (mut q, mut t) = (0usize, 0usize);

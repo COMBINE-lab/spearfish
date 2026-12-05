@@ -87,6 +87,9 @@ pub struct Args {
     /// clusters of edits aligned again with affine gaps, 3 every indel (development).
     #[arg(long, value_name = "N", hide = true, help_heading = HEADING)]
     polish: Option<u8>,
+    /// Mismatch,open,extension costs of the affine re-alignment (development).
+    #[arg(long, value_name = "B,O,E", value_delimiter = ',', num_args = 3, hide = true, help_heading = HEADING)]
+    polish_costs: Option<Vec<i8>>,
 }
 
 #[derive(Serialize)]
@@ -157,6 +160,9 @@ pub fn run(args: Args) -> Result<()> {
     }
     if let Some(p) = args.polish {
         opts.polish = p;
+    }
+    if let Some(c) = &args.polish_costs {
+        opts.polish_costs = (c[0], c[1], c[2]);
     }
     // PAF on stdout when no output is named.
     let paf_path = match (&args.paf, &args.sam, &args.bam) {

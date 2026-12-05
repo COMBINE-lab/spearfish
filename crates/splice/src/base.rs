@@ -358,6 +358,57 @@ pub(crate) fn affine(ksw: &mut ksw2rs::Aligner, a: &[u8], g: &[u8], w: i32, ops:
     true
 }
 
+/// [`affine`] with the costs given: a match scores 2, a mismatch `-mismatch`, a gap of `l` bases
+/// costs `q + e * l`.
+pub(crate) fn affine_scored(
+    ksw: &mut ksw2rs::Aligner,
+    a: &[u8],
+    g: &[u8],
+    w: i32,
+    (mismatch, q, e): (i8, i8, i8),
+    ops: &mut Vec<u32>,
+) -> bool {
+    let mut mat = MAT;
+    for (k, v) in mat.iter_mut().enumerate() {
+        if k / 5 != k % 5 && k / 5 < 4 && k % 5 < 4 {
+            *v = -mismatch;
+        }
+    }
+    if a.is_empty() || g.is_empty() {
+        push(ops, a.len() as u32, I);
+        push(ops, g.len() as u32, D);
+        return true;
+    }
+    let ez = ksw.align(&ksw2rs::Extz2Input {
+        query: a,
+        target: g,
+        m: 5,
+        mat: &mat,
+        q,
+        e,
+        w,
+        zdrop: -1,
+        end_bonus: 0,
+        flag: 0,
+    });
+    let (mut i, mut j) = (0usize, 0usize);
+    for &o in &ez.cigar {
+        if o & 15 != D {
+            i += (o >> 4) as usize;
+        }
+        if o & 15 != I {
+            j += (o >> 4) as usize;
+        }
+    }
+    if (i, j) != (a.len(), g.len()) || ez.cigar.iter().any(|&o| o & 15 > D) {
+        return false;
+    }
+    for &o in &ez.cigar {
+        push(ops, o >> 4, o & 15);
+    }
+    true
+}
+
 /// Working memory of [`window`].
 #[derive(Default)]
 pub(crate) struct Small {
