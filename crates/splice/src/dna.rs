@@ -382,7 +382,7 @@ pub struct DnaScratch {
     /// The windows of the read at hand that were parsed for a seed past a stop (orientation,
     /// start, end), and where in `window_cores` each one's cores are: read position, length
     /// and occurrence range of those that may anchor.
-    windows: std::collections::HashMap<(usize, u32, u32), (u32, u32)>,
+    windows: rustc_hash::FxHashMap<(usize, u32, u32), (u32, u32)>,
     window_cores: Vec<(u32, u32, (u32, u32))>,
     parsed: Vec<seeds::Seed>,
     parsed4: Vec<seeds::Seed>,
@@ -1496,7 +1496,7 @@ impl DnaMapper {
                 let d = &mut sc.diags;
                 d.clear();
                 d.extend(sc.votes[lo as usize..hi as usize].iter().map(|&v| {
-                    let diag = (v >> VOTE_PLACE & 0xff_ffff) * BIN as u64 | (v & (BIN as u64 - 1));
+                    let diag = ((v >> VOTE_PLACE & 0xff_ffff) * BIN as u64) | (v & (BIN as u64 - 1));
                     diag << 29 | vote_id(v) as u64
                 }));
                 d.sort_unstable();
