@@ -186,7 +186,7 @@ fn vote_id(v: u64) -> u32 {
     ((v >> 10) & VOTE_ID) as u32
 }
 
-/// [`code`] by arithmetic on the letter, which the compiler turns into vector code over a
+/// [`crate::index::code`] by arithmetic on the letter, which the compiler turns into vector code over a
 /// read where a table costs a load per base: bits 1 and 2 of A, C, G, T (and U) in either
 /// case spell 0, 1, 3, 2 and 0, 0, 1, 1.
 #[inline(always)]
@@ -864,6 +864,7 @@ impl DnaMapper {
                 }
             }
             *id += 1;
+            debug_assert!(*id as u64 <= VOTE_ID);
             sc.weight.push(if opt.weighted {
                 (16 / n).clamp(1, 16) as u8
             } else {
