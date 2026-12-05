@@ -1617,6 +1617,27 @@ impl DnaMapper {
         let mut untried = sc.bins.get(MOST_BINS).map_or(0, |b| b.n);
         // (where in the sorted votes the bin of each place tried lies)
         let mut spans: Vec<(u32, u32)> = Vec::new();
+        if opt.trace {
+            eprintln!(
+                "  place [{ra},{rb}) dense={dense} cast={cast:?} bins={strong} top={top} most={most} cells={} budget={} walks={}",
+                sc.cells, sc.budget, sc.walks
+            );
+        }
+        // (development: what became of a bin, with the place its diagonal starts at)
+        let note = |b: &Bin, what: &str| {
+            if opt.trace {
+                let ix = &*self.index;
+                let d = ((b.place & 0xff_ffff) as u64 * BIN as u64).saturating_sub(DIAG0);
+                let d = d.min(ix.total_len() as u64 - 1) as u32;
+                let (rid, pos) = ix.locate(d);
+                eprintln!("    bin o={} {}:{} n={} {what}", b.place >> 24, ix.names()[rid], pos, b.n);
+            }
+        };
+        if opt.trace {
+            for b in sc.bins.iter().skip(MOST_BINS) {
+                note(b, "past");
+            }
+        }
         for bi in 0..sc.bins.len().min(MOST_BINS) {
             let Bin {
                 n,
@@ -1624,8 +1645,10 @@ impl DnaMapper {
                 lo,
                 hi,
             } = sc.bins[bi];
+            let this = sc.bins[bi];
             // (a bin beside a stronger one is the same place)
             if keys.iter().any(|&k| k.abs_diff(key) <= 2) {
+                note(&this, "beside");
                 continue;
             }
             keys.push(key);
@@ -1636,6 +1659,7 @@ impl DnaMapper {
             // seeds, and each of its bins counts)
             if tried.len() >= 2 && n * 20 < cast[o] {
                 untried = untried.max(n);
+                note(&this, "weak");
                 continue;
             }
             let poor = tried
@@ -1665,6 +1689,7 @@ impl DnaMapper {
                 && !contest
             {
                 untried = untried.max(n);
+                note(&this, "count");
                 continue;
             }
             // The seed to extend from: one on the diagonal most of the bin's seeds share (a bin is
@@ -1696,6 +1721,7 @@ impl DnaMapper {
                 .iter()
                 .any(|p| p.o == o && p.qa <= q0 && q0 < p.qb && p.ts <= p0 && p0 < p.te)
             {
+                note(&this, "inside");
                 continue;
             }
             let most_walks = if sc.again {
@@ -1705,6 +1731,7 @@ impl DnaMapper {
             };
             if (sc.cells >= sc.budget || sc.walks >= most_walks) && !tried.is_empty() {
                 untried = untried.max(n);
+                note(&this, "budget");
                 continue;
             }
             sc.walks += 1;
@@ -1717,28 +1744,28 @@ impl DnaMapper {
             let mut p = self.walk(sc, o, range[o], q0, p0, sl, floor, false);
             p.votes = n;
             p.cast = cast[o];
-            tried.push(p);
-            spans.push((lo, hi));
-        }
-        if opt.trace {
-            let ix = &*self.index;
-            eprintln!(
-                "  place [{ra},{rb}) dense={dense} cast={cast:?} bins={strong} top={top} untried={untried}"
-            );
-            for p in &tried {
+            if opt.trace {
+                let ix = &*self.index;
                 let (rid, pos) = ix.locate(p.ts);
+                note(&this, "tried");
                 eprintln!(
-                    "    o={} {}:{} q[{},{}) votes={} edits={} score={}",
+                    "    walk o={} {}:{}-{} q[{},{}) votes={} edits={} score={} more={} floor={} cells={}",
                     p.o,
                     ix.names()[rid],
                     pos,
+                    pos + (p.te - p.ts),
                     p.qa,
                     p.qb,
                     p.votes,
                     p.edits,
-                    p.score
+                    p.score,
+                    p.more,
+                    floor,
+                    sc.cells
                 );
             }
+            tried.push(p);
+            spans.push((lo, hi));
         }
         // The best by score; a piece on the neighbor's diagonal wins when close.
         let lean = |p: &Piece| -> i32 {

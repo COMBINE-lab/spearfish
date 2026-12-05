@@ -71,6 +71,9 @@ fn main() -> anyhow::Result<()> {
     if let Some(v) = env("DNA_EDIT_COST") {
         opt.edit_cost = v as i32
     }
+    if let Some(v) = std::env::var("DNA_TYPICAL").ok().and_then(|v| v.parse::<f32>().ok()) {
+        opt.typical_error = v
+    }
     // DNA_QUAL: the base qualities set the costs, as the command does.
     let with_qual = std::env::var("DNA_QUAL").is_ok();
     let slow: f64 = std::env::var("DNA_SLOW")
