@@ -1591,6 +1591,53 @@ impl DnaMapper {
         })
     }
 
+    /// Every gap as far left as it goes: while the base before it is the gap's last base, the
+    /// gap moves one base left and that base goes to its right (it still matches).
+    fn left_align(&self, sc: &mut DnaScratch, p: &mut Piece) {
+        let ix = &*self.index;
+        let a = &sc.codes[p.o];
+        let (mut q, mut t) = (p.qa, p.ts);
+        let mut x = 0;
+        while x < p.ops.len() {
+            let (len, op) = (p.ops[x] >> 4, p.ops[x] & 15);
+            if (op == I || op == D) && x > 0 && x + 1 < p.ops.len() {
+                let mut moved = 0u32;
+                loop {
+                    let before = p.ops[x - 1];
+                    if before & 15 != M || (before >> 4) <= moved + 1 {
+                        break;
+                    }
+                    let same = if op == D {
+                        ix.base(t - moved - 1) == ix.base(t - moved - 1 + len)
+                    } else {
+                        a[(q - moved - 1) as usize] == a[(q - moved - 1 + len) as usize]
+                    };
+                    if !same {
+                        break;
+                    }
+                    moved += 1;
+                }
+                if moved > 0 {
+                    p.ops[x - 1] -= moved << 4;
+                    if p.ops[x + 1] & 15 == M {
+                        p.ops[x + 1] += moved << 4;
+                    } else {
+                        p.ops.insert(x + 1, moved << 4 | M);
+                    }
+                    q -= moved;
+                    t -= moved;
+                }
+            }
+            if op != D {
+                q += len;
+            }
+            if op != I {
+                t += len;
+            }
+            x += 1;
+        }
+    }
+
     /// Indels as callers expect them. The alignment of fewest edits may write one event as
     /// several gaps with matches by chance between them, and puts a gap in a repeat wherever
     /// the search met it. With `polish` 2, each stretch with an indel and another edit within
@@ -1602,6 +1649,9 @@ impl DnaMapper {
             return;
         }
         const CUT: u32 = 8;
+        // (first, so that gaps of one event that the search left apart, each at the right end
+        // of the same repeat, come together and are aligned again as one)
+        self.left_align(sc, p);
         if self.opt.polish >= 2 && p.ops.iter().any(|c| matches!(c & 15, I | D)) {
             let ops = std::mem::take(&mut p.ops);
             let mut out = std::mem::take(&mut sc.out);
@@ -1706,49 +1756,7 @@ impl DnaMapper {
             sc.out = ops;
             p.ops = out;
         }
-        // Every gap as far left as it goes: while the base before it is the gap's last base,
-        // the gap moves one base left and that base goes to its right (it still matches).
-        let a = &sc.codes[p.o];
-        let (mut q, mut t) = (p.qa, p.ts);
-        let mut x = 0;
-        while x < p.ops.len() {
-            let (len, op) = (p.ops[x] >> 4, p.ops[x] & 15);
-            if (op == I || op == D) && x > 0 && x + 1 < p.ops.len() {
-                let mut moved = 0u32;
-                loop {
-                    let before = p.ops[x - 1];
-                    if before & 15 != M || (before >> 4) <= moved + 1 {
-                        break;
-                    }
-                    let same = if op == D {
-                        ix.base(t - moved - 1) == ix.base(t - moved - 1 + len)
-                    } else {
-                        a[(q - moved - 1) as usize] == a[(q - moved - 1 + len) as usize]
-                    };
-                    if !same {
-                        break;
-                    }
-                    moved += 1;
-                }
-                if moved > 0 {
-                    p.ops[x - 1] -= moved << 4;
-                    if p.ops[x + 1] & 15 == M {
-                        p.ops[x + 1] += moved << 4;
-                    } else {
-                        p.ops.insert(x + 1, moved << 4 | M);
-                    }
-                    q -= moved;
-                    t -= moved;
-                }
-            }
-            if op != D {
-                q += len;
-            }
-            if op != I {
-                t += len;
-            }
-            x += 1;
-        }
+        self.left_align(sc, p);
         p.edits = edits_of(&p.ops);
     }
 
