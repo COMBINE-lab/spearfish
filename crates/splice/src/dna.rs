@@ -676,7 +676,11 @@ impl DnaMapper {
         let packed = true;
         if packed && sc.clean && m.max(n).max(cap) <= crate::wave::LONGEST {
             let read = &sc.packed[o];
-            let (a, at) = if left { (read.backward(q - m, q), t) } else { (read.forward(q, q + m), t) };
+            let (a, at) = if left {
+                (read.backward(q - m, q), t)
+            } else {
+                (read.forward(q, q + m), t)
+            };
             let g = crate::wave::Side {
                 words: ix.packed(),
                 at,

@@ -53,26 +53,35 @@ impl Packed {
         self.words.clear();
         self.words.reserve(codes.len() / 32 + 3);
         self.words.push(0);
-        let mut other = 0u8;
-        let (chunks, rest) = codes.as_chunks::<32>();
-        for c in chunks {
-            let mut w = 0u64;
-            for (k, &b) in c.iter().enumerate() {
-                other |= b;
-                w |= ((b & 3) as u64) << (2 * k);
-            }
-            self.words.push(w);
+        // Eight codes at a time: the two low bits of each byte are brought together in
+        // three steps (pairs of bytes, then fours, then the eight).
+        let mut other = 0u64;
+        let mut eight = |c: &[u8; 8]| {
+            let x = u64::from_le_bytes(*c);
+            other |= x;
+            let t = x & 0x0303_0303_0303_0303;
+            let t = (t | t >> 6) & 0x000F_000F_000F_000F;
+            let t = (t | t >> 12) & 0x0000_00FF_0000_00FF;
+            (t | t >> 24) & 0xFFFF
+        };
+        let (chunks, rest) = codes.as_chunks::<8>();
+        let (words, tail) = chunks.as_chunks::<4>();
+        for w in words {
+            self.words
+                .push(eight(&w[0]) | eight(&w[1]) << 16 | eight(&w[2]) << 32 | eight(&w[3]) << 48);
         }
         let mut w = 0u64;
-        for (k, &b) in rest.iter().enumerate() {
-            other |= b;
-            w |= ((b & 3) as u64) << (2 * k);
+        for (k, c) in tail.iter().enumerate() {
+            w |= eight(c) << (16 * k);
         }
+        let mut last = [0u8; 8];
+        last[..rest.len()].copy_from_slice(rest);
+        w |= eight(&last) << (16 * tail.len());
         // (a word past the end, so that a comparison that starts in the last word reads no
         // further than the vector)
         self.words.push(w);
         self.words.push(0);
-        other < 4
+        other & 0xFCFC_FCFC_FCFC_FCFC == 0
     }
 
     pub fn len(&self) -> usize {
@@ -282,7 +291,11 @@ fn runs<const BACK: bool, const FAST: bool>(cur: &mut [i16], k0: i32, a: &Side, 
         // `pg + e` of the genome's (backward: `pa - e` and `pg - e`), with `pg` moving one
         // base a cell.
         let pa = a.at as isize;
-        let mut pg = if BACK { g.at as isize - k0 as isize } else { g.at as isize + k0 as isize };
+        let mut pg = if BACK {
+            g.at as isize - k0 as isize
+        } else {
+            g.at as isize + k0 as isize
+        };
         for c in cur.iter_mut() {
             let v = *c as isize;
             if v >= 0 {
@@ -388,7 +401,11 @@ mod x86 {
         let (ba, bg) = (a.words.as_ptr().cast::<u8>(), g.words.as_ptr().cast::<u8>());
         // (positions as 32-bit numbers that wrap; the sides are narrow)
         let pa = _mm512_set1_epi32(a.at as u32 as i32);
-        let pg0 = if BACK { (g.at as u32).wrapping_sub(k0 as u32) } else { (g.at as u32).wrapping_add(k0 as u32) };
+        let pg0 = if BACK {
+            (g.at as u32).wrapping_sub(k0 as u32)
+        } else {
+            (g.at as u32).wrapping_add(k0 as u32)
+        };
         let iota = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
         let three = _mm512_set1_epi32(3);
         let mut farv = _mm512_set1_epi32(-1);
@@ -407,7 +424,8 @@ mod x86 {
                 let valid = _mm512_cmpge_epi32_mask(v, _mm512_setzero_si512());
                 if valid != 0 {
                     let xs = _mm512_add_epi32(_mm512_set1_epi32(x0 as i32), iota);
-                    let lim = _mm512_min_epi32(_mm512_set1_epi32(m), _mm512_sub_epi32(_mm512_set1_epi32(top), xs));
+                    let lim =
+                        _mm512_min_epi32(_mm512_set1_epi32(m), _mm512_sub_epi32(_mm512_set1_epi32(top), xs));
                     let l = if BACK {
                         let qa = _mm512_sub_epi32(pa, v);
                         let qg = _mm512_sub_epi32(_mm512_sub_epi32(_mm512_set1_epi32(pg0 as i32), xs), v);
@@ -415,8 +433,17 @@ mod x86 {
                         // position, moved up so that this base is highest)
                         let word = |q: __m512i, base: *const u8| {
                             let e = _mm512_srli_epi32(_mm512_add_epi32(q, three), 2);
-                            let sh = _mm512_slli_epi32(_mm512_and_si512(_mm512_sub_epi32(_mm512_setzero_si512(), q), three), 1);
-                            let w = _mm512_mask_i32gather_epi32(_mm512_setzero_si512(), valid, _mm512_sub_epi32(e, _mm512_set1_epi32(4)), base.cast(), 1);
+                            let sh = _mm512_slli_epi32(
+                                _mm512_and_si512(_mm512_sub_epi32(_mm512_setzero_si512(), q), three),
+                                1,
+                            );
+                            let w = _mm512_mask_i32gather_epi32(
+                                _mm512_setzero_si512(),
+                                valid,
+                                _mm512_sub_epi32(e, _mm512_set1_epi32(4)),
+                                base.cast(),
+                                1,
+                            );
                             _mm512_sllv_epi32(w, sh)
                         };
                         let x = _mm512_xor_si512(word(qa, ba), word(qg, bg));
@@ -427,17 +454,28 @@ mod x86 {
                         let qg = _mm512_add_epi32(_mm512_add_epi32(_mm512_set1_epi32(pg0 as i32), xs), v);
                         let word = |q: __m512i, base: *const u8| {
                             let sh = _mm512_slli_epi32(_mm512_and_si512(q, three), 1);
-                            let w = _mm512_mask_i32gather_epi32(_mm512_setzero_si512(), valid, _mm512_srli_epi32(q, 2), base.cast(), 1);
+                            let w = _mm512_mask_i32gather_epi32(
+                                _mm512_setzero_si512(),
+                                valid,
+                                _mm512_srli_epi32(q, 2),
+                                base.cast(),
+                                1,
+                            );
                             _mm512_srlv_epi32(w, sh)
                         };
                         let x = _mm512_xor_si512(word(qa, ba), word(qg, bg));
                         let x = _mm512_or_si512(x, _mm512_set1_epi32(1 << (2 * FEW)));
                         // (the lowest set bit alone, and its place from the zeros above it)
                         let low = _mm512_and_si512(x, _mm512_sub_epi32(_mm512_setzero_si512(), x));
-                        _mm512_srli_epi32(_mm512_sub_epi32(_mm512_set1_epi32(31), _mm512_lzcnt_epi32(low)), 1)
+                        _mm512_srli_epi32(
+                            _mm512_sub_epi32(_mm512_set1_epi32(31), _mm512_lzcnt_epi32(low)),
+                            1,
+                        )
                     };
                     let e = _mm512_add_epi32(v, l);
-                    let more = valid & _mm512_cmpeq_epi32_mask(l, _mm512_set1_epi32(FEW)) & _mm512_cmplt_epi32_mask(e, lim);
+                    let more = valid
+                        & _mm512_cmpeq_epi32_mask(l, _mm512_set1_epi32(FEW))
+                        & _mm512_cmplt_epi32_mask(e, lim);
                     let mut e = _mm512_min_epi32(e, lim);
                     if more != 0 {
                         let (mut es, mut ls) = ([0i32; 16], [0i32; 16]);
@@ -448,7 +486,11 @@ mod x86 {
                             let k = bits.trailing_zeros() as usize;
                             bits &= bits - 1;
                             let x = (x0 + k) as isize;
-                            let pg = if BACK { g.at as isize - k0 as isize - x } else { g.at as isize + k0 as isize + x };
+                            let pg = if BACK {
+                                g.at as isize - k0 as isize - x
+                            } else {
+                                g.at as isize + k0 as isize + x
+                            };
                             es[k] = carry_on::<BACK>(a, g, pg, es[k] as isize, ls[k] as isize) as i32;
                         }
                         e = _mm512_loadu_si512(es.as_ptr().cast());
@@ -473,7 +515,11 @@ mod x86 {
         let top = g.len as i32 - k0;
         let (ba, bg) = (a.words.as_ptr().cast::<i32>(), g.words.as_ptr().cast::<i32>());
         let pa = _mm256_set1_epi32(a.at as u32 as i32);
-        let pg0 = if BACK { (g.at as u32).wrapping_sub(k0 as u32) } else { (g.at as u32).wrapping_add(k0 as u32) };
+        let pg0 = if BACK {
+            (g.at as u32).wrapping_sub(k0 as u32)
+        } else {
+            (g.at as u32).wrapping_add(k0 as u32)
+        };
         let iota = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
         let zero = _mm256_setzero_si256();
         let three = _mm256_set1_epi32(3);
@@ -493,11 +539,15 @@ mod x86 {
                 let valid = _mm256_cmpgt_epi32(v, _mm256_set1_epi32(-1));
                 if _mm256_movemask_epi8(valid) != 0 {
                     let xs = _mm256_add_epi32(_mm256_set1_epi32(x0 as i32), iota);
-                    let lim = _mm256_min_epi32(_mm256_set1_epi32(m), _mm256_sub_epi32(_mm256_set1_epi32(top), xs));
+                    let lim =
+                        _mm256_min_epi32(_mm256_set1_epi32(m), _mm256_sub_epi32(_mm256_set1_epi32(top), xs));
                     // (the place of a lone bit, or of the highest bit of a number with no two
                     // bits side by side: the exponent of the number as a float)
                     let place = |x: __m256i| {
-                        _mm256_sub_epi32(_mm256_srli_epi32(_mm256_castps_si256(_mm256_cvtepi32_ps(x)), 23), _mm256_set1_epi32(127))
+                        _mm256_sub_epi32(
+                            _mm256_srli_epi32(_mm256_castps_si256(_mm256_cvtepi32_ps(x)), 23),
+                            _mm256_set1_epi32(127),
+                        )
                     };
                     let l = if BACK {
                         let qa = _mm256_sub_epi32(pa, v);
@@ -505,13 +555,22 @@ mod x86 {
                         let word = |q: __m256i, base: *const i32| {
                             let e = _mm256_srli_epi32(_mm256_add_epi32(q, three), 2);
                             let sh = _mm256_slli_epi32(_mm256_and_si256(_mm256_sub_epi32(zero, q), three), 1);
-                            let w = _mm256_mask_i32gather_epi32(zero, base, _mm256_sub_epi32(e, _mm256_set1_epi32(4)), valid, 1);
+                            let w = _mm256_mask_i32gather_epi32(
+                                zero,
+                                base,
+                                _mm256_sub_epi32(e, _mm256_set1_epi32(4)),
+                                valid,
+                                1,
+                            );
                             _mm256_sllv_epi32(w, sh)
                         };
                         let x = _mm256_xor_si256(word(qa, ba), word(qg, bg));
                         // (the 13 bases above a bit that stops the count, as a number of 27
                         // bits; then its highest bit alone)
-                        let y = _mm256_srli_epi32(_mm256_or_si256(x, _mm256_set1_epi32(1 << (31 - 2 * FEW))), 31 - 2 * FEW as i32);
+                        let y = _mm256_srli_epi32(
+                            _mm256_or_si256(x, _mm256_set1_epi32(1 << (31 - 2 * FEW))),
+                            31 - 2 * FEW,
+                        );
                         let y = _mm256_andnot_si256(_mm256_srli_epi32(y, 1), y);
                         _mm256_srli_epi32(_mm256_sub_epi32(_mm256_set1_epi32(2 * FEW), place(y)), 1)
                     } else {
@@ -519,16 +578,26 @@ mod x86 {
                         let qg = _mm256_add_epi32(_mm256_add_epi32(_mm256_set1_epi32(pg0 as i32), xs), v);
                         let word = |q: __m256i, base: *const i32| {
                             let sh = _mm256_slli_epi32(_mm256_and_si256(q, three), 1);
-                            let w = _mm256_mask_i32gather_epi32(zero, base, _mm256_srli_epi32(q, 2), valid, 1);
+                            let w =
+                                _mm256_mask_i32gather_epi32(zero, base, _mm256_srli_epi32(q, 2), valid, 1);
                             _mm256_srlv_epi32(w, sh)
                         };
                         let x = _mm256_xor_si256(word(qa, ba), word(qg, bg));
-                        let x = _mm256_and_si256(_mm256_or_si256(x, _mm256_set1_epi32(1 << (2 * FEW))), _mm256_set1_epi32((2 << (2 * FEW)) - 1));
+                        let x = _mm256_and_si256(
+                            _mm256_or_si256(x, _mm256_set1_epi32(1 << (2 * FEW))),
+                            _mm256_set1_epi32((2 << (2 * FEW)) - 1),
+                        );
                         let low = _mm256_and_si256(x, _mm256_sub_epi32(zero, x));
                         _mm256_srli_epi32(place(low), 1)
                     };
                     let e = _mm256_add_epi32(v, l);
-                    let more = _mm256_and_si256(valid, _mm256_and_si256(_mm256_cmpeq_epi32(l, _mm256_set1_epi32(FEW)), _mm256_cmpgt_epi32(lim, e)));
+                    let more = _mm256_and_si256(
+                        valid,
+                        _mm256_and_si256(
+                            _mm256_cmpeq_epi32(l, _mm256_set1_epi32(FEW)),
+                            _mm256_cmpgt_epi32(lim, e),
+                        ),
+                    );
                     let mut e = _mm256_min_epi32(e, lim);
                     let mut bits = _mm256_movemask_ps(_mm256_castsi256_ps(more)) as u32;
                     if bits != 0 {
@@ -539,7 +608,11 @@ mod x86 {
                             let k = bits.trailing_zeros() as usize;
                             bits &= bits - 1;
                             let x = (x0 + k) as isize;
-                            let pg = if BACK { g.at as isize - k0 as isize - x } else { g.at as isize + k0 as isize + x };
+                            let pg = if BACK {
+                                g.at as isize - k0 as isize - x
+                            } else {
+                                g.at as isize + k0 as isize + x
+                            };
                             es[k] = carry_on::<BACK>(a, g, pg, es[k] as isize, ls[k] as isize) as i32;
                         }
                         e = _mm256_loadu_si256(es.as_ptr().cast());
@@ -581,7 +654,9 @@ impl Wide {
     fn now() -> Wide {
         #[cfg(target_arch = "x86_64")]
         match crate::simd_level() {
-            lcp_core::simd::Level::Avx512 if std::is_x86_feature_detected!("avx512cd") => return Wide::Avx512,
+            lcp_core::simd::Level::Avx512 if std::is_x86_feature_detected!("avx512cd") => {
+                return Wide::Avx512;
+            }
             lcp_core::simd::Level::Avx512 | lcp_core::simd::Level::Avx2 => return Wide::Avx2,
             _ => {}
         }
@@ -634,8 +709,8 @@ fn step_plain(prev: &[i16], cur: &mut [i16], m: i16, top: i16) {
         let p: &[i16; GROUP + 2] = prev[x0..x0 + GROUP + 2].try_into().unwrap();
         let c: &mut [i16; GROUP] = (&mut cur[x0..x0 + GROUP]).try_into().unwrap();
         let top = top.wrapping_sub(x0 as i16);
-        for x in 0..GROUP {
-            c[x] = step_cell(p, x, m, top);
+        for (x, c) in c.iter_mut().enumerate() {
+            *c = step_cell(p, x, m, top);
         }
     };
     let mut x0 = 0;
@@ -796,7 +871,11 @@ fn run<const BACK: bool, const FAST: bool>(
     }
     let both = end == End::Both;
     let kf = n - m;
-    let wide = if FAST && narrow(a) && narrow(g) { Wide::now() } else { Wide::No };
+    let wide = if FAST && narrow(a) && narrow(g) {
+        Wide::now()
+    } else {
+        Wide::No
+    };
     let charge = |sc: &mut Scratch, s: usize, failed: bool| {
         sc.cells = ((s + 1) * (s + 1)) as u64;
         let b = both as usize * 3;
@@ -804,15 +883,17 @@ fn run<const BACK: bool, const FAST: bool>(
         sc.stats[b + 1] += (s * s) as u64;
         sc.stats[b + 2] += failed as u64;
         if !both {
-            let k = 6 + 2 * (if s < 16 {
-                0
-            } else if s < 48 {
-                1
-            } else if s < 96 {
-                2
-            } else {
-                3
-            }) + failed as usize;
+            let k = 6
+                + 2 * (if s < 16 {
+                    0
+                } else if s < 48 {
+                    1
+                } else if s < 96 {
+                    2
+                } else {
+                    3
+                })
+                + failed as usize;
             sc.stats[k] += (s * s) as u64;
         }
     };
@@ -865,7 +946,8 @@ fn run<const BACK: bool, const FAST: bool>(
                 }
             }
             End::Both => {
-                if kf.unsigned_abs() as usize <= s && waves[off(s) + 2 + (kf + s as i32) as usize] as i32 >= m {
+                if kf.unsigned_abs() as usize <= s && waves[off(s) + 2 + (kf + s as i32) as usize] as i32 >= m
+                {
                     fin = (s, kf, m);
                     break;
                 }
@@ -914,7 +996,9 @@ fn run<const BACK: bool, const FAST: bool>(
             #[cfg(target_arch = "x86_64")]
             Wide::Avx512 if cells.len() >= 8 => unsafe { x86::runs_avx512::<BACK>(cells, k0, a, g) },
             #[cfg(target_arch = "x86_64")]
-            Wide::Avx2 | Wide::Avx512 if cells.len() >= 8 => unsafe { x86::runs_avx2::<BACK>(cells, k0, a, g) },
+            Wide::Avx2 | Wide::Avx512 if cells.len() >= 8 => unsafe {
+                x86::runs_avx2::<BACK>(cells, k0, a, g)
+            },
             _ => runs::<BACK, FAST>(cells, k0, a, g),
         };
     }
@@ -1021,7 +1105,7 @@ pub mod dump {
 
     pub fn record(a: &[u8], g: &[u8], end: End, cap: usize) {
         let Some((out, every)) = sink() else { return };
-        if CALLS.fetch_add(1, Relaxed) % every != 0 {
+        if !CALLS.fetch_add(1, Relaxed).is_multiple_of(*every) {
             return;
         }
         let (mode, edit_cost, drop) = match end {
@@ -1194,15 +1278,47 @@ mod tests {
                 words
             };
             let (wa, wg) = (tight(a), tight(g));
-            let side = |w: &'_ [u64], len: usize| Side { words: unsafe { &*(w as *const [u64]) }, at: if back { len } else { 0 }, len };
+            fn side(w: &[u64], back: bool, len: usize) -> Side<'_> {
+                Side {
+                    words: w,
+                    at: if back { len } else { 0 },
+                    len,
+                }
+            }
             let mut ops2 = vec![3 << 4 | M];
-            let r2 = extend(side(&wa, a.len()), side(&wg, g.len()), back, end, cap, sc, &mut ops2);
+            let r2 = extend(
+                side(&wa, back, a.len()),
+                side(&wg, back, g.len()),
+                back,
+                end,
+                cap,
+                sc,
+                &mut ops2,
+            );
             assert_eq!((r2, &ops2), (r, &ops), "tight");
         }
         sc.cells = cells;
         // (an empty side leaves the charge as it was)
         let cells = if a.is_empty() || g.is_empty() { 0 } else { sc.cells };
         (r, ops, cells)
+    }
+
+    #[test]
+    fn packing_keeps_every_base_and_tells_other_symbols() {
+        for n in [0usize, 1, 7, 8, 9, 31, 32, 33, 63, 64, 65, 200] {
+            let codes = pair(n, 0, n as u64 + 3).0;
+            let p = packed(&codes);
+            let s = p.forward(0, n);
+            for (i, &c) in codes.iter().enumerate() {
+                assert_eq!(element::<false>(&s, i), c as usize);
+                assert_eq!(element::<true>(&p.backward(0, n), n - 1 - i), c as usize);
+            }
+            for i in 0..n {
+                let mut other = codes.clone();
+                other[i] = 4;
+                assert!(!Packed::default().set(&other));
+            }
+        }
     }
 
     #[test]
@@ -1250,7 +1366,11 @@ mod tests {
                         let cap = n / edit_cost as usize + 16;
                         let want = old(&a, &g, end, cap);
                         for back in [false, true] {
-                            assert_eq!(new(&a, &g, end, cap, back, &mut sc), want, "free {n} {rate} {rep} {back}");
+                            assert_eq!(
+                                new(&a, &g, end, cap, back, &mut sc),
+                                want,
+                                "free {n} {rate} {rep} {back}"
+                            );
                         }
                     }
                     for cap in [0usize, 3, 10, 30, 115, 300] {
@@ -1278,7 +1398,10 @@ mod tests {
                 let want = old(&a, &g, End::Both, cap);
                 assert_eq!(new(&a, &g, End::Both, cap, seed % 2 == 0, &mut sc), want);
             }
-            let end = End::Free { edit_cost: 6, drop: 100 };
+            let end = End::Free {
+                edit_cost: 6,
+                drop: 100,
+            };
             let want = old(&a, &g, end, a.len() / 6 + 16);
             assert_eq!(new(&a, &g, end, a.len() / 6 + 16, seed % 2 == 1, &mut sc), want);
         }

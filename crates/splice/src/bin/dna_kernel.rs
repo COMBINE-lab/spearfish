@@ -12,15 +12,28 @@ use std::time::Instant;
 
 use spearfish_splice::wave::{self, End, Packed, Scratch, dump::Call};
 
-/// The classes calls are reported in: extensions by their edits, then closures.
+/// The classes calls are reported in: extensions by the waves they took (the edits searched,
+/// which is what the search costs the square of; an extension that is given up returns fewer
+/// edits than it searched), then closures.
 const CLASSES: [&str; 12] = [
-    "free 0", "free 1-3", "free 4-7", "free 8-15", "free 16-31", "free 32-63", "free 64-127", "free 128+",
-    "both <24", "both 24-99", "both 100+", "both failed",
+    "free 0",
+    "free 1-3",
+    "free 4-7",
+    "free 8-15",
+    "free 16-31",
+    "free 32-63",
+    "free 64-127",
+    "free 128+",
+    "both <24",
+    "both 24-99",
+    "both 100+",
+    "both failed",
 ];
 
 struct Outcome {
     class: usize,
     edits: u32,
+    gave_up: bool,
     cells: u64,
     sum: u64,
 }
@@ -31,12 +44,29 @@ fn mix(h: u64, x: u64) -> u64 {
 
 fn outcome(end: End, r: Option<(usize, usize, u32, bool)>, ops: &[u32], cells: u64) -> Outcome {
     let mut sum = 0xCBF2_9CE4_8422_2325u64;
-    let (class, edits) = match (end, r) {
-        (End::Both, None) => (11, 0),
-        (End::Both, Some(r)) => (if r.2 < 24 { 8 } else if r.2 < 100 { 9 } else { 10 }, r.2),
+    // (the waves an alignment took: it is charged the square of one more)
+    let waves = (cells as f64).sqrt().round() as u32 - 1;
+    let (class, edits, gave_up) = match (end, r) {
+        (End::Both, None) => (11, 0, true),
+        (End::Both, Some(r)) => (
+            if r.2 < 24 {
+                8
+            } else if r.2 < 100 {
+                9
+            } else {
+                10
+            },
+            r.2,
+            false,
+        ),
         (End::Free { .. }, r) => {
-            let e = r.unwrap().2;
-            ((32 - e.leading_zeros() as usize).min(8).saturating_sub(1).min(7) + (e > 0) as usize - (e > 1) as usize, e)
+            let r = r.unwrap();
+            let class = match waves {
+                0 => 0,
+                1..=3 => 1,
+                w => (31 - w.leading_zeros() as usize).min(7),
+            };
+            (class, r.2, !r.3)
         }
     };
     if let Some((q, t, e, done)) = r {
@@ -47,7 +77,13 @@ fn outcome(end: End, r: Option<(usize, usize, u32, bool)>, ops: &[u32], cells: u
     for &o in ops {
         sum = mix(sum, o as u64);
     }
-    Outcome { class, edits, cells, sum: mix(sum, cells) }
+    Outcome {
+        class,
+        edits,
+        gave_up,
+        cells,
+        sum: mix(sum, cells),
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -69,7 +105,10 @@ fn main() -> anyhow::Result<()> {
             .iter()
             .map(|c| {
                 let (mut pa, mut pg) = (Packed::default(), Packed::default());
-                anyhow::ensure!(pa.set(&c.a) && pg.set(&c.g), "a call with a symbol other than a base");
+                anyhow::ensure!(
+                    pa.set(&c.a) && pg.set(&c.g),
+                    "a call with a symbol other than a base"
+                );
                 Ok((pa, pg))
             })
             .collect::<anyhow::Result<_>>()?
@@ -116,7 +155,10 @@ fn main() -> anyhow::Result<()> {
         cells as f64 / 1e6
     );
     // Then class by class, each class's calls one after the other.
-    println!("{:<12} {:>9} {:>7} {:>10} {:>11} {:>10} {:>7}", "class", "calls", "% calls", "mean edits", "cells/call", "ns/call", "% time");
+    println!(
+        "{:<12} {:>9} {:>7} {:>9} {:>10} {:>11} {:>10} {:>7}",
+        "class", "calls", "% calls", "% gave up", "mean edits", "cells/call", "ns/call", "% time"
+    );
     let mut rows = Vec::new();
     for (class, name) in CLASSES.iter().enumerate() {
         let ks: Vec<usize> = (0..calls.len()).filter(|&k| outs[k].class == class).collect();
@@ -133,13 +175,15 @@ fn main() -> anyhow::Result<()> {
         }
         let edits: u64 = ks.iter().map(|&k| outs[k].edits as u64).sum();
         let cells: u64 = ks.iter().map(|&k| outs[k].cells).sum();
-        rows.push((name, ks.len(), edits, cells, best));
+        let gave_up = ks.iter().filter(|&&k| outs[k].gave_up).count();
+        rows.push((name, ks.len(), gave_up, edits, cells, best));
     }
-    let all: f64 = rows.iter().map(|r| r.4).sum();
-    for (name, n, edits, cells, t) in rows {
+    let all: f64 = rows.iter().map(|r| r.5).sum();
+    for (name, n, gave_up, edits, cells, t) in rows {
         println!(
-            "{name:<12} {n:>9} {:>7.2} {:>10.1} {:>11.0} {:>10.1} {:>7.1}",
+            "{name:<12} {n:>9} {:>7.2} {:>9.1} {:>10.1} {:>11.0} {:>10.1} {:>7.1}",
             100.0 * n as f64 / calls.len() as f64,
+            100.0 * gave_up as f64 / n as f64,
             edits as f64 / n as f64,
             cells as f64 / n as f64,
             t * 1e9 / n as f64,
