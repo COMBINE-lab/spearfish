@@ -40,3 +40,7 @@ required-features = ["dev-bins"]
 [[bin]]
 name = "genome_probe"
 required-features = ["dev-bins"]
+
+[[bin]]
+name = "dna_probe"
+required-features = ["dev-bins"]
