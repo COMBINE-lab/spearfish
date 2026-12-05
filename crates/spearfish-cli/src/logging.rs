@@ -36,7 +36,9 @@ impl Log for Stderr {
 
 fn emit(color: bool, tag: &str, code: &str, msg: &std::fmt::Arguments) {
     if color {
-        eprintln!("\x1b[{code}m{tag}\x1b[0m: {msg}");
+        // (on a terminal, a message during a run starts by clearing the progress line, which
+        // has no newline of its own)
+        eprintln!("\r\x1b[2K\x1b[{code}m{tag}\x1b[0m: {msg}");
     } else {
         eprintln!("{tag}: {msg}");
     }

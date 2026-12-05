@@ -306,6 +306,16 @@ pub struct DnaScratch {
     abuf: Vec<u8>,
     tmp: Vec<u32>,
     pieces: Vec<Piece>,
+    /// The error rate the base qualities of the read at hand claim (none without qualities).
+    qual_error: Option<f64>,
+}
+
+impl DnaScratch {
+    /// The error rate the base qualities of the last read mapped claim: the mean of
+    /// 10^(-Q/10) over its bases (none for a read without qualities).
+    pub fn quality_error(&self) -> Option<f64> {
+        self.qual_error
+    }
 }
 
 pub struct DnaMapper {
@@ -1355,6 +1365,8 @@ impl DnaMapper {
             }
             None => 0.0,
         };
+        // (every quality gives a positive error, so zero means none)
+        sc.qual_error = (error > 0.0).then_some(error);
         self.tune(sc, error);
         sc.error = error as f32;
         let hits = self.map_once(read, sc);
