@@ -393,6 +393,8 @@ pub struct DnaScratch {
     voters: Vec<(u32, u32)>,
     bins: Vec<Bin>,
     runs: Vec<(u32, u32, u32)>,
+    /// A bit per seed that votes, by its number; all clear between uses.
+    marks: Vec<u64>,
     diags: Vec<u64>,
     /// The costs in force for the read at hand (see `DnaMapper::tune`): what an edit costs
     /// in a score, what it costs while extending, and the edits per base past which a place
@@ -1312,6 +1314,9 @@ impl DnaMapper {
             return None;
         }
         sort_votes(&mut sc.votes, &mut sc.vtmp);
+        if sc.marks.len() < id as usize / 64 + 1 {
+            sc.marks.resize(id as usize / 64 + 1, 0);
+        }
         // Bins with their distinct seeds; the strong ones only. A seed counts for the bin of
         // its diagonal and for the one before it, so the votes of a bin are those of its own
         // diagonals and those of the next bin's: two runs that lie one after the other in the
@@ -1403,8 +1408,24 @@ impl DnaMapper {
                 let (a, b) = (&v[lo as usize..mid as usize], &v[mid as usize..hi as usize]);
                 let both = if a.len() == 1 && b.len() == 1 {
                     n + if vote_id(a[0]) != vote_id(b[0]) { n2 } else { 0 }
-                } else {
+                } else if opt.weighted {
                     voters(a, b, &sc.weight)
+                } else {
+                    // (every seed counts one: each is marked in a row of bits, and the marks
+                    // are counted; seeds vote in the order of their numbers, so the first and
+                    // last votes of the two runs say where in the row the marks are)
+                    let word = |v: u64| (vote_id(v) >> 6) as usize;
+                    for &v in a.iter().chain(b) {
+                        sc.marks[word(v)] |= 1 << (vote_id(v) & 63);
+                    }
+                    let first = word(a[0]).min(word(b[0]));
+                    let last = word(a[a.len() - 1]).max(word(b[b.len() - 1]));
+                    let mut seeds = 0;
+                    for w in &mut sc.marks[first..=last] {
+                        seeds += w.count_ones();
+                        *w = 0;
+                    }
+                    seeds
                 };
                 second = bin(both, k, lo, hi, top);
             }
