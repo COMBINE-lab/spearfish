@@ -319,6 +319,9 @@ pub struct Mapper {
     short_introns: bool,
     /// The settings of the search ([`knobs`], with the options that replace some).
     kn: Knobs,
+    /// Level-3 labels with more occurrences than this are not seeds here (the index may
+    /// hold them for the DNA mode).
+    l3_cap: u32,
     /// What a site costs by its bases, indexed by its kind ([`donor_motif`]).
     prices: Prices,
     /// Print what is tried for each chain and junction (the environment variable `GMAP_DEBUG`,
@@ -1836,6 +1839,7 @@ impl Mapper {
             opt.noncanonical_cost.min(TOP),
         );
         Mapper {
+            l3_cap: index.max_occ().0,
             short_introns,
             kn,
             prices,
@@ -2077,6 +2081,9 @@ impl Mapper {
         }
         for s in sc.l3.iter_mut().flatten() {
             s.occ = ix.occ_range(s.label, false);
+            if s.occ.1 - s.occ.0 > self.l3_cap {
+                s.occ = (0, 0);
+            }
         }
         sc.pair_seeds[0].clear();
         sc.pair_seeds[1].clear();

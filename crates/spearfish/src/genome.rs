@@ -62,6 +62,11 @@ pub struct GenomeIndexOptions {
     /// table.
     #[builder(default = 1000)]
     pub max_occ: u32,
+    /// Seeds with up to this many occurrences are stored all the same, for the DNA mode
+    /// ([`crate::dna`]), which places reads from repeats by them; the spliced mode does not
+    /// use those over `max_occ`.
+    #[builder(default = 5000)]
+    pub dna_max_occ: u32,
     /// Seed the homopolymer-compressed genome: longer, sparser seeds in a smaller index. Off
     /// by default: seeds of the sequence as it is find more loci and more exons, in less time.
     #[builder(default)]
@@ -179,6 +184,7 @@ impl GenomeIndex {
     pub fn build_from_reader(fasta: impl BufRead, opts: &GenomeIndexOptions) -> Result<Self> {
         let o = BuildOptions {
             max_occ: opts.max_occ,
+            dna_max_occ: opts.dna_max_occ,
             hpc: opts.hpc,
         };
         Ok(Self::wrap(splice::index::GenomeIndex::build_from_reader(
@@ -202,6 +208,7 @@ impl GenomeIndex {
         };
         let o = BuildOptions {
             max_occ: opts.max_occ,
+            dna_max_occ: opts.dna_max_occ,
             hpc: opts.hpc,
         };
         // The index is written table by table as it is built, which takes much less memory
@@ -254,6 +261,7 @@ impl GenomeIndex {
         }
         h.update(input.xxh3.as_bytes());
         h.update(&opts.max_occ.to_le_bytes());
+        h.update(&opts.dna_max_occ.to_le_bytes());
         h.update(&[opts.hpc as u8]);
         GenomeManifest {
             kind: "spearfish-genome-index".into(),

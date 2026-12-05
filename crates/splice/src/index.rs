@@ -36,8 +36,12 @@ pub const L2_SPEC: &str = "lcp:K=2";
 
 #[derive(Clone, Debug)]
 pub struct BuildOptions {
-    /// Level-3 labels with more occurrences than this are not indexed.
+    /// Level-3 labels with more occurrences than this are not seeds of the spliced mode, and
+    /// pairs of level-2 cores with more are not indexed.
     pub max_occ: u32,
+    /// Level-3 labels with up to this many occurrences are stored all the same, for the DNA
+    /// mode, which places reads from repeats by them (at least `max_occ`).
+    pub dna_max_occ: u32,
     /// Seed the homopolymer-compressed sequence (longer, sparser cores that survive
     /// homopolymer-length errors) or the sequence as it is (shorter, denser cores; the default:
     /// on simulated and real reads it finds more loci and exons in less time, for a larger
@@ -49,6 +53,7 @@ impl Default for BuildOptions {
     fn default() -> Self {
         BuildOptions {
             max_occ: 1000,
+            dna_max_occ: 5000,
             hpc: false,
         }
     }
@@ -473,7 +478,8 @@ fn build_into(
         |buf| l3.extend_from_slice(buf),
     );
     l3.par_sort_unstable();
-    let (dir_bits, dropped) = put_table(sink, "g3", l3, opt.max_occ)?;
+    let stored = opt.max_occ.max(opt.dna_max_occ);
+    let (dir_bits, dropped) = put_table(sink, "g3", l3, stored)?;
 
     // Level 2 in genome order: positions and 16-bit ids. Ids are ranks when the labels fit
     // 16 bits (they do for small genomes); otherwise a 16-bit fold of the label, whose
@@ -583,6 +589,7 @@ fn build_into(
         opt.hpc as u64,
         ranked as u64,
         p_bits as u64,
+        stored as u64,
     ];
     sink.put("g_meta", meta)?;
     sink.put("g_names", name_bytes)?;
@@ -778,11 +785,18 @@ impl GenomeIndex {
         self.store.get::<u8>("g_manifest").ok()
     }
 
-    /// Level-3 labels with more occurrences than this were left out of the index, and how
-    /// many labels that was.
+    /// Level-3 labels with more occurrences than this are not seeds of the spliced mode, and
+    /// how many labels the index leaves out altogether (those over [`Self::stored_occ`]).
     pub fn max_occ(&self) -> (u32, u64) {
         let meta: &[u64] = self.store.get("g_meta").expect("checked when opened");
         (meta[1] as u32, meta[2])
+    }
+
+    /// Level-3 labels with up to this many occurrences are in the index (an index written
+    /// before the DNA mode holds those up to [`Self::max_occ`]).
+    pub fn stored_occ(&self) -> u32 {
+        let meta: &[u64] = self.store.get("g_meta").expect("checked when opened");
+        meta.get(6).map_or(meta[1], |&v| v) as u32
     }
 
     /// Sequence names, in file order.
@@ -1187,7 +1201,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("spearfish-gidx-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for hpc in [false, true] {
-            let opt = BuildOptions { max_occ: 1000, hpc };
+            let opt = BuildOptions {
+                max_occ: 1000,
+                hpc,
+                ..Default::default()
+            };
             let mem = GenomeIndex::build_from_reader(text.as_bytes(), &opt).unwrap();
             let path = dir.join("g.gidx");
             let (file, bytes) = GenomeIndex::build_to_file(text.as_bytes(), &opt, &path, |names, _| {
@@ -1221,6 +1239,7 @@ mod tests {
         let opt = BuildOptions {
             max_occ: 1000,
             hpc: false,
+            ..Default::default()
         };
         let ix = GenomeIndex::build_from_reader(text.as_bytes(), &opt).unwrap();
         let total = ix.total_len();

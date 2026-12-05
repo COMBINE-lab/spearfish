@@ -22,6 +22,12 @@ fn main() -> anyhow::Result<()> {
     if let Some(v) = env("DNA_DROP_COST") {
         opt.drop_cost = v as i32
     }
+    if let Some(v) = env("DNA_DENSE_CANDIDATES") {
+        opt.dense_candidates = v as usize
+    }
+    if let Some(v) = env("DNA_OCC_CAP") {
+        opt.occ_cap = v as u32
+    }
     if let Some(v) = env("DNA_TILES") {
         opt.tiles = v as usize
     }
@@ -47,10 +53,31 @@ fn main() -> anyhow::Result<()> {
         opt.edit_cost = v as i32
     }
     let ix = Arc::new(GenomeIndex::open(std::path::Path::new(&a[1]))?);
-    let mapper = DnaMapper::new(ix.clone(), opt);
     rayon::ThreadPoolBuilder::new()
         .num_threads(a[3].parse()?)
         .build_global()?;
+    let mut mapper = DnaMapper::new(ix.clone(), opt);
+    // DNA_EXTRA=<level>:<genome.fa>: cores of a higher level vote beside the index's.
+    if let Ok(v) = std::env::var("DNA_EXTRA") {
+        let (level, fa) = v.split_once(':').unwrap();
+        let mut seq = Vec::with_capacity(ix.total_len() as usize);
+        for line in BufReader::with_capacity(1 << 24, std::fs::File::open(fa)?).lines() {
+            let line = line?;
+            if !line.starts_with('>') {
+                seq.extend(line.bytes().map(|b| b.to_ascii_uppercase()));
+            }
+        }
+        anyhow::ensure!(
+            seq.len() == ix.total_len() as usize,
+            "the FASTA is not the index's genome"
+        );
+        let t = std::time::Instant::now();
+        mapper.extra = Some(Arc::new(spearfish_splice::dna::ExtraTable::build(
+            &seq,
+            level.parse()?,
+        )));
+        eprintln!("extra table in {:.0} s", t.elapsed().as_secs_f64());
+    }
     let mut lines = BufReader::with_capacity(1 << 24, std::fs::File::open(&a[2])?).lines();
     let stdout = std::io::stdout();
     let t0 = std::time::Instant::now();

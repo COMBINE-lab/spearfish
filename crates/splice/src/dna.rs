@@ -49,8 +49,10 @@ pub struct DnaOptions {
     pub per_tile: usize,
     /// Seeds with more occurrences than this do not vote.
     pub occ_cap: u32,
-    /// Bins tried per placement, the strongest first.
+    /// Bins tried per placement, the strongest first; and when all of a stretch's cores
+    /// vote (it was not placed surely from a sample of them).
     pub candidates: usize,
+    pub dense_candidates: usize,
     /// The longest insertion or deletion one record holds; pieces further apart are separate
     /// records.
     pub max_gap: u32,
@@ -82,8 +84,9 @@ impl Default for DnaOptions {
             window: 256,
             rare: 64,
             per_tile: 2,
-            occ_cap: 4095,
+            occ_cap: 5000,
             candidates: 4,
+            dense_candidates: 8,
             max_gap: 20_000,
             min_rest: 100,
             edit_cost: 4,
@@ -118,6 +121,12 @@ pub struct DnaHit {
     pub supplementary: bool,
     /// Seeds that voted for the place.
     pub votes: u32,
+    /// What the mapping quality is made from: the best score of another place tried for the
+    /// same stretch (0: none), the seeds that voted in this orientation, and the votes of the
+    /// strongest place that was not tried.
+    pub rival: i32,
+    pub cast: u32,
+    pub untried: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -125,6 +134,64 @@ struct Seed {
     q: u32,
     len: u16,
     occ: (u32, u32),
+    /// From the extra table of longer cores, not the index.
+    extra: bool,
+}
+
+/// Cores of a higher level with their places, beside the index (an experiment: whether longer
+/// seeds place reads from repeats that the index's cores do not).
+pub struct ExtraTable {
+    seeder: BaseSeeder,
+    labels: Vec<u64>,
+    pos: Vec<u32>,
+}
+
+impl ExtraTable {
+    /// The cores of `level` of every sequence of `ix`, on its concatenated axis. `genome` is
+    /// that axis as letters (other symbols split it).
+    pub fn build(genome: &[u8], level: u8) -> Self {
+        use rayon::prelude::*;
+        let seeder = BaseSeeder::new(&format!("lcp:K={level}"), false).unwrap();
+        let mut segs = Vec::new();
+        let mut i = 0;
+        while i < genome.len() {
+            if !matches!(genome[i], b'A' | b'C' | b'G' | b'T') {
+                i += 1;
+                continue;
+            }
+            let s = i;
+            while i < genome.len() && matches!(genome[i], b'A' | b'C' | b'G' | b'T') {
+                i += 1;
+            }
+            let mut a = s;
+            while a < i {
+                let b = (a + (8 << 20)).min(i);
+                segs.push((a, b));
+                a = b;
+            }
+        }
+        let mut all: Vec<(u64, u32)> = segs
+            .par_iter()
+            .flat_map_iter(|&(a, b)| {
+                seeder
+                    .seed_parsed(&genome[a..b])
+                    .into_iter()
+                    .map(move |s| (s.label, a as u32 + s.start))
+            })
+            .collect();
+        all.par_sort_unstable();
+        ExtraTable {
+            seeder,
+            labels: all.iter().map(|x| x.0).collect(),
+            pos: all.iter().map(|x| x.1).collect(),
+        }
+    }
+
+    fn range(&self, label: u64) -> (u32, u32) {
+        let lo = self.labels.partition_point(|&x| x < label);
+        let hi = lo + self.labels[lo..].partition_point(|&x| x == label);
+        (lo as u32, hi as u32)
+    }
 }
 
 /// A piece of the read aligned in orientation `o` (0: as sequenced, 1: reverse complement),
@@ -148,6 +215,10 @@ struct Piece {
     untried: u32,
 }
 
+/// A seed match to extend from past a stop: (distance class, occurrences), then (read
+/// position, genome position, length).
+type Anchor = ((u32, u32), (u32, u32, u32));
+
 /// A stretch of the read still to place (as sequenced), with the orientation and diagonal of
 /// the piece beside it.
 type Todo = ((u32, u32), Option<(usize, i64)>);
@@ -159,6 +230,7 @@ pub struct DnaScratch {
     ascii: [Vec<u8>; 2],
     seeds: Vec<Seed>,
     parsed: Vec<seeds::Seed>,
+    parsed4: Vec<seeds::Seed>,
     ptmp: Vec<(u64, u32, u32)>,
     votes: Vec<(u64, u32, u32, u32, u32)>,
     bins: Vec<(u32, usize, usize)>,
@@ -175,6 +247,8 @@ pub struct DnaMapper {
     pub index: Arc<GenomeIndex>,
     pub opt: DnaOptions,
     seeder: BaseSeeder,
+    /// Longer cores that vote beside the index's (an experiment).
+    pub extra: Option<Arc<ExtraTable>>,
 }
 
 fn push(ops: &mut Vec<u32>, len: u32, op: u32) {
@@ -413,6 +487,14 @@ fn edits_of(ops: &[u32]) -> u32 {
     ops.iter().filter(|c| *c & 15 != M).map(|c| c >> 4).sum()
 }
 
+/// What a gap of `l` bases costs in a score, in edits: its length up to 30, and beyond that
+/// ten more for each doubling. A long insertion or deletion is one event, so it must not
+/// cost its length; but a line through a repeat that needs many of them must lose to one
+/// that needs none.
+fn gap_cost(l: u32) -> u32 {
+    if l <= 30 { l } else { 30 + 10 * (l / 30).ilog2() }
+}
+
 /// Read and genome bases an operation list covers.
 fn spans(ops: &[u32]) -> (u32, u32) {
     let (mut q, mut t) = (0, 0);
@@ -441,6 +523,7 @@ impl DnaMapper {
             index,
             opt,
             seeder: BaseSeeder::new(L3_SPEC, false).unwrap(),
+            extra: None,
         }
     }
 
@@ -476,6 +559,7 @@ impl DnaMapper {
         };
         let per = opt.per_tile.clamp(1, 4);
         let mut whole = false;
+        let mut whole4 = false;
         for t in 0..tiles {
             let (a, b) = (
                 ia as usize + span * t / tiles,
@@ -497,6 +581,7 @@ impl DnaMapper {
                         q: wa as u32 + s.start,
                         len: (s.end - s.start).min(u16::MAX as u32) as u16,
                         occ: ix.occ_range(s.label, false),
+                        extra: false,
                     });
                 }
             } else {
@@ -516,6 +601,47 @@ impl DnaMapper {
                         q: ia + s.start,
                         len: (s.end - s.start).min(u16::MAX as u32) as u16,
                         occ: ix.occ_range(s.label, false),
+                        extra: false,
+                    });
+                }
+            }
+            if let Some(x) = &self.extra {
+                let base = if sparse {
+                    let mid = (a + b) / 2;
+                    let (wa, wb) = (
+                        mid.saturating_sub(opt.window / 2).max(a),
+                        (mid + opt.window / 2).min(b),
+                    );
+                    sc.parsed4.clear();
+                    x.seeder
+                        .seed_parsed_into(&sc.ascii[o][wa..wb], &mut sc.parsed4, &mut sc.ptmp);
+                    wa as u32
+                } else {
+                    if !whole4 {
+                        whole4 = true;
+                        sc.parsed4.clear();
+                        x.seeder.seed_parsed_into(
+                            &sc.ascii[o][ia as usize..ib as usize],
+                            &mut sc.parsed4,
+                            &mut sc.ptmp,
+                        );
+                    }
+                    ia
+                };
+                let (lo, hi) = if sparse {
+                    (0, sc.parsed4.len())
+                } else {
+                    (
+                        sc.parsed4.partition_point(|s| ((ia + s.start) as usize) < a),
+                        sc.parsed4.partition_point(|s| ((ia + s.start) as usize) < b),
+                    )
+                };
+                for s in &sc.parsed4[lo..hi] {
+                    sc.seeds.push(Seed {
+                        q: base + s.start,
+                        len: (s.end - s.start).min(u16::MAX as u32) as u16,
+                        occ: x.range(s.label),
+                        extra: true,
                     });
                 }
             }
@@ -546,7 +672,10 @@ impl DnaMapper {
                     1
                 });
                 cast += sc.weight[*id as usize] as u32;
-                let (pos, _) = ix.occ(s.occ, false);
+                let pos = match &self.extra {
+                    Some(x) if s.extra => &x.pos[s.occ.0 as usize..s.occ.1 as usize],
+                    _ => ix.occ(s.occ, false).0,
+                };
                 for &p in pos {
                     let b = (p as i64 - s.q as i64 + (1i64 << 33)).div_euclid(BIN) as u64;
                     let key = (o as u64) << 40 | b;
@@ -705,12 +834,13 @@ impl DnaMapper {
                 &mut sc.parsed,
                 &mut sc.ptmp,
             );
-            // (the rarest core with an occurrence near the diagonal)
-            let mut best: Option<(u32, (u32, u32, u32))> = None;
+            // (the core with an occurrence nearest the diagonal, in steps of a doubling of the
+            // distance from 64 bases on; among those the rarest)
+            let mut best: Option<Anchor> = None;
             for s in &sc.parsed {
                 let r = ix.occ_range(s.label, false);
                 let n = r.1 - r.0;
-                if n == 0 || n > opt.occ_cap || best.is_some_and(|b| b.0 <= n) {
+                if n == 0 || n > opt.occ_cap {
                     continue;
                 }
                 let q = wa + s.start;
@@ -722,7 +852,10 @@ impl DnaMapper {
                     .take_while(|&&p| p as i64 <= want + opt.max_gap as i64)
                     .min_by_key(|&&p| (p as i64 - want).abs())
                 {
-                    best = Some((n, (q, p, s.end - s.start)));
+                    let far = ((p as i64 - want).unsigned_abs() / 64 + 1).ilog2();
+                    if best.is_none_or(|b| (far, n) < b.0) {
+                        best = Some(((far, n), (q, p, s.end - s.start)));
+                    }
                 }
             }
             if let Some((_, a)) = best {
@@ -856,7 +989,11 @@ impl DnaMapper {
         sc.bins.sort_unstable_by_key(|b| (std::cmp::Reverse(b.0), b.1));
         let mut tried: Vec<Piece> = Vec::new();
         let mut keys: Vec<u64> = Vec::new();
-        let most = if dense { 2 * opt.candidates } else { opt.candidates };
+        let most = if dense {
+            opt.dense_candidates
+        } else {
+            opt.candidates
+        };
         let mut untried = 0u32;
         for bi in 0..sc.bins.len().min(64) {
             let (n, at, cnt) = sc.bins[bi];
@@ -869,12 +1006,32 @@ impl DnaMapper {
                 continue;
             }
             keys.push(key);
-            let (_, _, q0, p0, sl) = sc.votes[at + cnt / 2];
+            // The seed to extend from: one on the diagonal most of the bin's seeds share (a bin is
+            // wide enough to hold several lines of a tandem repeat, a unit apart).
+            let (_, _, q0, p0, sl) = {
+                let e = &sc.votes[at..at + cnt];
+                let mut d: Vec<(i64, usize)> = e
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| (v.3 as i64 - v.2 as i64, i))
+                    .collect();
+                d.sort_unstable();
+                let (mut best, mut lo) = ((0usize, 0usize), 0usize);
+                for hi in 0..d.len() {
+                    while d[hi].0 - d[lo].0 > 16 {
+                        lo += 1;
+                    }
+                    if hi + 1 - lo > best.0 {
+                        best = (hi + 1 - lo, (lo + hi) / 2);
+                    }
+                }
+                e[d[best.1].1]
+            };
             let o = (key >> 40) as usize;
             let poor = tried
                 .iter()
                 .all(|p: &Piece| p.edits * opt.poor > p.qb - p.qa || (p.qb - p.qa) * 2 < rb - ra);
-            if tried.len() >= most && !(poor && tried.len() < 4 * opt.candidates) {
+            if tried.len() >= most && !(poor && tried.len() < 2 * opt.dense_candidates) {
                 untried = untried.max(n);
                 continue;
             }
@@ -1076,7 +1233,7 @@ impl DnaMapper {
             te: y.te,
             ops,
             edits,
-            score: x.score + y.score - trimmed - opt.edit_cost * (gq.min(30) + gt.min(30)) as i32,
+            score: x.score + y.score - trimmed - opt.edit_cost * (gap_cost(gq) + gap_cost(gt)) as i32,
             votes: x.votes.max(y.votes),
             rival: if x.score >= y.score { x.rival } else { y.rival },
             cast: x.cast.max(y.cast),
@@ -1115,7 +1272,7 @@ impl DnaMapper {
                 .ops
                 .iter()
                 .filter(|c| matches!(*c & 15, I | D))
-                .map(|c| (c >> 4).min(30))
+                .map(|c| gap_cost(c >> 4))
                 .sum();
             let (qspan, _) = spans(&p.ops);
             let score = qspan as i32 - opt.edit_cost * (mism + gaps) as i32;
@@ -1135,29 +1292,71 @@ impl DnaMapper {
                 ops: p.ops,
                 edits,
                 score,
-                mapq: quality(score, p.rival, p.votes, p.untried),
+                mapq: 0,
                 supplementary: true,
                 votes: p.votes,
+                rival: p.rival,
+                cast: p.cast,
+                untried: p.untried,
             });
         }
         hits.sort_by_key(|h| std::cmp::Reverse(h.score));
         hits[0].supplementary = false;
+        for h in hits.iter_mut() {
+            h.mapq = quality(h, len);
+        }
         hits
     }
 }
 
-/// A first mapping quality, to be replaced by a fitted one: from the lead of the score over
-/// the best other place tried (the form of minimap2's), less for a place few seeds voted for.
-fn quality(score: i32, rival: i32, votes: u32, untried: u32) -> u8 {
-    if score <= 0 {
+/// The mapping quality of a record: minus ten times the logarithm of the chance that the place
+/// is wrong, as a logistic model estimates it. The model was fitted on simulated HiFi and ONT
+/// reads of two human assemblies, half of them held out; from 45 up, where no read of the
+/// held-out half was wrong, the quality is written as 60, and estimates under 30 are
+/// compressed.
+///
+/// What it weighs: whether another place was tried for the same stretch of the read, and
+/// if so how sure the lead in edits is (the difference over its standard error, were edits
+/// to fall at random) and how large in proportion; the votes of places that were not tried;
+/// the edits per aligned base; the share of the read (of a primary record) that is aligned;
+/// and the seeds that voted.
+fn quality(h: &DnaHit, qlen: u32) -> u8 {
+    const W: [f64; 8] = [-3.1697, 9.7365, -6.5407, 0.627, 1.5404, 1.7674, -8.5303, 0.6093];
+    if h.score <= 0 {
         return 0;
     }
-    // (a bin with votes that was not extended from counts as a place as good as this one in
-    // proportion to its votes)
-    let x = (rival.max(0) as f64 / score as f64).max(untried as f64 / votes.max(1) as f64);
-    let lead = 1.0 - x.min(1.0);
-    let q = 40.0 * lead * (votes as f64 / 64.0).min(1.0) * (score as f64).ln();
-    q.clamp(0.0, 60.0) as u8
+    let (score, rival) = (h.score as f64, h.rival.clamp(0, h.score) as f64);
+    let has = (h.rival > 0) as u8 as f64;
+    let lead = (score - rival) / 4.0;
+    let z = lead / (2.0 * h.edits as f64 + lead + 1.0).sqrt();
+    let aligned = (h.qe - h.qs).max(1) as f64;
+    let share = if h.supplementary {
+        1.0
+    } else {
+        aligned / qlen.max(1) as f64
+    };
+    let x = W[0]
+        + W[1] * has
+        + W[2] * has * z.min(8.0) / 8.0
+        + W[3] * has * (1.0 - rival / score).min(0.3) / 0.3
+        + W[4] * (h.untried as f64 / h.votes.max(1) as f64).min(1.0)
+        + W[5] * (h.edits as f64 / aligned).min(0.2) * 10.0
+        + W[6] * share
+        + W[7] * (h.votes.min(20) as f64) / 20.0;
+    let wrong = 1.0 / (1.0 + (-x).exp());
+    let q = -10.0 * wrong.max(1e-7).log10();
+    // Written as other mappers' users expect it: a filter at 10 should keep few wrong reads, so
+    // the estimates under 30 are compressed (20 is written as 10; 30 and above as they are).
+    let q = q.max(0.0);
+    (if q >= 45.0 {
+        60.0
+    } else if q >= 30.0 {
+        q
+    } else if q >= 20.0 {
+        10.0 + (q - 20.0) * 2.0
+    } else {
+        q / 2.0
+    }) as u8
 }
 
 /// The operations with matches and mismatches as one `M` run.
@@ -1210,7 +1409,7 @@ pub fn paf_line(ix: &GenomeIndex, name: &str, qlen: u32, h: &DnaHit, out: &mut V
     debug_assert!(qspan == h.qe - h.qs && tspan == h.te - h.ts);
     let _ = write!(
         out,
-        "{name}\t{qlen}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\ttp:A:P\tNM:i:{}\tAS:i:{}\tnv:i:{}\tcg:Z:",
+        "{name}\t{qlen}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\ttp:A:P\tNM:i:{}\tAS:i:{}\tnv:i:{}\trv:i:{}\tnc:i:{}\tnu:i:{}\tcg:Z:",
         h.qs,
         h.qe,
         if h.reverse { '-' } else { '+' },
@@ -1224,6 +1423,9 @@ pub fn paf_line(ix: &GenomeIndex, name: &str, qlen: u32, h: &DnaHit, out: &mut V
         h.edits,
         h.score,
         h.votes,
+        h.rival,
+        h.cast,
+        h.untried,
     );
     for (l, op) in merged(&h.ops) {
         let _ = write!(out, "{l}{}", b"MID"[op as usize] as char);
