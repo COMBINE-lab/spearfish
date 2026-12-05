@@ -65,6 +65,10 @@ pub struct DnaOptions {
     /// What an edit costs while extending: an extension gives up in sequence that differs by
     /// more than one base in this many.
     pub drop_cost: i32,
+    /// Bins with at least four fifths of the votes of the strongest are tried up to this many
+    /// (0: no more than other bins; trying 48 placed a few more reads of tandem arrays for a
+    /// sixth more time).
+    pub twins: usize,
     /// Records per read, at most.
     pub max_records: usize,
     /// Print what each placement tried (development).
@@ -92,6 +96,7 @@ impl Default for DnaOptions {
             edit_cost: 4,
             drop: 100,
             drop_cost: 8,
+            twins: 0,
             max_records: 16,
             trace: false,
             weighted: false,
@@ -127,6 +132,8 @@ pub struct DnaHit {
     pub rival: i32,
     pub cast: u32,
     pub untried: u32,
+    /// Other places tried whose score came within a twentieth of this one's.
+    pub close: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -213,6 +220,11 @@ struct Piece {
     /// extension was made from.
     cast: u32,
     untried: u32,
+    /// Other places tried whose score came within a twentieth of this one's.
+    close: u32,
+    /// What the same line is worth past a stretch that read and genome both skip (kept apart
+    /// from the piece; see `walk`).
+    more: i32,
 }
 
 /// A seed match to extend from past a stop: (distance class, occurrences), then (read
@@ -796,6 +808,8 @@ impl DnaMapper {
             rival: 0,
             cast: 0,
             untried: 0,
+            close: 0,
+            more: 0,
         }
     }
 
@@ -879,6 +893,7 @@ impl DnaMapper {
         p0: u32,
         len: u32,
         floor: i32,
+        nested: bool,
     ) -> Piece {
         let mut p = self.walk1(sc, o, (ia, ib), q0, p0, len, floor);
         if (ib - ia) as i32 - self.opt.edit_cost * p.edits as i32 <= floor {
@@ -892,18 +907,21 @@ impl DnaMapper {
             else {
                 break;
             };
-            let y = self.walk1(
-                sc,
-                o,
-                (p.qb.saturating_sub(256).max(p.qa + 1).min(q1), ib),
-                q1,
-                p1,
-                l1,
-                i32::MIN,
-            );
-            // (read and genome both skip a stretch: what the read has there may lie elsewhere or
-            // on the other strand, so it is left to be placed on its own)
+            let ry = (p.qb.saturating_sub(256).max(p.qa + 1).min(q1), ib);
+            let y = self.walk1(sc, o, ry, q1, p1, l1, i32::MIN);
+            // Read and genome both skip a stretch: what the read has there may lie elsewhere or on
+            // the other strand, so the two sides stay apart and the stretch is placed on its
+            // own. What the line is worth beyond the stretch still counts for this place when
+            // places are compared.
             if y.qa >= p.qb + 100 && y.ts >= p.te + 100 {
+                let pen = self.opt.edit_cost * (gap_cost(y.qa - p.qb) + gap_cost(y.ts - p.te)) as i32;
+                let beyond = if nested {
+                    y.score
+                } else {
+                    let c = self.walk(sc, o, (y.qa, ib), q1, p1, l1, i32::MIN, true);
+                    c.score + c.more
+                };
+                p.more += (beyond - pen).max(0);
                 break;
             }
             match self.join(sc, &p, &y) {
@@ -919,16 +937,17 @@ impl DnaMapper {
             else {
                 break;
             };
-            let x = self.walk1(
-                sc,
-                o,
-                (ia, (p.qa + 256).min(p.qb - 1).max(q1 + l1)),
-                q1,
-                p1,
-                l1,
-                i32::MIN,
-            );
+            let rx = (ia, (p.qa + 256).min(p.qb - 1).max(q1 + l1));
+            let x = self.walk1(sc, o, rx, q1, p1, l1, i32::MIN);
             if p.qa >= x.qb + 100 && p.ts >= x.te + 100 {
+                let pen = self.opt.edit_cost * (gap_cost(p.qa - x.qb) + gap_cost(p.ts - x.te)) as i32;
+                let beyond = if nested {
+                    x.score
+                } else {
+                    let c = self.walk(sc, o, (ia, x.qb), q1, p1, l1, i32::MIN, true);
+                    c.score + c.more
+                };
+                p.more += (beyond - pen).max(0);
                 break;
             }
             match self.join(sc, &x, &p) {
@@ -967,6 +986,8 @@ impl DnaMapper {
         // Bins with their distinct seeds: (votes, first entry, entries); the strong ones only.
         sc.bins.clear();
         let mut top = 0;
+        // The two strongest bins of each orientation: (votes, first entry, entries).
+        let mut lead = [[(0u32, 0usize, 0usize); 2]; 2];
         let mut i = 0;
         while i < sc.votes.len() {
             let mut j = i;
@@ -983,6 +1004,13 @@ impl DnaMapper {
                 top = top.max(n);
                 sc.bins.push((n, i, j - i));
             }
+            let l = &mut lead[(sc.votes[i].0 >> 40) as usize];
+            if n > l[0].0 {
+                l[1] = l[0];
+                l[0] = (n, i, j - i);
+            } else if n > l[1].0 {
+                l[1] = (n, i, j - i);
+            }
             i = j;
         }
         sc.bins.retain(|b| b.0 * 8 >= top);
@@ -994,8 +1022,20 @@ impl DnaMapper {
         } else {
             opt.candidates
         };
+        // When every core voted, the two strongest bins of the weaker strand are tried among the
+        // first, weak as they may be beside the other strand's: where one strand's seeds are
+        // mostly too frequent to vote, as in some satellites, the place is among them.
+        if dense && most >= 4 {
+            let weak = (lead[1][0].0 < lead[0][0].0) as usize;
+            for (k, &b) in lead[weak].iter().enumerate() {
+                if b.0 >= 3 && !sc.bins.iter().take(most).any(|x| x.1 == b.1) {
+                    sc.bins.retain(|x| x.1 != b.1);
+                    sc.bins.insert((most - 2 + k).min(sc.bins.len()), b);
+                }
+            }
+        }
         let mut untried = 0u32;
-        for bi in 0..sc.bins.len().min(64) {
+        for bi in 0..sc.bins.len().min(128) {
             let (n, at, cnt) = sc.bins[bi];
             let key = sc.votes[at].0;
             // (a bin beside a stronger one is the same place)
@@ -1031,7 +1071,11 @@ impl DnaMapper {
             let poor = tried
                 .iter()
                 .all(|p: &Piece| p.edits * opt.poor > p.qb - p.qa || (p.qb - p.qa) * 2 < rb - ra);
-            if tried.len() >= most && !(poor && tried.len() < 2 * opt.dense_candidates) {
+            // (a bin with nearly the votes of the strongest is a copy as likely as it: copies are
+            // tried while they last, since one that matches costs little and one that does not is
+            // given up early)
+            let twin = n * 5 >= top * 4 && tried.len() < opt.twins;
+            if tried.len() >= most && !(poor && tried.len() < 2 * opt.dense_candidates) && !twin {
                 untried = untried.max(n);
                 continue;
             }
@@ -1045,10 +1089,10 @@ impl DnaMapper {
             // (a place that cannot come within 15% of the best so far is given up early)
             let floor = tried
                 .iter()
-                .map(|p: &Piece| p.score)
+                .map(|p: &Piece| p.score + p.more)
                 .max()
                 .map_or(i32::MIN, |b| b - b / 7);
-            let mut p = self.walk(sc, o, range[o], q0, p0, sl, floor);
+            let mut p = self.walk(sc, o, range[o], q0, p0, sl, floor, false);
             p.votes = n;
             p.cast = cast[o];
             tried.push(p);
@@ -1078,29 +1122,45 @@ impl DnaMapper {
         let lean = |p: &Piece| -> i32 {
             let d = p.ts as i64 - p.qa as i64;
             match near {
-                Some((o, nd)) if o == p.o && (d - nd).abs() <= opt.max_gap as i64 => p.score + p.score / 8,
-                _ => p.score,
+                Some((o, nd)) if o == p.o && (d - nd).abs() <= opt.max_gap as i64 => {
+                    p.score + p.more + p.score / 8
+                }
+                _ => p.score + p.more,
             }
         };
         let bi = (0..tried.len()).max_by_key(|&x| lean(&tried[x]))?;
+        // (scores are compared with what each line is worth past stretches it skips)
         let rival = tried
             .iter()
             .enumerate()
             .filter(|&(x, _)| x != bi)
-            .map(|(_, p)| p.score)
+            .map(|(_, p)| p.score + p.more)
             .max()
             .unwrap_or(0);
         let mut best = tried.swap_remove(bi);
-        best.rival = rival.max(0);
+        let whole = best.score + best.more;
+        best.close = tried
+            .iter()
+            .filter(|p| (p.score + p.more) * 20 >= whole * 19)
+            .count() as u32;
+        // (the rival's score as it stands beside this piece alone)
+        best.rival = if rival > 0 {
+            (best.score - (whole - rival)).max(1)
+        } else {
+            0
+        };
         best.untried = untried;
-        (best.qb > best.qa && best.score > 0).then_some(best)
+        // (a floor on what is reported: a hundred aligned bases, or most of a stretch shorter
+        // than that; a lone seed match is not an alignment)
+        let need = 100.min((rb - ra) * 4 / 5);
+        (best.qb - best.qa >= need && best.score >= need as i32 / 2).then_some(best)
     }
 
     /// Map one read: its records, the primary first.
     pub fn map(&self, read: &[u8], sc: &mut DnaScratch) -> Vec<DnaHit> {
         let opt = &self.opt;
         let len = read.len() as u32;
-        if len < 50 || read.iter().filter(|&&b| code(b) > 3).count() * 2 > read.len() {
+        if len < 50 || read.iter().filter(|&&b| code(b) < 4).count() < 50 {
             return Vec::new();
         }
         self.prepare(read, sc);
@@ -1130,27 +1190,42 @@ impl DnaMapper {
             }
             let Some(p) = got else { continue };
             let first = pieces.is_empty();
-            let aligned = p.qb - p.qa;
-            // (a piece beside another must stand on its own: long enough and mostly matching)
-            if !first && (aligned < opt.min_rest.min(80) || p.edits * 5 > aligned) {
+            let (mut lo, mut hi) = (u32::MAX, 0u32);
+            let mut ends: [Option<(usize, i64)>; 2] = [None, None];
+            for p in [p] {
+                let aligned = p.qb - p.qa;
+                // (a piece beside another must stand on its own: long enough and mostly matching)
+                if !first && (aligned < opt.min_rest.min(80) || p.edits * 5 > aligned) {
+                    continue;
+                }
+                let (qs, qe) = if p.o == 0 {
+                    (p.qa, p.qb)
+                } else {
+                    (len - p.qb, len - p.qa)
+                };
+                // (orientation and diagonal of the piece seen from each side, in its own orientation)
+                let d = p.ts as i64 - p.qa as i64;
+                let de = p.te as i64 - p.qb as i64;
+                let (dl, dr) = if p.o == 0 { (d, de) } else { (de, d) };
+                if qs < lo {
+                    lo = qs;
+                    ends[0] = Some((p.o, dl));
+                }
+                if qe > hi {
+                    hi = qe;
+                    ends[1] = Some((p.o, dr));
+                }
+                pieces.push(p);
+            }
+            if hi == 0 {
                 continue;
             }
-            let (qs, qe) = if p.o == 0 {
-                (p.qa, p.qb)
-            } else {
-                (len - p.qb, len - p.qa)
-            };
-            // (orientation and diagonal of this piece seen from each side, in its own orientation)
-            let d = p.ts as i64 - p.qa as i64;
-            let de = p.te as i64 - p.qb as i64;
-            let (dl, dr) = if p.o == 0 { (d, de) } else { (de, d) };
-            if qs - r.0 >= opt.min_rest {
-                todo.push(((r.0, qs), Some((p.o, dl))));
+            if lo - r.0 >= opt.min_rest {
+                todo.push(((r.0, lo), ends[0]));
             }
-            if r.1 - qe >= opt.min_rest {
-                todo.push(((qe, r.1), Some((p.o, dr))));
+            if r.1 - hi >= opt.min_rest {
+                todo.push(((hi, r.1), ends[1]));
             }
-            pieces.push(p);
         }
         let hits = self.finish(sc, len, &mut pieces);
         sc.pieces = pieces;
@@ -1238,6 +1313,8 @@ impl DnaMapper {
             rival: if x.score >= y.score { x.rival } else { y.rival },
             cast: x.cast.max(y.cast),
             untried: x.untried.max(y.untried),
+            close: x.close.max(y.close),
+            more: x.more + y.more,
         })
     }
 
@@ -1298,6 +1375,7 @@ impl DnaMapper {
                 rival: p.rival,
                 cast: p.cast,
                 untried: p.untried,
+                close: p.close,
             });
         }
         hits.sort_by_key(|h| std::cmp::Reverse(h.score));
@@ -1309,53 +1387,61 @@ impl DnaMapper {
     }
 }
 
-/// The mapping quality of a record: minus ten times the logarithm of the chance that the place
-/// is wrong, as a logistic model estimates it. The model was fitted on simulated HiFi and ONT
-/// reads of two human assemblies, half of them held out; from 45 up, where no read of the
-/// held-out half was wrong, the quality is written as 60, and estimates under 30 are
-/// compressed.
+/// The mapping quality of a record, from a logistic model's estimate of the chance that the
+/// place is wrong (minus ten times its logarithm). The model was fitted on 200,000 simulated
+/// HiFi and ONT reads of two human assemblies; its form was checked by fitting on half of
+/// them and testing on the other half.
 ///
 /// What it weighs: whether another place was tried for the same stretch of the read, and
 /// if so how sure the lead in edits is (the difference over its standard error, were edits
-/// to fall at random) and how large in proportion; the votes of places that were not tried;
-/// the edits per aligned base; the share of the read (of a primary record) that is aligned;
-/// and the seeds that voted.
+/// to fall at random), how large in proportion, and how many places came within a twentieth
+/// of the score; the votes of places that were not tried; the edits per aligned base; the
+/// share of the read (of a primary record) that is aligned; and the seeds that voted.
+///
+/// The estimate is written on the scale other mappers' users filter by. Without a rival
+/// tried it is 45 or more, where no simulated read was wrong, and is written as 60. With
+/// one it reaches about 35 at most, because the true place is now and then not among those
+/// tried: 25 and up, where a read in two thousand was wrong, is written as 30 and up; 22 to
+/// 25 as 10 to 30; and less as under 10.
 fn quality(h: &DnaHit, qlen: u32) -> u8 {
-    const W: [f64; 8] = [-3.1697, 9.7365, -6.5407, 0.627, 1.5404, 1.7674, -8.5303, 0.6093];
+    const W: [f64; 11] = [
+        -10.4417, 12.2912, -3.6622, -2.6941, 0.4585, 0.755, 0.4311, -2.9619, -0.1928, -0.0011, 1.9362,
+    ];
     if h.score <= 0 {
         return 0;
     }
     let (score, rival) = (h.score as f64, h.rival.clamp(0, h.score) as f64);
     let has = (h.rival > 0) as u8 as f64;
     let lead = (score - rival) / 4.0;
-    let z = lead / (2.0 * h.edits as f64 + lead + 1.0).sqrt();
+    let z = has * lead / (2.0 * h.edits as f64 + lead + 1.0).sqrt();
     let aligned = (h.qe - h.qs).max(1) as f64;
     let share = if h.supplementary {
         1.0
     } else {
         aligned / qlen.max(1) as f64
     };
+    let close = h.close.min(8) as f64;
     let x = W[0]
         + W[1] * has
-        + W[2] * has * z.min(8.0) / 8.0
-        + W[3] * has * (1.0 - rival / score).min(0.3) / 0.3
-        + W[4] * (h.untried as f64 / h.votes.max(1) as f64).min(1.0)
-        + W[5] * (h.edits as f64 / aligned).min(0.2) * 10.0
-        + W[6] * share
-        + W[7] * (h.votes.min(20) as f64) / 20.0;
+        + W[2] * z.min(4.0) / 4.0
+        + W[3] * (z - 4.0).clamp(0.0, 12.0) / 12.0
+        + W[4] * has * (1.0 - rival / score).min(0.3) / 0.3
+        + W[5] * (h.untried as f64 / h.votes.max(1) as f64).min(1.0)
+        + W[6] * (h.edits as f64 / aligned).min(0.2) * 10.0
+        + W[7] * share
+        + W[8] * (h.votes.min(20) as f64) / 20.0
+        + W[9] * close.min(1.0)
+        + W[10] * (close - 1.0).clamp(0.0, 7.0) / 7.0;
     let wrong = 1.0 / (1.0 + (-x).exp());
-    let q = -10.0 * wrong.max(1e-7).log10();
-    // Written as other mappers' users expect it: a filter at 10 should keep few wrong reads, so
-    // the estimates under 30 are compressed (20 is written as 10; 30 and above as they are).
-    let q = q.max(0.0);
+    let q = (-10.0 * wrong.max(1e-7).log10()).max(0.0);
     (if q >= 45.0 {
         60.0
-    } else if q >= 30.0 {
-        q
-    } else if q >= 20.0 {
-        10.0 + (q - 20.0) * 2.0
+    } else if q >= 25.0 {
+        30.0 + (q - 25.0) * 1.5
+    } else if q >= 22.0 {
+        10.0 + (q - 22.0) * 20.0 / 3.0
     } else {
-        q / 2.0
+        q * 9.9 / 22.0
     }) as u8
 }
 
@@ -1409,7 +1495,7 @@ pub fn paf_line(ix: &GenomeIndex, name: &str, qlen: u32, h: &DnaHit, out: &mut V
     debug_assert!(qspan == h.qe - h.qs && tspan == h.te - h.ts);
     let _ = write!(
         out,
-        "{name}\t{qlen}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\ttp:A:P\tNM:i:{}\tAS:i:{}\tnv:i:{}\trv:i:{}\tnc:i:{}\tnu:i:{}\tcg:Z:",
+        "{name}\t{qlen}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\ttp:A:P\tNM:i:{}\tAS:i:{}\tnv:i:{}\trv:i:{}\tnc:i:{}\tnu:i:{}\tnr:i:{}\tcg:Z:",
         h.qs,
         h.qe,
         if h.reverse { '-' } else { '+' },
@@ -1426,6 +1512,7 @@ pub fn paf_line(ix: &GenomeIndex, name: &str, qlen: u32, h: &DnaHit, out: &mut V
         h.rival,
         h.cast,
         h.untried,
+        h.close,
     );
     for (l, op) in merged(&h.ops) {
         let _ = write!(out, "{l}{}", b"MID"[op as usize] as char);

@@ -25,6 +25,9 @@ fn main() -> anyhow::Result<()> {
     if let Some(v) = env("DNA_DENSE_CANDIDATES") {
         opt.dense_candidates = v as usize
     }
+    if let Some(v) = env("DNA_TWINS") {
+        opt.twins = v as usize
+    }
     if let Some(v) = env("DNA_OCC_CAP") {
         opt.occ_cap = v as u32
     }
