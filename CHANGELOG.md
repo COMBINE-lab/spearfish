@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.1 (unreleased)
+
+- **Fix: `map-spliced` alignments stay on one reference sequence** (#49). A read that
+  continued past the end of a reference sequence, or began before its start, could be reported
+  as one alignment running into the neighbouring sequence, so that the target end in SAM, BAM
+  and PAF lay beyond the sequence's length. Alignments now stop at the ends of their sequence
+  and the rest of the read is soft-clipped. The library and Python alignments are fixed the
+  same way. A few reads near the ends of short sequences (the mitochondrial genome, for
+  example) change score or mapping quality slightly, because searches at read ends no longer
+  look into the neighbouring sequence.
+
 ## 0.4.0 (2026-12-02)
 
 - **Spliced mapping to a genome.** `spearfish index --genome genome.fa -o genome.sfg` builds a
