@@ -129,9 +129,6 @@ pub struct DnaOptions {
     pub rival_lead: f64,
     /// The votes of a place found after an unsure sample are written on the sample's scale.
     pub sample_scale: bool,
-    /// Pieces that go on along the line of the piece beside them are not counted against
-    /// `max_places` and `max_records`.
-    pub onward: bool,
     /// A read longer than `long_read` gets one more stretch placed and one more record than
     /// `max_places` and `max_records` for every `per_place` bases beyond that (0: none). A
     /// read of a hundred thousand bases has more stretches that do not align than one of ten
@@ -198,13 +195,12 @@ impl Default for DnaOptions {
             anchor_side: true,
             rival_lead: 1.5,
             sample_scale: true,
-            onward: true,
             divergence: 0.0,
             twin_places: true,
             retry_by_cover: true,
             short_record: 500,
             per_place: 4096,
-            long_read: 32_768,
+            long_read: 65_536,
             gaps_as_events: true,
         }
     }
@@ -2349,8 +2345,6 @@ impl DnaMapper {
             (8 / sc.drop_cost.clamp(1, 8)) as u64
         };
         sc.budget = opt.cells_per_base * noise * noise * len as u64 + 100_000;
-        // (pieces that went on along the line of the piece beside them; see below)
-        let mut onward = 0usize;
         // (a long read has room for more parts: one more place and record for every `per_place`
         // bases past `long_read`)
         let room = len
@@ -2358,8 +2352,7 @@ impl DnaMapper {
             .checked_div(opt.per_place)
             .unwrap_or(0);
         while let Some((r, near)) = todo.pop() {
-            if pieces.len() - onward >= opt.max_records + room as usize || sc.places >= opt.max_places + room
-            {
+            if pieces.len() >= opt.max_records + room as usize || sc.places >= opt.max_places + room {
                 break;
             }
             sc.places += 1;
@@ -2387,20 +2380,6 @@ impl DnaMapper {
                 }
             }
             let Some(p) = got else { continue };
-            // A long read through stretches too noisy to align across comes in many pieces,
-            // each found from what the one before left over. A piece of a thousand bases or
-            // more on the line of the piece beside its stretch is that place going on, not a
-            // new one: it counts neither as a stretch placed nor as a record, since the
-            // pieces of one line are joined into one record in the end.
-            if opt.onward
-                && p.qb - p.qa >= 1000
-                && near.is_some_and(|(o, d)| {
-                    o == p.o && (p.ts as i64 - p.qa as i64 - d).abs() <= opt.max_gap as i64
-                })
-            {
-                sc.places -= 1;
-                onward += 1;
-            }
             let first = pieces.is_empty();
             let (mut lo, mut hi) = (u32::MAX, 0u32);
             let mut ends: [Option<(usize, i64)>; 2] = [None, None];

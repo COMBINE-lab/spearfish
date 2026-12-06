@@ -89,7 +89,6 @@ fn main() -> anyhow::Result<()> {
     }
     opt.sample_scale = std::env::var("DNA_NO_SCALE").is_err();
     opt.skip_unsure = std::env::var("DNA_NO_SKIP").is_err();
-    opt.onward = std::env::var("DNA_NO_ONWARD").is_err();
     if let Some(v) = env("DNA_SHORT_RECORD") {
         opt.short_record = v as u32;
     }
