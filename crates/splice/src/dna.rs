@@ -197,9 +197,10 @@ pub struct DnaHit {
     pub votes: u32,
     /// What the mapping quality is made from: the best score of another place tried for the
     /// same stretch (0: none), the seeds that voted in this orientation, and the votes of the
-    /// strongest place that was not tried. Another place is one elsewhere: an alignment that
-    /// overlaps this one on the genome or continues it past a long gap, and a bin on a
-    /// diagonal beside it, are this place again and count for nothing here.
+    /// strongest place that was not tried. For the votes (`untried` and `second`) another
+    /// place is one elsewhere: an alignment that overlaps this one on the genome or
+    /// continues it past a long gap, and a bin on a diagonal beside it, are this place
+    /// again and count for nothing.
     pub rival: i32,
     pub cast: u32,
     pub untried: u32,
@@ -407,9 +408,8 @@ struct Piece {
     second: u32,
     unique: u32,
     min_occ: u32,
-    /// As `rival`, `second` and `untried`, of places elsewhere only (see [`DnaHit`]): what
-    /// the mapping quality is made from. The plain ones say how the search went.
-    rival_far: i32,
+    /// As `second` and `untried`, of places elsewhere only (see [`DnaHit`]): what the
+    /// mapping quality is made from. The plain ones say how the search went.
     second_far: u32,
     untried_far: u32,
     /// What the same line is worth past a stretch that read and genome both skip (kept apart
@@ -1325,7 +1325,6 @@ impl DnaMapper {
             second: 0,
             unique: 0,
             min_occ: 0,
-            rival_far: 0,
             second_far: 0,
             untried_far: 0,
             more: 0,
@@ -1960,12 +1959,15 @@ impl DnaMapper {
             .unwrap_or(0);
         let mut best = tried.swap_remove(bi);
         let (lo, hi) = spans.swap_remove(bi);
-        // Which of the other places are this one again. An alignment that overlaps the best on
-        // the genome would have put the read at the same place; one that holds another part of
-        // the read and lies along the same line within the longest gap continues it (the two
-        // sides of a long insertion or deletion vote in different bins). Neither says that
-        // the read may belong elsewhere, and likewise a bin not tried whose diagonal is nearer
-        // to the best alignment's than that alignment is long.
+        // Which of the other places are this one again, when votes are compared. An alignment
+        // that overlaps the best on the genome would have put the read at the same place; one
+        // that holds another part of the read and lies along the same line within the longest
+        // gap continues it (the two sides of a long insertion or deletion vote in different
+        // bins). The votes of neither say that the read may belong elsewhere, and likewise
+        // those of a bin not tried whose diagonal is nearer to the best alignment's than that
+        // alignment is long. (The score of such an alignment still counts as a rival's: where
+        // lines a repeat unit apart score alike, the read lies in a repeat, and reads of
+        // repeats are the ones that other places claim.)
         let same_place = |p: &Piece| {
             if p.o != best.o || self.index.locate(p.ts).0 != self.index.locate(best.ts).0 {
                 return false;
@@ -1977,12 +1979,6 @@ impl DnaMapper {
             let apart = x.qb.min(y.qb).saturating_sub(y.qa) * 2 <= (x.qb - x.qa).min(y.qb - y.qa);
             apart && y.ts >= x.te && y.ts - x.te <= opt.max_gap
         };
-        let rival_far = tried
-            .iter()
-            .filter(|p| !same_place(p))
-            .map(|p| p.score + p.more)
-            .max()
-            .unwrap_or(0);
         let beside = |key: u32| {
             let d = (key & 0xff_ffff) as i64 * BIN;
             let (d0, d1) = (
@@ -2036,11 +2032,6 @@ impl DnaMapper {
         // (the rival's score as it stands beside this piece alone)
         best.rival = if rival > 0 {
             (best.score - (whole - rival)).max(1)
-        } else {
-            0
-        };
-        best.rival_far = if rival_far * 4 >= whole {
-            (best.score - (whole - rival_far)).max(1)
         } else {
             0
         };
@@ -2362,8 +2353,11 @@ impl DnaMapper {
             second: if x.score >= y.score { x.second } else { y.second },
             unique: if x.score >= y.score { x.unique } else { y.unique },
             min_occ: if x.score >= y.score { x.min_occ } else { y.min_occ },
-            rival_far: if x.score >= y.score { x.rival_far } else { y.rival_far },
-            second_far: if x.score >= y.score { x.second_far } else { y.second_far },
+            second_far: if x.score >= y.score {
+                x.second_far
+            } else {
+                y.second_far
+            },
             untried_far: x.untried_far.max(y.untried_far),
             more: x.more + y.more,
         })
@@ -2638,7 +2632,7 @@ impl DnaMapper {
         let mut hits: Vec<DnaHit> = Vec::new();
         for mut p in out {
             // (the lead over the rival is that of the alignments as they were compared)
-            let lead = p.score - p.rival_far;
+            let lead = p.score - p.rival;
             self.polish(sc, &mut p);
             // Where the reference has another symbol than a base (the index holds some base
             // there), nothing matches: such positions of a match run are mismatches.
@@ -2679,8 +2673,8 @@ impl DnaMapper {
                 .sum();
             let (qspan, _) = spans(&p.ops);
             let score = qspan as i32 - sc.edit_cost * (mism + gaps) as i32;
-            if p.rival_far > 0 {
-                p.rival_far = (score - lead).max(1);
+            if p.rival > 0 {
+                p.rival = (score - lead).max(1);
             }
             let (rid, ts) = ix.locate(p.ts);
             let (qs, qe) = if p.o == 0 {
@@ -2701,7 +2695,7 @@ impl DnaMapper {
                 mapq: 0,
                 supplementary: true,
                 votes: p.votes,
-                rival: p.rival_far,
+                rival: p.rival,
                 cast: p.cast,
                 untried: p.untried_far,
                 close: p.close,
@@ -2729,11 +2723,11 @@ impl DnaMapper {
 /// seeds that are rare in the genome (one that occurs once leaves no other place for itself).
 /// Or another place that was tried is the true one: against that speaks the lead in edits
 /// over the best of them, measured by its standard error were edits to fall at random (a
-/// place that reached under a quarter of the score is no rival). Only places elsewhere count
-/// in either case: the two sides of a long insertion or deletion vote in different bins, and
-/// an alignment through a tandem repeat has others beside it a unit apart, and none of these
-/// says that the read belongs somewhere else. A gap of fifty bases or more enters the
-/// standard error as one event and not by its length. A place is doubted further
+/// place that reached under a quarter of the score is no rival). Votes are compared with
+/// those of places elsewhere only: the two sides of a long insertion or deletion vote in
+/// different bins, and an alignment through a tandem repeat has bins beside it a unit apart,
+/// and the votes of none of these say that the read belongs somewhere else. A place is
+/// doubted further
 /// when the read diverges from it by more than twice the error the read claims, or by more
 /// than that error and one base in a hundred if that is less (a read at its own place
 /// diverges as much as it is noisy, one at a copy by more), when much of its
@@ -2763,18 +2757,7 @@ fn quality(h: &DnaHit, qlen: u32, cost: i32) -> u8 {
     let (score, rival) = (h.score as f64, h.rival.clamp(0, h.score) as f64);
     let has = (h.rival > 0) as u8 as f64;
     let lead = (score - rival) / cost as f64;
-    // (edits as the score counts them: a long gap is one event of the sample, which the rival
-    // carries as well, and its bases say nothing about how far edits scatter by chance)
-    let scored: u32 = h
-        .ops
-        .iter()
-        .map(|&c| match c & 15 {
-            M => 0,
-            X => c >> 4,
-            _ => place_gap(c >> 4),
-        })
-        .sum();
-    let z = has * lead / (2.0 * scored as f64 + lead + 1.0).sqrt();
+    let z = has * lead / (2.0 * h.edits as f64 + lead + 1.0).sqrt();
     let aligned = (h.qe - h.qs).max(1) as f64;
     // (a record beside the primary one is a part of the read by its nature)
     let share = if h.supplementary {
@@ -3398,6 +3381,22 @@ mod tests {
             .map(|c| (c >> 4, c & 15))
             .collect();
         assert_eq!(long, [(700, D), (400, I)]);
+    }
+
+    #[test]
+    fn the_far_side_of_a_long_deletion_is_no_other_place() {
+        let g = random(120_000, 7);
+        let m = mapper(&g);
+        let mut sc = DnaScratch::default();
+        // 5 kb, 6 kb of the genome skipped, 5 kb: the two sides vote in bins far apart
+        let mut read = g[20_000..25_000].to_vec();
+        read.extend_from_slice(&g[31_000..36_000]);
+        let hits = m.map(&read, &mut sc);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        let h = &hits[0];
+        assert_eq!((h.ts, h.te, h.qs, h.qe), (20_000, 36_000, 0, 10_000));
+        assert_eq!((h.rival, h.second, h.untried), (0, 0, 0), "{h:?}");
+        assert_eq!(h.mapq, 60);
     }
 
     #[test]
