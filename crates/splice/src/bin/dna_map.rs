@@ -89,6 +89,14 @@ fn main() -> anyhow::Result<()> {
     }
     opt.sample_scale = std::env::var("DNA_NO_SCALE").is_err();
     opt.skip_unsure = std::env::var("DNA_NO_SKIP").is_err();
+    opt.onward = std::env::var("DNA_NO_ONWARD").is_err();
+    opt.twin_places = std::env::var("DNA_NO_TWIN").is_err();
+    if let Some(v) = std::env::var("DNA_DIVERGENCE")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+    {
+        opt.divergence = v;
+    }
     // DNA_QUAL: the base qualities set the costs, as the command does.
     let with_qual = std::env::var("DNA_QUAL").is_ok();
     let slow: f64 = std::env::var("DNA_SLOW")

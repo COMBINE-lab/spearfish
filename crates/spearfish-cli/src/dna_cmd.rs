@@ -113,6 +113,12 @@ pub struct Args {
     /// records of their own [default: 20000].
     #[arg(long, value_name = "BASES", help_heading = HEADING)]
     max_gap: Option<u32>,
+    /// How far the sample differs from the reference beyond read errors, as a share of bases
+    /// (0.03 for 3%; 0 for a sample of the reference's own kind): mapping qualities doubt a
+    /// place only for divergence beyond it. `auto` measures it on the first reads of the file;
+    /// the run record and the log give the value used.
+    #[arg(long, value_name = "auto|SHARE", default_value = "auto", value_parser = parse_divergence, help_heading = HEADING)]
+    divergence: Divergence,
     /// Indel placement after the alignment of fewest edits: 0 none, 1 left-aligned, 2 also
     /// clusters of edits aligned again with affine gaps, 3 every indel (development).
     #[arg(long, value_name = "N", hide = true, help_heading = HEADING)]
@@ -120,6 +126,21 @@ pub struct Args {
     /// Mismatch,open,extension costs of the affine re-alignment (development).
     #[arg(long, value_name = "B,O,E", value_delimiter = ',', num_args = 3, hide = true, help_heading = HEADING)]
     polish_costs: Option<Vec<i8>>,
+}
+
+/// The value of `--divergence`: none for `auto`.
+#[derive(Clone, Copy, Debug)]
+struct Divergence(Option<f32>);
+
+/// `auto` or a share of bases from 0 to 0.5.
+fn parse_divergence(v: &str) -> std::result::Result<Divergence, String> {
+    if v == "auto" {
+        return Ok(Divergence(None));
+    }
+    match v.parse::<f32>() {
+        Ok(x) if (0.0..=0.5).contains(&x) => Ok(Divergence(Some(x))),
+        _ => Err("expected `auto` or a share of bases from 0 to 0.5 (0.03 for 3%)".to_string()),
+    }
 }
 
 #[derive(Serialize)]
@@ -200,6 +221,7 @@ pub fn run(args: Args) -> Result<()> {
     if let Some(g) = args.max_gap {
         opts.max_gap = g;
     }
+    opts.divergence = args.divergence.0;
     if let Some(p) = args.polish {
         opts.polish = p;
     }
@@ -314,6 +336,23 @@ pub fn run(args: Args) -> Result<()> {
         c.bases as f64 / 1e6 / secs
     );
     log::info!("map: read noise: {}", c.noise.evidence());
+    if c.divergence.value > 0.0 {
+        let d = &c.divergence;
+        if d.measured {
+            log::info!(
+                "map: the sample differs from the reference: {:.1}% of bases beyond read errors in 9 of 10 of the {} reads placed beyond doubt among the first {}; mapping qualities allow for that much (--divergence {:.4} gives the same; --divergence 0 does not allow for any)",
+                100.0 * d.value,
+                d.sure_reads,
+                d.reads,
+                d.value
+            );
+        } else {
+            log::info!(
+                "map: mapping qualities allow for a sample {:.1}% divergent from the reference, as asked",
+                100.0 * d.value
+            );
+        }
+    }
     // (the settings for noisy reads only cost time on reads that are clearly not noisy; the
     // other two presets are the same settings today, so a mix-up between them is harmless)
     if preset == DnaPreset::OntNoisy && c.noise.clearly_recent() {

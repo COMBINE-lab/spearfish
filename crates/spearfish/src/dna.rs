@@ -70,6 +70,13 @@ pub struct DnaOptions {
     /// The share of wrong bases expected of a read without base qualities (or with the same
     /// quality at every base); the mapping quality compares a read's divergence with it.
     pub typical_error: f32,
+    /// How far the sample differs from the reference beyond the errors of its reads, as a
+    /// share of bases: the mapping quality doubts a place only for divergence beyond it. 0
+    /// is a sample of the reference's own kind, such as a human sample against a human
+    /// reference. `None`: [`map_file`] measures it on the first reads of the file (see
+    /// [`SampleDivergence`]); reads mapped one at a time are mapped as for 0.
+    #[serde(default)]
+    pub divergence: Option<f32>,
 }
 
 impl DnaOptions {
@@ -90,6 +97,7 @@ impl DnaOptions {
                 DnaPreset::Ont => 0.01,
                 DnaPreset::OntNoisy => 0.05,
             },
+            divergence: None,
         }
     }
 
@@ -104,6 +112,7 @@ impl DnaOptions {
             polish: self.polish,
             polish_costs: self.polish_costs,
             typical_error: self.typical_error,
+            divergence: self.divergence.unwrap_or(0.0),
             ..Default::default()
         }
     }
@@ -299,6 +308,8 @@ pub struct DnaCounts {
     pub aligned_bases: u64,
     /// How noisy the reads look (filled in at the end of the run).
     pub noise: NoiseSummary,
+    /// The divergence of the sample that the mapping qualities allow for.
+    pub divergence: SampleDivergence,
 }
 
 impl DnaCounts {
@@ -391,6 +402,24 @@ impl Hist {
         for (i, &h) in self.0.iter().enumerate() {
             seen += h;
             if seen * 2 > n {
+                return Some(if i == NOISE_BINS {
+                    NOISE_BINS as f64 * NOISE_BIN
+                } else {
+                    (i as f64 + 0.5) * NOISE_BIN
+                });
+            }
+        }
+        None
+    }
+
+    /// The value below which the share `q` of the values lie, as the middle of its bin (none
+    /// for an empty histogram).
+    fn quantile(&self, q: f64) -> Option<f64> {
+        let n = self.n();
+        let mut seen = 0;
+        for (i, &h) in self.0.iter().enumerate() {
+            seen += h;
+            if h > 0 && seen as f64 >= q * n as f64 {
                 return Some(if i == NOISE_BINS {
                     NOISE_BINS as f64 * NOISE_BIN
                 } else {
@@ -600,6 +629,143 @@ impl NoiseSummary {
     }
 }
 
+// How far the sample is from the reference, told from the first reads of a run.
+//
+// The mapping quality doubts a place where the read diverges by more than its own errors
+// explain: among reads of a sample like the reference, that marks a wrong copy of a repeat. A
+// sample of another strain or population diverges that much everywhere, and the same rule
+// would doubt most of its reads. So a run measures the sample first. Reads whose place is
+// beyond doubt on other grounds (see `splice::dna::sample_excess`) show how much divergence the
+// sample has beyond read errors; nine in ten of them lie under the value taken. A sample of the
+// reference's own kind has almost no such divergence, and for it the value is 0, so that
+// nothing changes. The value must not depend on which thread maps which read, so it is fixed
+// from the first reads in file order before any record is written, and holds for all reads.
+
+/// The first reads of a file measure the sample's divergence: until this many are placed
+/// beyond doubt, or this many reads or read bases are in, whichever comes first. (The reads are
+/// kept in memory until then, hence the bound in bases.)
+const SAMPLE_SURE_READS: u64 = 1000;
+const SAMPLE_MOST_READS: u64 = 20_000;
+const SAMPLE_MOST_BASES: u64 = 200_000_000;
+/// With fewer reads placed beyond doubt than this, nothing is measured (the value is 0).
+const SAMPLE_MIN_SURE: u64 = 100;
+/// The share of those reads whose excess divergence lies under the value taken.
+const SAMPLE_QUANTILE: f64 = 0.9;
+/// A sample counts as divergent from this value on; under it the value is 0. Samples of the
+/// reference's own kind measure a few tenths of a percent at most.
+const SAMPLE_DIVERGENT: f64 = 0.01;
+/// Reads mapped at a time while the sample is measured, and their bases at most.
+#[cfg(feature = "fasta")]
+const SAMPLE_ROUND_READS: usize = 512;
+#[cfg(feature = "fasta")]
+const SAMPLE_ROUND_BASES: usize = 32_000_000;
+
+/// The divergence of the sample from the reference that a run's mapping qualities allow for,
+/// and where it comes from. Rates are per base.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct SampleDivergence {
+    /// The value in use (see [`DnaOptions::divergence`]).
+    pub value: f64,
+    /// Whether the run measured it on its first reads (false: it was given).
+    pub measured: bool,
+    /// The first reads of the file that it was measured on.
+    pub reads: u64,
+    /// Those of them placed beyond doubt: no rival place, a clear lead in seeds, every
+    /// supported place tried, and 1,000 bases or more aligned.
+    pub sure_reads: u64,
+    /// The divergence beyond read errors that nine in ten of those reads lie under. It is the
+    /// value in use if it reaches 1% and there are 100 such reads; otherwise the value is 0.
+    pub excess: Option<f64>,
+}
+
+/// The measurement of [`SampleDivergence`] over reads in file order.
+#[derive(Default)]
+struct SampleMeter {
+    reads: u64,
+    bases: u64,
+    excess: Hist,
+}
+
+impl SampleMeter {
+    /// Count one read (its records, the primary first); true once enough reads are in.
+    fn add(&mut self, len: usize, hits: &[DnaHit]) -> bool {
+        self.reads += 1;
+        self.bases += len as u64;
+        if let Some(x) = hits.first().and_then(splice::dna::sample_excess) {
+            self.excess.add(x as f64);
+        }
+        self.done()
+    }
+
+    fn done(&self) -> bool {
+        self.excess.n() >= SAMPLE_SURE_READS
+            || self.reads >= SAMPLE_MOST_READS
+            || self.bases >= SAMPLE_MOST_BASES
+    }
+
+    fn result(&self) -> SampleDivergence {
+        let sure = self.excess.n();
+        let excess = self.excess.quantile(SAMPLE_QUANTILE);
+        SampleDivergence {
+            value: excess
+                .filter(|&x| sure >= SAMPLE_MIN_SURE && x >= SAMPLE_DIVERGENT)
+                .unwrap_or(0.0),
+            measured: true,
+            reads: self.reads,
+            sure_reads: sure,
+            excess,
+        }
+    }
+}
+
+/// A read kept in memory while the sample is measured, with its records once mapped.
+#[cfg(feature = "fasta")]
+#[derive(Default)]
+struct Held {
+    id: Vec<u8>,
+    seq: Vec<u8>,
+    qual: Option<Vec<u8>>,
+    /// The read's tags to copy (BAM form).
+    tags: Vec<u8>,
+    hits: Vec<DnaHit>,
+    quality_error: Option<f64>,
+}
+
+/// Run `work` on `threads` threads, each with one of `states` (as many as threads), over
+/// `items` in chunks.
+#[cfg(feature = "fasta")]
+fn spread<T: Send, S: Send>(
+    items: &mut [T],
+    states: &mut [S],
+    work: impl Fn(&mut S, &mut [T]) -> Result<()> + Sync,
+) -> Result<()> {
+    let chunks = Mutex::new(items.chunks_mut(4));
+    std::thread::scope(|sc| {
+        let workers: Vec<_> = states
+            .iter_mut()
+            .map(|state| {
+                let (chunks, work) = (&chunks, &work);
+                sc.spawn(move || -> Result<()> {
+                    loop {
+                        let next = chunks.lock().unwrap().next();
+                        let Some(chunk) = next else { return Ok(()) };
+                        work(state, chunk)?;
+                    }
+                })
+            })
+            .collect();
+        let mut res = Ok(());
+        for w in workers {
+            let r = w.join().expect("a mapping thread");
+            if res.is_ok() {
+                res = r;
+            }
+        }
+        res
+    })
+}
+
 #[cfg(feature = "fasta")]
 type Out = Arc<Mutex<Box<dyn std::io::Write + Send>>>;
 
@@ -628,6 +794,8 @@ struct Processor {
     /// The read's tags to copy (BAM form), and a record's optional tags.
     tags: Vec<u8>,
     aux: Vec<u8>,
+    /// The sample's divergence as the run measured it (none: the mapper's setting holds).
+    divergence: Option<f32>,
 }
 
 /// [`DnaRecordOptions`] as the writers use them.
@@ -647,7 +815,7 @@ impl Clone for Processor {
     fn clone(&self) -> Self {
         Processor {
             mapper: self.mapper.clone(),
-            scratch: DnaScratch::default(),
+            scratch: self.new_scratch(),
             paf: self.paf.clone(),
             sam: self.sam.clone(),
             bam: self.bam.clone(),
@@ -666,6 +834,7 @@ impl Clone for Processor {
             rec: self.rec.clone(),
             tags: Vec::new(),
             aux: Vec::new(),
+            divergence: self.divergence,
         }
     }
 }
@@ -711,10 +880,31 @@ fn comment_tags(id: &[u8], opts: &DnaRecordOptions, out: &mut Vec<u8>) {
 
 #[cfg(feature = "fasta")]
 impl Processor {
+    /// Working memory for this processor's reads.
+    fn new_scratch(&self) -> DnaScratch {
+        let mut s = DnaScratch::default();
+        s.set_divergence(self.divergence);
+        s
+    }
+
     /// Map one read and write its records; `self.tags` holds its tags to copy.
     fn read(&mut self, id: &[u8], seq: &[u8], qual_in: Option<&[u8]>) -> paraseq::Result<()> {
         let hits = self.mapper.map_with_qualities(seq, qual_in, &mut self.scratch);
-        self.noise.add_read(qual_in, self.scratch.quality_error(), &hits);
+        let quality_error = self.scratch.quality_error();
+        self.emit(id, seq, qual_in, quality_error, &hits)
+    }
+
+    /// Count one read mapped to `hits` and write its records; `self.tags` holds its tags to
+    /// copy, `quality_error` is the error rate its qualities claim.
+    fn emit(
+        &mut self,
+        id: &[u8],
+        seq: &[u8],
+        qual_in: Option<&[u8]>,
+        quality_error: Option<f64>,
+        hits: &[DnaHit],
+    ) -> paraseq::Result<()> {
+        self.noise.add_read(qual_in, quality_error, hits);
         self.batch_reads += 1;
         self.local.reads += 1;
         self.local.bases += seq.len() as u64;
@@ -759,7 +949,7 @@ impl Processor {
             return Ok(());
         }
         if let Some((_, buf)) = &mut self.paf {
-            for h in &hits {
+            for h in hits {
                 splice::dna::paf_line(ix, name, seq.len() as u32, h, buf);
                 if rec.paf_extra {
                     buf.pop();
@@ -769,13 +959,13 @@ impl Processor {
             }
         }
         if let Some((_, buf)) = &mut self.sam {
-            splice::dna::sam_lines_with(ix, name, seq, qual, &hits, &x, buf);
+            splice::dna::sam_lines_with(ix, name, seq, qual, hits, &x, buf);
         }
         if let Some((_, raw, _)) = &mut self.bam {
             for (i, h) in hits.iter().enumerate() {
                 self.sa.clear();
                 if hits.len() > 1 {
-                    splice::dna::sa_text(ix, seq.len() as u32, &hits, i, &mut self.sa);
+                    splice::dna::sa_text(ix, seq.len() as u32, hits, i, &mut self.sa);
                 }
                 self.aux.clear();
                 if rec.extra || x.rg.is_some() || !x.tags.is_empty() {
@@ -966,14 +1156,78 @@ pub fn map_file_with(
         rec,
         tags: Vec::new(),
         aux: Vec::new(),
+        divergence: None,
     };
+    // The sample's divergence: the setting, or measured on the first reads, which are mapped
+    // and kept until the value is known and then written with it like all the others.
+    let given = mapper.options().divergence;
+    let mut meter = given.is_none().then(SampleMeter::default);
+    let clipped = AtomicBool::new(false);
     match (bam_in.take(), input_other) {
-        (Some(b), _) => map_bam(b, &proc, threads, batch_size.max(1))?,
+        (Some(mut b), _) => {
+            if let Some(m) = &mut meter {
+                let mut batch = crate::bam_input::Batch::default();
+                let (mut seq, mut qual) = (Vec::new(), Vec::new());
+                let copy = proc.rec.opts.copy_tags != CopyTags::None;
+                let rec = proc.rec.clone();
+                measure(&mut proc, m, threads, |round: &mut Vec<Held>| {
+                    if !b.next_batch(batch_size.max(1), &mut batch)? {
+                        return Ok(false);
+                    }
+                    for r in batch.records() {
+                        let Some(d) = bam_read(r, &mut seq, &mut qual, &clipped)? else {
+                            continue;
+                        };
+                        let mut tags = Vec::new();
+                        if copy {
+                            for e in splice::dna_tags::aux_entries(d.aux) {
+                                if rec.opts.keeps(e) {
+                                    tags.extend_from_slice(e);
+                                }
+                            }
+                        }
+                        round.push(Held {
+                            id: d.name.to_vec(),
+                            seq: seq.clone(),
+                            qual: d.has_qual.then(|| qual.clone()),
+                            tags,
+                            ..Default::default()
+                        });
+                    }
+                    Ok(true)
+                })?;
+            }
+            map_bam(b, &proc, threads, batch_size.max(1), &clipped)?
+        }
         (None, src) => {
-            let reader = match src {
+            let mut reader = match src {
                 Some(src) => crate::open_fastx_from(src, Some(batch_size.max(1)))?,
                 None => crate::open_fastx(reads, Some(batch_size.max(1)))?,
             };
+            if let Some(m) = &mut meter {
+                let mut set = reader.new_record_set();
+                let rec = proc.rec.clone();
+                measure(&mut proc, m, threads, |round: &mut Vec<Held>| {
+                    if !set.fill(&mut reader)? {
+                        return Ok(false);
+                    }
+                    for r in set.iter() {
+                        let r = r?;
+                        let mut tags = Vec::new();
+                        if rec.opts.copy_tags != CopyTags::None {
+                            comment_tags(r.id(), &rec.opts, &mut tags);
+                        }
+                        round.push(Held {
+                            id: r.id().to_vec(),
+                            seq: r.seq().into_owned(),
+                            qual: r.qual().map(|q| q.to_vec()),
+                            tags,
+                            ..Default::default()
+                        });
+                    }
+                    Ok(true)
+                })?;
+            }
             reader.process_parallel(&mut proc, threads)?;
         }
     }
@@ -984,11 +1238,112 @@ pub fn map_file_with(
         o.lock().unwrap().flush()?;
     }
     let mut t = *total.lock().unwrap();
+    t.divergence = match (&meter, given) {
+        (Some(m), _) => m.result(),
+        (None, d) => SampleDivergence {
+            value: d.unwrap_or(0.0) as f64,
+            ..Default::default()
+        },
+    };
     t.noise = noise_total.lock().unwrap().summary(NOISE_MIN_READS);
     if t.noise.verdict == NoiseVerdict::Noisy {
         log::warn!("{}", t.noise.warning(false));
     }
     Ok(t)
+}
+
+/// Measure the sample's divergence on the first reads (`more` appends the next reads of the
+/// input to its argument; false at the end of the input): they are mapped a round at a time
+/// and counted by `meter` in file order until it has enough; then the value is set in `proc`,
+/// from which the threads of the rest of the run are made, and the reads kept are written
+/// with their mapping qualities for that value.
+#[cfg(feature = "fasta")]
+fn measure(
+    proc: &mut Processor,
+    meter: &mut SampleMeter,
+    threads: usize,
+    mut more: impl FnMut(&mut Vec<Held>) -> Result<bool>,
+) -> Result<()> {
+    let mapper = proc.mapper.clone();
+    let mut scratch: Vec<DnaScratch> = (0..threads).map(|_| DnaScratch::default()).collect();
+    let mut held: Vec<Held> = Vec::new();
+    let mut end = false;
+    while !end && !meter.done() {
+        let from = held.len();
+        let mut bases = 0;
+        while held.len() - from < SAMPLE_ROUND_READS && bases < SAMPLE_ROUND_BASES {
+            let before = held.len();
+            if !more(&mut held)? {
+                end = true;
+                break;
+            }
+            bases += held[before..].iter().map(|r| r.seq.len()).sum::<usize>();
+        }
+        spread(&mut held[from..], &mut scratch, |sc, reads| {
+            for r in reads {
+                r.hits = mapper.map_with_qualities(&r.seq, r.qual.as_deref(), sc);
+                r.quality_error = sc.quality_error();
+            }
+            Ok(())
+        })?;
+        // (in file order, and only until enough are in: the reads of a round past that
+        // point are mapped already, and do not count)
+        for r in &held[from..] {
+            if meter.add(r.seq.len(), &r.hits) {
+                break;
+            }
+        }
+    }
+    drop(scratch);
+    let d = meter.result();
+    log::debug!(
+        "sample divergence {:.4} (first {} reads, {} placed beyond doubt)",
+        d.value,
+        d.reads,
+        d.sure_reads
+    );
+    proc.divergence = Some(d.value as f32);
+    proc.scratch = proc.new_scratch();
+    let mut writers: Vec<Processor> = (0..threads).map(|_| proc.clone()).collect();
+    let value = d.value as f32;
+    spread(&mut held, &mut writers, |p, reads| {
+        for r in reads.iter_mut() {
+            splice::dna::requalify(&mut r.hits, r.seq.len() as u32, value);
+            std::mem::swap(&mut p.tags, &mut r.tags);
+            p.emit(&r.id, &r.seq, r.qual.as_deref(), r.quality_error, &r.hits)?;
+        }
+        p.batch_done()?;
+        Ok(())
+    })?;
+    for p in &mut writers {
+        p.thread_done();
+    }
+    Ok(())
+}
+
+/// A record of BAM input as a read to map: none for a record that is not the read's primary
+/// one. A record with hard clips holds only part of its read, which is mapped as it is, with a
+/// warning at the first.
+#[cfg(feature = "fasta")]
+fn bam_read<'a>(
+    r: &'a [u8],
+    seq: &mut Vec<u8>,
+    qual: &mut Vec<u8>,
+    clipped: &AtomicBool,
+) -> Result<Option<crate::bam_input::Record<'a>>> {
+    let Some(d) = crate::bam_input::decode(r, seq, qual) else {
+        anyhow::bail!("a BAM record that is not valid");
+    };
+    if d.flag & 0x900 != 0 {
+        return Ok(None);
+    }
+    if d.clipped && !clipped.swap(true, Ordering::Relaxed) {
+        log::warn!(
+            "the input has records with hard clips (the first: {}): only the bases they hold are mapped",
+            String::from_utf8_lossy(d.name)
+        );
+    }
+    Ok(Some(d))
 }
 
 /// Threads that inflate BAM input for `threads` mapping threads: inflating a read takes about a
@@ -1007,14 +1362,12 @@ fn map_bam(
     proc: &Processor,
     threads: usize,
     batch_size: usize,
+    clipped: &AtomicBool,
 ) -> Result<()> {
-    use crate::bam_input::{Batch, decode};
+    use crate::bam_input::Batch;
     let (to_workers, batches) = std::sync::mpsc::sync_channel::<Batch>(2 * threads);
     // (the workers alone hold the receiving end, so that once they all stop, the reader does)
     let batches = Arc::new(Mutex::new(batches));
-    // (records that are not the read's primary record are skipped; a record with hard clips
-    // holds only part of its read, which is mapped as it is, with a warning)
-    let clipped = AtomicBool::new(false);
     std::thread::scope(|s| -> Result<()> {
         let reader = s.spawn(move || -> Result<()> {
             loop {
@@ -1031,25 +1384,16 @@ fn map_bam(
         let workers: Vec<_> = (0..threads)
             .map(|_| {
                 let mut p = proc.clone();
-                let (batches, clipped) = (batches.clone(), &clipped);
+                let batches = batches.clone();
                 s.spawn(move || -> Result<()> {
                     let (mut seq, mut qual) = (Vec::new(), Vec::new());
                     loop {
                         let next = batches.lock().unwrap().recv();
                         let Ok(b) = next else { break };
                         for r in b.records() {
-                            let Some(d) = decode(r, &mut seq, &mut qual) else {
-                                anyhow::bail!("a BAM record that is not valid");
-                            };
-                            if d.flag & 0x900 != 0 {
+                            let Some(d) = bam_read(r, &mut seq, &mut qual, clipped)? else {
                                 continue;
-                            }
-                            if d.clipped && !clipped.swap(true, Ordering::Relaxed) {
-                                log::warn!(
-                                    "the input has records with hard clips (the first: {}): only the bases they hold are mapped",
-                                    String::from_utf8_lossy(d.name)
-                                );
-                            }
+                            };
                             p.tags.clear();
                             if p.rec.opts.copy_tags != CopyTags::None {
                                 for e in splice::dna_tags::aux_entries(d.aux) {
