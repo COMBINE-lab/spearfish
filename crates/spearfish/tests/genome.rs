@@ -292,3 +292,133 @@ fn annotation_from_models_and_bad_annotations() {
     assert!(e.contains("chr1") && e.contains("toy"), "{e}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Random bases from a fixed seed.
+fn random_bases(n: usize, seed: u64) -> Vec<u8> {
+    let mut s = seed;
+    (0..n)
+        .map(|_| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            b"ACGT"[(s >> 33) as usize & 3]
+        })
+        .collect()
+}
+
+/// Reference span and read length a CIGAR covers.
+fn cigar_spans(cigar: &[CigarOp]) -> (u32, u32) {
+    cigar.iter().fold((0, 0), |(t, q), op| match *op {
+        CigarOp::Match(n) => (t + n, q + n),
+        CigarOp::Insertion(n) | CigarOp::SoftClip(n) => (t, q + n),
+        CigarOp::Deletion(n) | CigarOp::Intron(n) => (t + n, q),
+    })
+}
+
+#[test]
+fn alignments_stay_on_their_sequence() {
+    // Sequences lie end to end in the index. A read made of the end of one sequence and the
+    // start of the next must not align across the join: what belongs to the other sequence
+    // is clipped, in every output and at either end of a sequence.
+    let seqs = [
+        ("s0", random_bases(5000, 1)),
+        ("s1", random_bases(4000, 2)),
+        ("s2", random_bases(5000, 3)),
+    ];
+    let mut fasta = String::new();
+    for (name, s) in &seqs {
+        fasta += &format!(">{name}\n{}\n", std::str::from_utf8(s).unwrap());
+    }
+    let index = GenomeIndex::build_from_reader(fasta.as_bytes(), &GenomeIndexOptions::default()).unwrap();
+    let cat = |a: &[u8], b: &[u8]| [a, b].concat();
+    let (s0, s1, s2) = (&seqs[0].1, &seqs[1].1, &seqs[2].1);
+    // (read, sequence, start, end and clipped bases before and after of the expected primary;
+    // where a junction is placed, a few bases either side can go to either exon)
+    let reads: Vec<(&str, Vec<u8>, [u32; 5])> = vec![
+        // past the end of s0 into s1
+        ("end", cat(&s0[3500..], &s1[..200]), [0, 3500, 5000, 0, 200]),
+        // mostly the start of s1, with the end of s0 before it
+        ("start", cat(&s0[4800..], &s1[..1500]), [1, 0, 1500, 200, 0]),
+        // the end of s1 and, after a stretch as long as an intron, the start of s2
+        (
+            "apart",
+            cat(&s1[2000..3000], &s2[1000..1700]),
+            [1, 2000, 3000, 0, 700],
+        ),
+    ];
+    for base_level in [BaseLevel::Blocks, BaseLevel::Edits, BaseLevel::Affine] {
+        let mut opts = SpliceOptions::preset(Preset::Ont);
+        opts.base_level = base_level;
+        opts.max_hits = 3;
+        let mapper = SplicedMapper::new(index.clone(), &opts);
+        for (name, seq, [rid, ts, te, clip_l, clip_r]) in &reads {
+            for rev in [false, true] {
+                let what = format!("{name} rev {rev} {base_level:?}");
+                let read = if rev { revcomp(seq) } else { seq.clone() };
+                let r = mapper.map(&read);
+                assert!(!r.alignments.is_empty(), "{what}");
+                for a in &r.alignments {
+                    let len = mapper.index().seq_len(a.seq);
+                    assert!(
+                        a.target_start < a.target_end && a.target_end <= len,
+                        "{what}: {a:?}"
+                    );
+                    assert!(a.blocks().all(|b| b.target_end <= len), "{what}: {a:?}");
+                    let (t, q) = cigar_spans(&a.cigar(r.len));
+                    assert_eq!((t, q), (a.target_end - a.target_start, r.len), "{what}: {a:?}");
+                }
+                let a = &r.alignments[0];
+                let slack = if *name == "apart" { 10 } else { 0 };
+                assert_eq!((a.seq, a.target_start, a.reverse), (*rid, *ts, rev), "{what}");
+                assert!(
+                    a.target_end <= *te && a.target_end + slack >= *te,
+                    "{what}: {a:?}"
+                );
+                // the clipped bases, on the read as sequenced
+                let (l, rr) = if rev {
+                    (*clip_r, *clip_l)
+                } else {
+                    (*clip_l, *clip_r)
+                };
+                let (cl, cr) = (a.query_start, r.len - a.query_end);
+                assert!(
+                    cl >= l && cl <= l + slack && cr >= rr && cr <= rr + slack,
+                    "{what}: {a:?}"
+                );
+                // PAF: target end within the target length
+                let mut paf = Vec::new();
+                output::paf_lines(&mut paf, name, &r, mapper.index());
+                for line in String::from_utf8(paf).unwrap().lines() {
+                    let f: Vec<u32> = line
+                        .split('\t')
+                        .skip(6)
+                        .take(3)
+                        .map(|x| x.parse().unwrap())
+                        .collect();
+                    assert!(f[1] < f[2] && f[2] <= f[0], "{what}: {line}");
+                }
+                // SAM: the position and CIGAR stay within the sequence's length
+                let mut sam = Vec::new();
+                output::sam_records(&mut sam, name, &read, None, &r, mapper.index());
+                for line in String::from_utf8(sam).unwrap().lines() {
+                    let f: Vec<&str> = line.split('\t').collect();
+                    let rid = seqs.iter().position(|s| s.0 == f[2]).unwrap();
+                    let pos: u32 = f[3].parse().unwrap();
+                    let (mut span, mut n) = (0u32, 0u32);
+                    for c in f[5].bytes() {
+                        match c {
+                            b'0'..=b'9' => n = 10 * n + (c - b'0') as u32,
+                            _ => {
+                                if matches!(c, b'M' | b'D' | b'N' | b'=' | b'X') {
+                                    span += n;
+                                }
+                                n = 0;
+                            }
+                        }
+                    }
+                    assert!(pos - 1 + span <= seqs[rid].1.len() as u32, "{what}: {line}");
+                }
+            }
+        }
+    }
+}
