@@ -90,6 +90,12 @@ fn main() -> anyhow::Result<()> {
     opt.sample_scale = std::env::var("DNA_NO_SCALE").is_err();
     opt.skip_unsure = std::env::var("DNA_NO_SKIP").is_err();
     opt.onward = std::env::var("DNA_NO_ONWARD").is_err();
+    opt.gaps_as_events = std::env::var("DNA_NO_EVENTS").is_err();
+    opt.longest_first = std::env::var("DNA_NO_LONGEST").is_err();
+    if let Some(v) = env("DNA_PER_PLACE") {
+        opt.per_place = v as u32;
+    }
+    opt.retry_by_cover = std::env::var("DNA_NO_COVER").is_err();
     opt.twin_places = std::env::var("DNA_NO_TWIN").is_err();
     if let Some(v) = std::env::var("DNA_DIVERGENCE")
         .ok()

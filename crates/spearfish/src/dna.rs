@@ -740,7 +740,7 @@ fn spread<T: Send, S: Send>(
     states: &mut [S],
     work: impl Fn(&mut S, &mut [T]) -> Result<()> + Sync,
 ) -> Result<()> {
-    let chunks = Mutex::new(items.chunks_mut(4));
+    let chunks = Mutex::new(items.chunks_mut(1));
     std::thread::scope(|sc| {
         let workers: Vec<_> = states
             .iter_mut()

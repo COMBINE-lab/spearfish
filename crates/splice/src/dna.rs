@@ -132,6 +132,20 @@ pub struct DnaOptions {
     /// Pieces that go on along the line of the piece beside them are not counted against
     /// `max_places` and `max_records`.
     pub onward: bool,
+    /// A read gets one more stretch placed and one more record than `max_places` and
+    /// `max_records` for every this many bases (0: none). A read of a hundred thousand bases
+    /// has more stretches that do not align than one of ten thousand, each of which splits
+    /// it.
+    pub per_place: u32,
+    /// Of the stretches of a read still to place, the longest is placed next (off: the one
+    /// found last).
+    pub longest_first: bool,
+    /// A piece beside another is kept if it mostly matches, with each long gap counted as in
+    /// a score (off: by its length).
+    pub gaps_as_events: bool,
+    /// The second try of a read as a noisy one does not stand if its first record gains fewer
+    /// read bases than its records together lose against those of the first try.
+    pub retry_by_cover: bool,
     /// Two extensions that end or start at the same base of read and genome are one place.
     pub twin_places: bool,
     /// How far the sample is expected to differ from the reference beyond the errors of
@@ -186,6 +200,10 @@ impl Default for DnaOptions {
             onward: true,
             divergence: 0.0,
             twin_places: true,
+            retry_by_cover: true,
+            per_place: 16_384,
+            longest_first: true,
+            gaps_as_events: true,
         }
     }
 }
@@ -228,17 +246,20 @@ pub struct DnaHit {
     /// occurrences of any seed that voted for it.
     pub unique: u32,
     pub min_occ: u32,
-    /// As `rival` and `second`, of places whose alignments hold read bases that this one
-    /// holds too (half or more of the shorter of the two). A place tried that holds another
+    /// As `rival`, `second` and `untried`, of places for read bases that this alignment
+    /// holds too: a place tried with half or more of the shorter of the two alignments in
+    /// common, and of a place not tried the seeds that lie in this alignment's part of the
+    /// read. A place tried that holds another
     /// part of the read is a rival in a sample of the reference's own kind: there, a read
     /// whose parts lie in different places is most often a read of a repeat, placed
     /// wrongly. A sample that diverges from the reference has sequence where the
     /// reference has none (mobile elements, rearrangements): a read across such sequence
     /// has that part at a copy elsewhere, and the rest of it is no less surely where it
     /// is. So for a divergent sample ([`DnaOptions::divergence`] above 0) the mapping
-    /// quality is made from these two.
+    /// quality is made from these three.
     pub rival_over: i32,
     pub second_over: u32,
+    pub untried_over: u32,
     /// The share of the read's bases expected to be wrong: what its qualities say, or
     /// [`DnaOptions::typical_error`] when they say nothing.
     pub error: f32,
@@ -445,6 +466,7 @@ struct Piece {
     /// [`DnaHit::rival_over`]).
     rival_over: i32,
     second_over: u32,
+    untried_over: u32,
     /// What the same line is worth past a stretch that read and genome both skip (kept apart
     /// from the piece; see `walk`).
     more: i32,
@@ -1372,6 +1394,7 @@ impl DnaMapper {
             untried_far: 0,
             rival_over: 0,
             second_over: 0,
+            untried_over: 0,
             more: 0,
         }
     }
@@ -1808,7 +1831,7 @@ impl DnaMapper {
         let mut untried = sc.bins.get(MOST_BINS).map_or(0, |b| b.n);
         let past = untried;
         // (the bins passed over, to tell afterwards which of them lie beside the place chosen)
-        let mut skipped: Vec<(u32, u32)> = Vec::new();
+        let mut skipped: Vec<(u32, u32, u32, u32)> = Vec::new();
         // (where in the sorted votes the bin of each place tried lies)
         let mut spans: Vec<(u32, u32)> = Vec::new();
         if opt.trace {
@@ -1859,7 +1882,7 @@ impl DnaMapper {
             // seeds, and each of its bins counts)
             if tried.len() >= 2 && n * 20 < cast[o] {
                 untried = untried.max(n);
-                skipped.push((key, n));
+                skipped.push((key, n, lo, hi));
                 note(&this, "weak");
                 continue;
             }
@@ -1890,7 +1913,7 @@ impl DnaMapper {
                 && !contest
             {
                 untried = untried.max(n);
-                skipped.push((key, n));
+                skipped.push((key, n, lo, hi));
                 note(&this, "count");
                 continue;
             }
@@ -1933,7 +1956,7 @@ impl DnaMapper {
             };
             if (sc.cells >= sc.budget || sc.walks >= most_walks) && !tried.is_empty() {
                 untried = untried.max(n);
-                skipped.push((key, n));
+                skipped.push((key, n, lo, hi));
                 note(&this, "budget");
                 continue;
             }
@@ -2079,8 +2102,31 @@ impl DnaMapper {
         };
         let untried_far = skipped
             .iter()
-            .filter(|&&(key, _)| !beside(key))
-            .map(|&(_, n)| n)
+            .filter(|&&(key, ..)| !beside(key))
+            .map(|&(_, n, ..)| n)
+            .max()
+            .unwrap_or(0)
+            .max(past);
+        // (the seeds of a bin that lie in the part of the read that the best alignment holds:
+        // the others vote for a place of another part of the read)
+        let within = |key: u32, n: u32, lo: u32, hi: u32| {
+            let reverse = key >> 24 == 1;
+            let (mut seeds, mut last) = (0u32, 0u32);
+            for &v in &sc.votes[lo as usize..hi as usize] {
+                let id = vote_id(v);
+                if id != last {
+                    last = id;
+                    let (q, l, _) = sc.voters[id as usize];
+                    let mid = if reverse { len - q - l / 2 } else { q + l / 2 };
+                    seeds += (ba <= mid && mid < bb) as u32;
+                }
+            }
+            seeds.min(n)
+        };
+        let untried_over = skipped
+            .iter()
+            .filter(|&&(key, ..)| !beside(key))
+            .map(|&(key, n, lo, hi)| within(key, n, lo, hi))
             .max()
             .unwrap_or(0)
             .max(past);
@@ -2090,7 +2136,7 @@ impl DnaMapper {
             .map(|p| p.votes)
             .max()
             .unwrap_or(0)
-            .max(untried_far);
+            .max(untried_over);
         let second_far = tried
             .iter()
             .filter(|p| !same_place(p))
@@ -2099,7 +2145,7 @@ impl DnaMapper {
             .unwrap_or(0)
             .max(untried_far);
         (best.untried_far, best.second_far) = (untried_far, second_far);
-        best.second_over = second_over;
+        (best.second_over, best.untried_over) = (second_over, untried_over);
         // What the vote alone says about other places: the strongest other bin, tried or
         // not, and how rare the seeds of this one are.
         best.second = tried.iter().map(|p| p.votes).max().unwrap_or(0).max(untried);
@@ -2143,6 +2189,7 @@ impl DnaMapper {
                 best.untried = scale(best.untried);
                 best.second_far = scale(best.second_far);
                 best.second_over = scale(best.second_over);
+                best.untried_over = scale(best.untried_over);
                 best.untried_far = scale(best.untried_far);
                 best.cast = scale(best.cast);
             }
@@ -2224,7 +2271,24 @@ impl DnaMapper {
         sc.again = true;
         let again = self.map_once(read, sc);
         sc.again = false;
-        if again.first().map_or(0, |h| h.qe - h.qs) > placed {
+        // (the read bases in any record)
+        let cover = |hits: &[DnaHit]| {
+            let mut spans: Vec<(u32, u32)> = hits.iter().map(|h| (h.qs, h.qe)).collect();
+            spans.sort_unstable();
+            let (mut bases, mut end) = (0u64, 0);
+            for (a, b) in spans {
+                bases += b.saturating_sub(a.max(end)) as u64;
+                end = end.max(b);
+            }
+            bases
+        };
+        // The second try stands if its first record holds more of the read, unless it gains
+        // less there than it loses of what the first try had placed in other records: the
+        // second try looks at few places, and a read of several parts that each align well is
+        // not a noisy read.
+        let gain = again.first().map_or(0, |h| h.qe - h.qs).saturating_sub(placed) as u64;
+        let loss = cover(&hits).saturating_sub(cover(&again));
+        if gain > 0 && (!self.opt.retry_by_cover || gain >= loss) {
             again
         } else {
             hits
@@ -2254,8 +2318,22 @@ impl DnaMapper {
         sc.budget = opt.cells_per_base * noise * noise * len as u64 + 100_000;
         // (pieces that went on along the line of the piece beside them; see below)
         let mut onward = 0usize;
-        while let Some((r, near)) = todo.pop() {
-            if pieces.len() - onward >= opt.max_records || sc.places >= opt.max_places {
+        // (a long read has room for more parts: one more place and record for every `per_place`
+        // bases)
+        let room = if opt.per_place > 0 { len / opt.per_place } else { 0 };
+        loop {
+            // (the longest stretch first: where the allowance runs out, what is left unplaced
+            // are the short stretches; of two as long, the one found last)
+            let next = if opt.longest_first {
+                (0..todo.len()).rev().max_by_key(|&i| todo[i].0.1 - todo[i].0.0)
+            } else {
+                todo.len().checked_sub(1)
+            };
+            let Some((r, near)) = next.map(|i| todo.remove(i)) else {
+                break;
+            };
+            if pieces.len() - onward >= opt.max_records + room as usize || sc.places >= opt.max_places + room
+            {
                 break;
             }
             sc.places += 1;
@@ -2302,8 +2380,26 @@ impl DnaMapper {
             let mut ends: [Option<(usize, i64)>; 2] = [None, None];
             for p in [p] {
                 let aligned = p.qb - p.qa;
-                // (a piece beside another must stand on its own: long enough and mostly matching)
-                if !first && (aligned < opt.min_rest.min(80) || p.edits * sc.poor.min(5) > aligned) {
+                // (a piece beside another must stand on its own: long enough and mostly matching.
+                // A long insertion or deletion inside it is one difference, not its length in
+                // edits: gaps count as they do in a score)
+                let differences = if opt.gaps_as_events {
+                    p.ops
+                        .iter()
+                        .map(|c| {
+                            if c & 15 == X {
+                                c >> 4
+                            } else if c & 15 == M {
+                                0
+                            } else {
+                                place_gap(c >> 4)
+                            }
+                        })
+                        .sum()
+                } else {
+                    p.edits
+                };
+                if !first && (aligned < opt.min_rest.min(80) || differences * sc.poor.min(5) > aligned) {
                     continue;
                 }
                 let (qs, qe) = if p.o == 0 {
@@ -2481,6 +2577,7 @@ impl DnaMapper {
             } else {
                 y.second_over
             },
+            untried_over: x.untried_over.max(y.untried_over),
             more: x.more + y.more,
         })
     }
@@ -2829,6 +2926,7 @@ impl DnaMapper {
                 min_occ: p.min_occ,
                 rival_over: p.rival_over,
                 second_over: p.second_over,
+                untried_over: p.untried_over,
                 error: sc.error,
                 edit_cost: sc.edit_cost,
             });
@@ -2862,8 +2960,14 @@ impl DnaMapper {
 /// diverges as much as it is noisy, one at a copy by more), when much of its
 /// alignment lies in long gaps, when few bases are aligned, and when part of the read is
 /// left out (of a primary record: the rest may fit another place whole). A place with a
-/// rival within one edit is written as a toss whatever the model says. Divergence counts
-/// only beyond that of the sample (`sample`, see [`DnaOptions::divergence`]).
+/// rival within one edit is written as a toss whatever the model says.
+///
+/// In a sample that diverges from the reference (`sample` above 0, see
+/// [`DnaOptions::divergence`]) divergence counts only beyond that of the sample, rivals and
+/// votes are those of places for the same read bases ([`DnaHit::rival_over`]), long gaps
+/// count for nothing and a part of the read left out for half: all of these are what such
+/// a sample looks like at the right place. Reads of a donor genome with both divergence
+/// and structural variants, and reads of a sample far from its reference, were the check.
 ///
 /// The weights were fitted on simulated HiFi and ONT reads of two human assemblies, half of
 /// them cut to 150 to 8,000 bases, together with real reads of both kinds labelled by two
@@ -2885,10 +2989,10 @@ fn quality(h: &DnaHit, qlen: u32, sample: f32) -> u8 {
         return 0;
     }
     // (in a divergent sample, only places for the same read bases are rivals)
-    let (rival, second) = if sample > 0.0 {
-        (h.rival_over, h.second_over)
+    let (rival, second, untried) = if sample > 0.0 {
+        (h.rival_over, h.second_over, h.untried_over)
     } else {
-        (h.rival, h.second)
+        (h.rival, h.second, h.untried)
     };
     let (score, rival_score) = (h.score as f64, rival.clamp(0, h.score) as f64);
     let has = (rival > 0) as u8 as f64;
@@ -2903,11 +3007,20 @@ fn quality(h: &DnaHit, qlen: u32, sample: f32) -> u8 {
     };
     let votes = h.votes as f64;
     let over_second = (votes - second as f64).max(0.0);
-    let over_untried = (votes - h.untried as f64).max(0.0);
+    let over_untried = (votes - untried as f64).max(0.0);
     let divergence = gap_compressed(&h.ops);
     let excess = (excess_of(divergence, h.error) - sample as f64).max(0.0);
     // (the bases of gaps past the first of each, over the aligned bases)
     let in_gaps = ((h.edits as f64 - divergence * aligned) / aligned).max(0.0);
+    // A sample that diverges from the reference differs from it in structure as well: long
+    // insertions and deletions, and sequence the reference lacks, which leaves part of a
+    // read out of its alignment. There, long gaps say nothing against a place, and a part
+    // left out says half as much.
+    let (in_gaps, share) = if sample > 0.0 {
+        (0.0, (1.0 + share) / 2.0)
+    } else {
+        (in_gaps, share)
+    };
     let x = W[0]
         + W[1] * over_second.min(4.0) / 4.0
         + W[2] * (h.min_occ.clamp(1, 256) as f64).log2() / 8.0
@@ -3025,8 +3138,8 @@ fn cigar_text(h: &DnaHit, qlen: u32, eqx_clip: (u8, u8), out: &mut Vec<u8>) {
 /// The PAF line of a record: the twelve columns, then `tp:A:P`, `NM`, `AS`, what the mapping
 /// quality is made from (`nv` seeds that voted, `rv` the rival's score, `nc` seeds cast, `nu`
 /// votes of the strongest untried place, `nr` close rivals, `sb` votes of the strongest other
-/// place, `u1` seeds that occur once, `mo` fewest occurrences of a seed, `ro` and `so` as `rv`
-/// and `sb` of places for the same read bases, `de` divergence with each gap counted once,
+/// place, `u1` seeds that occur once, `mo` fewest occurrences of a seed, `ro`, `so` and `uo` as
+/// `rv`, `sb` and `nu` of places for the same read bases, `de` divergence with each gap counted once,
 /// `er` the error the read claims) and `cg:Z` (without clips).
 pub fn paf_line(ix: &GenomeIndex, name: &str, qlen: u32, h: &DnaHit, out: &mut Vec<u8>) {
     use std::io::Write as _;
@@ -3042,7 +3155,7 @@ pub fn paf_line(ix: &GenomeIndex, name: &str, qlen: u32, h: &DnaHit, out: &mut V
     debug_assert!(qspan == h.qe - h.qs && tspan == h.te - h.ts);
     let _ = write!(
         out,
-        "{name}\t{qlen}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\ttp:A:P\tNM:i:{}\tAS:i:{}\tnv:i:{}\trv:i:{}\tnc:i:{}\tnu:i:{}\tnr:i:{}\tsb:i:{}\tu1:i:{}\tmo:i:{}\tro:i:{}\tso:i:{}\tde:f:{:.5}\ter:f:{:.5}\tcg:Z:",
+        "{name}\t{qlen}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\ttp:A:P\tNM:i:{}\tAS:i:{}\tnv:i:{}\trv:i:{}\tnc:i:{}\tnu:i:{}\tnr:i:{}\tsb:i:{}\tu1:i:{}\tmo:i:{}\tro:i:{}\tso:i:{}\tuo:i:{}\tde:f:{:.5}\ter:f:{:.5}\tcg:Z:",
         h.qs,
         h.qe,
         if h.reverse { '-' } else { '+' },
@@ -3065,6 +3178,7 @@ pub fn paf_line(ix: &GenomeIndex, name: &str, qlen: u32, h: &DnaHit, out: &mut V
         h.min_occ,
         h.rival_over,
         h.second_over,
+        h.untried_over,
         gap_compressed(&h.ops),
         h.error,
     );
