@@ -355,6 +355,13 @@ const NOISY_DIVERGENCE: f64 = 0.03;
 /// median error too before the reads are called noisy. It lies between what the noisiest reads
 /// of recent chemistries claim and what reads of about 95% identity claim.
 const NOISY_QUALITY_AGREES: f64 = 0.025;
+/// Reads without qualities can say nothing of their own noise, but their differences from the
+/// genome can: sequencing errors are mostly inserted and deleted bases, and the differences of a
+/// sample from the reference are mostly substitutions. Of the differences of noisy reads
+/// (each gap counted once), fewer than half are substitutions; of those of clean reads of a
+/// divergent sample, well over half. Under this share the differences are taken for read
+/// noise.
+const NOISE_SUBSTITUTIONS: f64 = 0.55;
 /// With too few reads placed with confidence to measure, the qualities alone call the reads
 /// noisy from this median claimed error, far above what reads of recent chemistries claim.
 const NOISY_QUALITY_ALONE: f64 = 0.05;
@@ -456,12 +463,30 @@ fn divergence(h: &DnaHit) -> Option<f64> {
     (cols > long).then(|| edits as f64 / (cols - long) as f64)
 }
 
+/// The substitutions of a record and its insertions and deletions of under [`LONG_GAP`] bases,
+/// each counted once.
+fn differences(h: &DnaHit) -> (u64, u64) {
+    let (mut gap_bases, mut gaps) = (0u64, 0u64);
+    for &c in &h.ops {
+        let (n, op) = ((c >> 4) as u64, c & 15);
+        // (BAM operation codes: 1 and 2 are an insertion and a deletion)
+        if op == 1 || op == 2 {
+            gap_bases += n;
+            gaps += (n < LONG_GAP) as u64;
+        }
+    }
+    ((h.edits as u64).saturating_sub(gap_bases), gaps)
+}
+
 /// Noise statistics of reads, gathered while they are mapped (see [`NoiseSummary`]).
 #[derive(Clone, Debug, Default)]
 pub struct DnaNoise {
     reads: u64,
     qual: Hist,
     div: Hist,
+    /// Substitutions and short gaps of the reads placed with confidence.
+    substitutions: u64,
+    gaps: u64,
 }
 
 impl DnaNoise {
@@ -478,6 +503,9 @@ impl DnaNoise {
         }
         if let Some(d) = hits.first().and_then(divergence) {
             self.div.add(d);
+            let (x, g) = differences(&hits[0]);
+            self.substitutions += x;
+            self.gaps += g;
         }
     }
 
@@ -486,12 +514,15 @@ impl DnaNoise {
         self.reads += o.reads;
         self.qual.merge(&o.qual);
         self.div.merge(&o.div);
+        self.substitutions += o.substitutions;
+        self.gaps += o.gaps;
     }
 
     fn clear(&mut self) {
         self.reads = 0;
         self.qual.0.fill(0);
         self.div.0.fill(0);
+        (self.substitutions, self.gaps) = (0, 0);
     }
 
     /// Reads placed with confidence so far.
@@ -510,6 +541,8 @@ impl DnaNoise {
             confident_reads: self.div.n(),
             divergence_median: self.div.median(),
             divergence_from_3pct: self.div.share_from(NOISY_DIVERGENCE),
+            substitution_share: (self.substitutions + self.gaps > 0)
+                .then(|| self.substitutions as f64 / (self.substitutions + self.gaps) as f64),
             verdict: NoiseVerdict::Unknown,
         };
         s.verdict = s.decide(min_reads);
@@ -552,6 +585,11 @@ pub struct NoiseSummary {
     pub divergence_median: Option<f64>,
     /// The share of those reads at 3% or more.
     pub divergence_from_3pct: Option<f64>,
+    /// Of the differences of those reads from the genome (each insertion or deletion of under
+    /// 50 bases counted once), the share that are substitutions. Sequencing errors are mostly
+    /// insertions and deletions; the differences of a sample from the reference are mostly
+    /// substitutions.
+    pub substitution_share: Option<f64>,
     /// What the statistics say.
     pub verdict: NoiseVerdict,
 }
@@ -559,14 +597,20 @@ pub struct NoiseSummary {
 impl NoiseSummary {
     /// The verdict, from at least `min_reads` reads. The divergence of reads placed with
     /// confidence is the direct evidence; qualities, where they vary, must agree with it (or,
-    /// with too few reads placed with confidence, decide alone at a higher bar).
+    /// with too few reads placed with confidence, decide alone at a higher bar). Without
+    /// qualities, the kind of the differences must agree: mostly insertions and deletions, as
+    /// sequencing errors are, and not mostly substitutions, as a divergent sample shows.
     fn decide(&self, min_reads: u64) -> NoiseVerdict {
         let q = self
             .quality_error_median
             .filter(|_| self.reads_with_qualities >= min_reads.max(1));
         match self.divergence_median {
             Some(d) if self.confident_reads >= min_reads.max(1) => {
-                if d >= NOISY_DIVERGENCE && q.is_none_or(|q| q >= NOISY_QUALITY_AGREES) {
+                let agrees = match q {
+                    Some(q) => q >= NOISY_QUALITY_AGREES,
+                    None => self.substitution_share.is_none_or(|s| s < NOISE_SUBSTITUTIONS),
+                };
+                if d >= NOISY_DIVERGENCE && agrees {
                     NoiseVerdict::Noisy
                 } else {
                     NoiseVerdict::Recent
@@ -607,6 +651,11 @@ impl NoiseSummary {
                 pct(self.quality_error_median),
                 pct(self.quality_error_over_5pct)
             );
+        } else if let Some(s) = self.substitution_share {
+            t += &format!(
+                "; no base qualities; {:.0}% of the differences are substitutions",
+                100.0 * s
+            );
         }
         t
     }
@@ -618,7 +667,8 @@ impl NoiseSummary {
              better), and these reads look noisier ({}): {}. For ONT R9 or PacBio CLR reads, use \
              another mapper (such as minimap2 -x map-ont or -x map-pb); for ONT reads of about 95% \
              identity, --preset ont-noisy is a setting to try. If the sample itself differs this \
-             much from the reference, ignore this warning.",
+             much from the reference, ignore this warning (the differences of such a sample are \
+             mostly substitutions, those of noisy reads mostly insertions and deletions).",
             if early {
                 format!("first {} reads; the run goes on", self.reads)
             } else {
@@ -638,7 +688,9 @@ impl NoiseSummary {
 // beyond doubt on other grounds (see `splice::dna::sample_excess`) show how much divergence the
 // sample has beyond read errors; nine in ten of them lie under the value taken. A sample of the
 // reference's own kind has almost no such divergence, and for it the value is 0, so that
-// nothing changes. The value must not depend on which thread maps which read, so it is fixed
+// nothing changes. Reads noisier than they claim (noisy reads without qualities) show such
+// divergence too, but theirs is mostly insertions and deletions where a sample's is mostly
+// substitutions: for them the value is 0 as well. The value must not depend on which thread maps which read, so it is fixed
 // from the first reads in file order before any record is written, and holds for all reads.
 
 /// The first reads of a file measure the sample's divergence: until this many are placed
@@ -652,7 +704,7 @@ const SAMPLE_MIN_SURE: u64 = 100;
 /// The share of those reads whose excess divergence lies under the value taken.
 const SAMPLE_QUANTILE: f64 = 0.9;
 /// A sample counts as divergent from this value on; under it the value is 0. Samples of the
-/// reference's own kind measure a few tenths of a percent at most.
+/// reference's own kind measure far less.
 const SAMPLE_DIVERGENT: f64 = 0.01;
 /// Reads mapped at a time while the sample is measured, and their bases at most.
 #[cfg(feature = "fasta")]
@@ -675,8 +727,13 @@ pub struct SampleDivergence {
     /// supported place tried, and 1,000 bases or more aligned.
     pub sure_reads: u64,
     /// The divergence beyond read errors that nine in ten of those reads lie under. It is the
-    /// value in use if it reaches 1% and there are 100 such reads; otherwise the value is 0.
+    /// value in use if it reaches 1%, there are 100 such reads, and their differences are
+    /// mostly substitutions; otherwise the value is 0.
     pub excess: Option<f64>,
+    /// Of the differences of those reads from the genome (each short insertion or deletion
+    /// counted once), the share that are substitutions: under 55%, the differences are taken
+    /// for read noise that the reads do not own up to, not for the sample's.
+    pub substitution_share: Option<f64>,
 }
 
 /// The measurement of [`SampleDivergence`] over reads in file order.
@@ -685,6 +742,9 @@ struct SampleMeter {
     reads: u64,
     bases: u64,
     excess: Hist,
+    /// Substitutions and short gaps of the reads placed beyond doubt.
+    substitutions: u64,
+    gaps: u64,
 }
 
 impl SampleMeter {
@@ -694,6 +754,9 @@ impl SampleMeter {
         self.bases += len as u64;
         if let Some(x) = hits.first().and_then(splice::dna::sample_excess) {
             self.excess.add(x as f64);
+            let (x, g) = differences(&hits[0]);
+            self.substitutions += x;
+            self.gaps += g;
         }
         self.done()
     }
@@ -707,14 +770,20 @@ impl SampleMeter {
     fn result(&self) -> SampleDivergence {
         let sure = self.excess.n();
         let excess = self.excess.quantile(SAMPLE_QUANTILE);
+        let all = self.substitutions + self.gaps;
+        let substitution_share = (all > 0).then(|| self.substitutions as f64 / all as f64);
+        // (differences that are mostly insertions and deletions are read noise beyond what
+        // the reads claim, as of noisy reads without qualities: not the sample's)
+        let sample = substitution_share.is_none_or(|s| s >= NOISE_SUBSTITUTIONS);
         SampleDivergence {
             value: excess
-                .filter(|&x| sure >= SAMPLE_MIN_SURE && x >= SAMPLE_DIVERGENT)
+                .filter(|&x| sample && sure >= SAMPLE_MIN_SURE && x >= SAMPLE_DIVERGENT)
                 .unwrap_or(0.0),
             measured: true,
             reads: self.reads,
             sure_reads: sure,
             excess,
+            substitution_share,
         }
     }
 }
@@ -1265,7 +1334,13 @@ fn measure(
     mut more: impl FnMut(&mut Vec<Held>) -> Result<bool>,
 ) -> Result<()> {
     let mapper = proc.mapper.clone();
-    let mut scratch: Vec<DnaScratch> = (0..threads).map(|_| DnaScratch::default()).collect();
+    let mut scratch: Vec<DnaScratch> = (0..threads)
+        .map(|_| {
+            let mut s = DnaScratch::default();
+            s.set_pending(true);
+            s
+        })
+        .collect();
     let mut held: Vec<Held> = Vec::new();
     let mut end = false;
     while !end && !meter.done() {
@@ -1308,7 +1383,7 @@ fn measure(
     let value = d.value as f32;
     spread(&mut held, &mut writers, |p, reads| {
         for r in reads.iter_mut() {
-            splice::dna::requalify(&mut r.hits, r.seq.len() as u32, value);
+            mapper.inner.requalify(&mut r.hits, r.seq.len() as u32, value);
             std::mem::swap(&mut p.tags, &mut r.tags);
             p.emit(&r.id, &r.seq, r.qual.as_deref(), r.quality_error, &r.hits)?;
         }
@@ -1588,13 +1663,81 @@ mod tests {
     #[test]
     fn constant_qualities_are_ignored() {
         let mut noise = DnaNoise::default();
-        let bad = hit(10_000, 600, &[], 60);
+        // (200 substitutions and 400 short gaps: the differences of noisy reads)
+        let gaps: Vec<i32> = (0..400).map(|i| if i % 2 == 0 { 1 } else { -1 }).collect();
+        let bad = hit(10_000, 200, &gaps, 60);
         for _ in 0..200 {
             noise.add_read(Some(b"IIIIII"), Some(1e-4), std::slice::from_ref(&bad));
         }
         let s = noise.summary(NOISE_MIN_READS);
         assert_eq!((s.reads_with_qualities, s.quality_error_median), (0, None));
         assert_eq!(s.verdict, NoiseVerdict::Noisy);
-        assert!(!s.evidence().contains("qualities"));
+        assert!(
+            s.evidence()
+                .contains("no base qualities; 33% of the differences are substitutions")
+        );
+    }
+
+    /// Without qualities, differences that are mostly substitutions are the sample's: the reads
+    /// are not called noisy, and the same differences measure the sample's divergence.
+    #[test]
+    fn a_divergent_sample_without_qualities_is_not_noisy_reads() {
+        let mut noise = DnaNoise::default();
+        let gaps: Vec<i32> = (0..60).map(|i| if i % 2 == 0 { 1 } else { -1 }).collect();
+        let far = hit(10_000, 300, &gaps, 60);
+        for _ in 0..200 {
+            noise.add_read(None, None, std::slice::from_ref(&far));
+        }
+        let s = noise.summary(NOISE_MIN_READS);
+        assert!(s.divergence_median.unwrap() >= NOISY_DIVERGENCE);
+        assert!((s.substitution_share.unwrap() - 300.0 / 360.0).abs() < 1e-9);
+        assert_eq!(s.verdict, NoiseVerdict::Recent);
+    }
+
+    /// The sample's divergence: nine in ten of the reads placed beyond doubt lie under it; it is
+    /// 0 for a sample of the reference's kind, for too few reads, and for differences that are
+    /// mostly insertions and deletions.
+    #[test]
+    fn the_sample_divergence_is_measured_on_sure_reads() {
+        // (as `hit`, with the mismatches as an operation of their own, as mapped reads have)
+        let sure = |x: u32, gaps: &[i32]| {
+            let mut h = hit(10_000, x, gaps, 60);
+            h.ops[0] = (10_000 - x) << 4;
+            h.ops.insert(1, x << 4 | 8);
+            (h.votes, h.error) = (20, 0.001);
+            h
+        };
+        let measure = |hits: &[DnaHit], n: usize| {
+            let mut m = SampleMeter::default();
+            for i in 0..n {
+                m.add(10_000, std::slice::from_ref(&hits[i % hits.len()]));
+            }
+            m.result()
+        };
+        // nine reads in ten at 3%, one at 6%
+        let mut reads: Vec<DnaHit> = (0..9).map(|_| sure(300, &[])).collect();
+        reads.push(sure(600, &[]));
+        let d = measure(&reads, 500);
+        assert!(d.measured && d.sure_reads == 500);
+        assert!((d.value - 0.028).abs() < 0.001, "{d:?}");
+        // a sample of the reference's kind
+        assert_eq!(measure(&[sure(20, &[])], 500).value, 0.0);
+        // too few reads
+        assert_eq!(measure(&reads, 50).value, 0.0);
+        // reads noisier than they claim: mostly gaps
+        let gaps: Vec<i32> = (0..400).map(|i| if i % 2 == 0 { 1 } else { -1 }).collect();
+        let d = measure(&[sure(200, &gaps)], 500);
+        assert!(d.excess.unwrap() > 0.03 && d.value == 0.0, "{d:?}");
+        // a read with a rival, or under a thousand bases, is not counted
+        let mut rival = sure(300, &[]);
+        rival.rival = 5000;
+        assert_eq!(measure(&[rival], 500).sure_reads, 0);
+        // enough reads end the measurement
+        let mut m = SampleMeter::default();
+        let h = sure(300, &[]);
+        assert!(
+            (0..SAMPLE_SURE_READS)
+                .all(|i| m.add(10_000, std::slice::from_ref(&h)) == (i + 1 == SAMPLE_SURE_READS))
+        );
     }
 }

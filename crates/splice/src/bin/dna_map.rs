@@ -90,8 +90,13 @@ fn main() -> anyhow::Result<()> {
     opt.sample_scale = std::env::var("DNA_NO_SCALE").is_err();
     opt.skip_unsure = std::env::var("DNA_NO_SKIP").is_err();
     opt.onward = std::env::var("DNA_NO_ONWARD").is_err();
+    if let Some(v) = env("DNA_SHORT_RECORD") {
+        opt.short_record = v as u32;
+    }
     opt.gaps_as_events = std::env::var("DNA_NO_EVENTS").is_err();
-    opt.longest_first = std::env::var("DNA_NO_LONGEST").is_err();
+    if let Some(v) = env("DNA_LONG_READ") {
+        opt.long_read = v as u32;
+    }
     if let Some(v) = env("DNA_PER_PLACE") {
         opt.per_place = v as u32;
     }

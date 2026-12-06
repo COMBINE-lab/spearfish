@@ -224,7 +224,10 @@ counts = mapper.map_file("reads.bam", bam="aligned.bam", copy_tags=True, md=True
 `map_file` reads FASTA, FASTQ or BAM (unaligned BAM from the instrument, with its tags), and
 takes the options of `map-dna`: `md`, `cs` (`"short"` or `"long"`), `hard_clip` (supplementary
 records hard-clipped), `read_group` (an `@RG` line) and `copy_tags` (`True`, or a list of tag
-names). `spearfish.DNA_SETTINGS` names the mapper's settings, such as `max_gap`.
+names). `spearfish.DNA_SETTINGS` names the mapper's settings, such as `max_gap` and
+`divergence` (how far the sample is from the reference, as a share of bases: `map_file`
+measures it on the first reads of the file unless it is set; reads mapped one at a time are
+mapped as for 0 unless it is set).
 
 ## Thread safety
 

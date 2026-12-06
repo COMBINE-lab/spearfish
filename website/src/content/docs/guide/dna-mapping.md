@@ -44,12 +44,36 @@ smaller index and places fewer reads in repeats.
 qualities and from how far the confidently placed reads are from the genome. When the reads
 look noisier than the supported chemistries, a warning says so, early in the run and again at
 its end, with the evidence. For such reads use another mapper (minimap2 with `-x map-ont` or
-`-x map-pb`); for ONT reads of about 95% identity, `--preset ont-noisy` is a setting to try. A
-sample that itself differs that much from the reference raises the same warning, which can
-then be ignored. `--preset ont-noisy` on reads that are clearly not noisy also gets a warning,
-since it only costs time there.
+`-x map-pb`); for ONT reads of about 95% identity, `--preset ont-noisy` is a setting to try.
+`--preset ont-noisy` on reads that are clearly not noisy also gets a warning, since it only
+costs time there.
+
+A sample that itself differs from the reference is not taken for noisy reads: its base
+qualities say that the reads are clean, and where there are no qualities (FASTA), the kind of
+the differences tells the two apart. Sequencing errors are mostly inserted and deleted bases;
+the differences of a sample from its reference are mostly substitutions.
 
 The measurements are in the run record (`stats.noise`).
+
+### Samples that differ from the reference
+
+A read placed at a wrong copy of a repeat differs from the genome by more than its own errors
+explain, and the mapping quality counts that against a place. A sample of another strain,
+population or species than the reference differs that much everywhere, at the right places
+too. So every run first measures how far its sample is from the reference: on the first reads
+of the file (about a thousand that have one clear place), it takes the divergence beyond read
+errors that nine in ten of them stay under. For a sample of the reference's own kind, such as
+a human sample against a human reference, that is next to nothing and counts as 0. From 1% on,
+the sample counts as divergent: mapping qualities then count divergence only beyond the
+measured value, and do not hold long insertions and deletions, or parts of a read that lie
+elsewhere or nowhere in the reference, against the place of the rest.
+
+The value is fixed before any record is written and holds for every read, so the output does
+not depend on the number of threads. The log names it when it is above 0, and the run record
+has it (`stats.divergence`). `--divergence` sets it instead: `--divergence 0` for no
+allowance, `--divergence 0.03` for a sample known to be 3% away (the value to give when files
+of one sample are mapped apart, or when a file starts with reads that are not typical of it).
+Alignments do not depend on the value; mapping qualities do.
 
 ## Input
 
@@ -184,6 +208,7 @@ input are kept in the header; one with the same ID as `--rg` gives way to it.
 | `--hard-clip` | | Hard-clip supplementary records. |
 | `-R`, `--rg LINE` | | Read group header line. |
 | `--max-gap` | `20000` | The longest insertion or deletion one record holds; parts of a read further apart get records of their own. |
+| `--divergence` | `auto` | How far the sample is from the reference beyond read errors, as a share of bases (`0.03` for 3%); `auto` measures it on the first reads. See [Samples that differ from the reference](#samples-that-differ-from-the-reference). |
 | `--meta FILE` | `<first output>.meta.json` | Run record. |
 
 The same mapper is in the library (`spearfish::dna`) and in Python (`spearfish.DnaMapper`).

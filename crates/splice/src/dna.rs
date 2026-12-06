@@ -132,17 +132,18 @@ pub struct DnaOptions {
     /// Pieces that go on along the line of the piece beside them are not counted against
     /// `max_places` and `max_records`.
     pub onward: bool,
-    /// A read gets one more stretch placed and one more record than `max_places` and
-    /// `max_records` for every this many bases (0: none). A read of a hundred thousand bases
-    /// has more stretches that do not align than one of ten thousand, each of which splits
-    /// it.
+    /// A read longer than `long_read` gets one more stretch placed and one more record than
+    /// `max_places` and `max_records` for every `per_place` bases beyond that (0: none). A
+    /// read of a hundred thousand bases has more stretches that do not align than one of ten
+    /// thousand, each of which splits it.
     pub per_place: u32,
-    /// Of the stretches of a read still to place, the longest is placed next (off: the one
-    /// found last).
-    pub longest_first: bool,
+    pub long_read: u32,
     /// A piece beside another is kept if it mostly matches, with each long gap counted as in
     /// a score (off: by its length).
     pub gaps_as_events: bool,
+    /// Supplementary records of fewer read bases than this are dropped when their place is a
+    /// toss and lies away from the read's other records (0: none are).
+    pub short_record: u32,
     /// The second try of a read as a noisy one does not stand if its first record gains fewer
     /// read bases than its records together lose against those of the first try.
     pub retry_by_cover: bool,
@@ -201,8 +202,9 @@ impl Default for DnaOptions {
             divergence: 0.0,
             twin_places: true,
             retry_by_cover: true,
-            per_place: 16_384,
-            longest_first: true,
+            short_record: 500,
+            per_place: 4096,
+            long_read: 32_768,
             gaps_as_events: true,
         }
     }
@@ -557,6 +559,8 @@ pub struct DnaScratch {
     /// The divergence of the sample, where a run has measured it: used in place of
     /// [`DnaOptions::divergence`].
     divergence: Option<f32>,
+    /// The sample's divergence is still being measured: see [`DnaScratch::set_pending`].
+    pending: bool,
 }
 
 impl DnaScratch {
@@ -571,6 +575,13 @@ impl DnaScratch {
     /// measures the divergence on its first reads sets it here for all of them.
     pub fn set_divergence(&mut self, divergence: Option<f32>) {
         self.divergence = divergence;
+    }
+
+    /// While `pending`, reads are mapped for a caller that does not know the sample's
+    /// divergence yet and will pass their records to [`DnaMapper::requalify`] once it does:
+    /// every record is returned, with mapping qualities that are not final.
+    pub fn set_pending(&mut self, pending: bool) {
+        self.pending = pending;
     }
 }
 
@@ -2200,6 +2211,17 @@ impl DnaMapper {
         (best.qb - best.qa >= need && best.score >= need as i32 / 2).then_some(best)
     }
 
+    /// Write the mapping qualities of a read's records again for a sample of divergence
+    /// `sample` (see [`DnaOptions::divergence`]), and drop the records that are not written:
+    /// what [`Self::map`] would have returned with that setting, for records mapped with
+    /// [`DnaScratch::set_pending`]. `qlen`: the read's length.
+    pub fn requalify(&self, hits: &mut Vec<DnaHit>, qlen: u32, sample: f32) {
+        for h in hits.iter_mut() {
+            h.mapq = quality(h, qlen, sample);
+        }
+        prune(hits, self.opt.short_record, self.opt.max_gap);
+    }
+
     /// Map one read: its records, the primary first.
     pub fn map(&self, read: &[u8], sc: &mut DnaScratch) -> Vec<DnaHit> {
         self.map_with_qualities(read, None, sc)
@@ -2219,6 +2241,17 @@ impl DnaMapper {
 
     /// [`Self::map`] with the read's base qualities (Phred+33), which say how noisy it is.
     pub fn map_with_qualities(&self, read: &[u8], qual: Option<&[u8]>, sc: &mut DnaScratch) -> Vec<DnaHit> {
+        let mut hits = self.map_tries(read, qual, sc);
+        // (while the sample's divergence is being measured, the mapping qualities are not
+        // final: `requalify` writes them and drops what is to be dropped)
+        if !sc.pending {
+            prune(&mut hits, self.opt.short_record, self.opt.max_gap);
+        }
+        hits
+    }
+
+    /// The read's records from the first try, or from a second as a noisy read.
+    fn map_tries(&self, read: &[u8], qual: Option<&[u8]>, sc: &mut DnaScratch) -> Vec<DnaHit> {
         let error = match qual.filter(|q| q.len() == read.len() && !q.is_empty()) {
             Some(q) => {
                 static P: std::sync::LazyLock<[f64; 256]> = std::sync::LazyLock::new(|| {
@@ -2319,19 +2352,12 @@ impl DnaMapper {
         // (pieces that went on along the line of the piece beside them; see below)
         let mut onward = 0usize;
         // (a long read has room for more parts: one more place and record for every `per_place`
-        // bases)
-        let room = if opt.per_place > 0 { len / opt.per_place } else { 0 };
-        loop {
-            // (the longest stretch first: where the allowance runs out, what is left unplaced
-            // are the short stretches; of two as long, the one found last)
-            let next = if opt.longest_first {
-                (0..todo.len()).rev().max_by_key(|&i| todo[i].0.1 - todo[i].0.0)
-            } else {
-                todo.len().checked_sub(1)
-            };
-            let Some((r, near)) = next.map(|i| todo.remove(i)) else {
-                break;
-            };
+        // bases past `long_read`)
+        let room = len
+            .saturating_sub(opt.long_read)
+            .checked_div(opt.per_place)
+            .unwrap_or(0);
+        while let Some((r, near)) = todo.pop() {
             if pieces.len() - onward >= opt.max_records + room as usize || sc.places >= opt.max_places + room
             {
                 break;
@@ -3075,13 +3101,36 @@ pub fn sample_excess(h: &DnaHit) -> Option<f32> {
     sure.then(|| excess_of(gap_compressed(&h.ops), h.error) as f32)
 }
 
-/// Write the mapping qualities of a read's records again for a sample of divergence
-/// `sample` (see [`DnaOptions::divergence`]): what [`DnaMapper::map`] would have written
-/// with that setting. `qlen`: the read's length.
-pub fn requalify(hits: &mut [DnaHit], qlen: u32, sample: f32) {
-    for h in hits {
-        h.mapq = quality(h, qlen, sample);
+/// Drop the supplementary records of under `short` read bases whose place is a toss
+/// (mapping quality under 3) and lies away from the read's other records (on another
+/// sequence, or further than `near` bases from each of them). A short stretch of a read
+/// left over between or beside its main parts, with several places as good as one another,
+/// is most often a piece of a repeat or of an adapter: a record for it says nothing about
+/// where the read is from, and reads as a breakpoint that is not there. A short piece
+/// beside the rest of the read is kept whatever its quality: the inverted or repeated
+/// stretch of a small rearrangement lies there.
+fn prune(hits: &mut Vec<DnaHit>, short: u32, near: u32) {
+    if short == 0 || hits.len() < 2 {
+        return;
     }
+    let lone = |i: usize| {
+        let h = &hits[i];
+        h.supplementary
+            && h.mapq < 3
+            && h.qe - h.qs < short
+            && !hits.iter().enumerate().any(|(j, o)| {
+                j != i
+                    && o.rid == h.rid
+                    && o.ts < h.te.saturating_add(near)
+                    && h.ts < o.te.saturating_add(near)
+            })
+    };
+    let drop: Vec<bool> = (0..hits.len()).map(lone).collect();
+    let mut i = 0;
+    hits.retain(|_| {
+        i += 1;
+        !drop[i - 1]
+    });
 }
 
 /// The operations with matches and mismatches as one `M` run.
@@ -3726,6 +3775,106 @@ mod tests {
                 .nth(1)
                 .is_some_and(|sa| sa.matches(';').count() == 3)
         }));
+    }
+
+    /// A read of a sample 3% from the genome: every thirty-third base changed.
+    fn diverged(seq: &[u8]) -> Vec<u8> {
+        let mut read = seq.to_vec();
+        for i in (7..read.len()).step_by(33) {
+            read[i] = match read[i] {
+                b'A' => b'C',
+                b'C' => b'G',
+                b'G' => b'T',
+                _ => b'A',
+            };
+        }
+        read
+    }
+
+    #[test]
+    fn divergence_is_held_against_a_place_only_beyond_the_sample_s() {
+        let g = random(120_000, 9);
+        let m = mapper(&g);
+        let mut sc = DnaScratch::default();
+        // A read with no other place counts when a run measures the sample.
+        let whole = diverged(&g[40_000..52_000]);
+        let hits = m.map(&whole, &mut sc);
+        assert_eq!(hits.len(), 1);
+        check(&hits[0], &whole, &g);
+        let excess = sample_excess(&hits[0]).expect("a place beyond doubt");
+        assert!((0.02..0.04).contains(&excess), "{excess}");
+        // 8 kb of the genome 3% away, then 4 kb that the genome lacks. In a sample of the
+        // genome's kind the divergence and the part left out are held against the place; in
+        // one known to be 3% away they are what its reads look like.
+        let mut read = diverged(&g[40_000..48_000]);
+        read.extend(random(4000, 31));
+        let hits = m.map(&read, &mut sc);
+        assert_eq!((hits[0].qs, hits[0].ts), (0, 40_000));
+        assert!(hits[0].mapq < 60, "{}", hits[0].mapq);
+        sc.set_divergence(Some(0.03));
+        assert_eq!(m.map(&read, &mut sc)[0].mapq, 60);
+        // The same from the setting, and for records mapped before the value was known.
+        let opt = DnaOptions {
+            divergence: 0.03,
+            ..Default::default()
+        };
+        let set = DnaMapper::new(m.index.clone(), opt);
+        let mut fresh = DnaScratch::default();
+        assert_eq!(set.map(&read, &mut fresh)[0].mapq, 60);
+        fresh.set_pending(true);
+        let mut held = m.map(&read, &mut fresh);
+        assert!(held[0].mapq < 60);
+        m.requalify(&mut held, read.len() as u32, 0.03);
+        assert_eq!(held[0].mapq, 60);
+        // A read that agrees with the genome is sure either way.
+        sc.set_divergence(None);
+        assert_eq!(m.map(&g[60_000..70_000], &mut sc)[0].mapq, 60);
+    }
+
+    #[test]
+    fn a_part_of_the_read_elsewhere_is_no_rival_for_the_same_bases() {
+        let g = random(300_000, 12);
+        let m = mapper(&g);
+        let mut sc = DnaScratch::default();
+        // 6 kb from one place, then 4 kb from 150 kb away: two records
+        let mut read = g[50_000..56_000].to_vec();
+        read.extend_from_slice(&g[200_000..204_000]);
+        let hits = m.map(&read, &mut sc);
+        assert_eq!(hits.len(), 2);
+        let h = &hits[0];
+        assert_eq!((h.qs, h.ts), (0, 50_000));
+        // (whatever the other part counts as a rival of the whole stretch, it holds none of
+        // the bases of this record)
+        assert_eq!((h.rival_over, h.second_over, h.untried_over), (0, 0, 0), "{h:?}");
+    }
+
+    #[test]
+    fn short_records_at_a_toss_are_dropped_unless_beside_the_read() {
+        let hit = |rid: u32, ts: u32, len: u32, mapq: u8, supplementary: bool| DnaHit {
+            rid,
+            ts,
+            te: ts + len,
+            qs: 0,
+            qe: len,
+            mapq,
+            supplementary,
+            ..Default::default()
+        };
+        let mut hits = vec![
+            hit(0, 100_000, 9000, 60, false),
+            hit(0, 5_000_000, 300, 1, true), // short, a toss, far away: dropped
+            hit(1, 100_500, 300, 0, true),   // on another sequence: dropped
+            hit(0, 110_000, 300, 1, true),   // beside the first record: kept
+            hit(0, 7_000_000, 300, 30, true), // sure of its place: kept
+            hit(0, 9_000_000, 800, 0, true), // long enough: kept
+        ];
+        prune(&mut hits, 500, 20_000);
+        let left: Vec<u32> = hits.iter().map(|h| h.ts).collect();
+        assert_eq!(left, [100_000, 110_000, 7_000_000, 9_000_000]);
+        // a lone record is the read's first, and stays
+        let mut one = vec![hit(0, 1000, 200, 0, false)];
+        prune(&mut one, 500, 20_000);
+        assert_eq!(one.len(), 1);
     }
 
     #[test]

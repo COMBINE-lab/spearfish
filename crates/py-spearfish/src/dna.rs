@@ -531,8 +531,9 @@ impl PyDnaMapper {
     /// :param copy_tags: Copy the input reads' tags to every record: ``True`` for all but those
     ///     of an alignment, or a list of tag names (as ``map-dna -y``).
     /// :returns: A ``dict`` of counts (``reads``, ``mapped``, ``unmapped``, ``split``,
-    ///     ``alignments``, ``bases``, ``aligned_bases``) and ``noise``, how noisy the reads
-    ///     look.
+    ///     ``alignments``, ``bases``, ``aligned_bases``), ``noise``, how noisy the reads
+    ///     look, and ``divergence``, how far the sample is from the reference (measured on
+    ///     the first reads unless the ``divergence`` setting gives it).
     /// :raises ValueError: If no output is named, or for an invalid option.
     #[pyo3(signature = (reads, *, paf=None, sam=None, bam=None, bam_level=1, unmapped=true, qualities=true,
                         md=false, cs=None, hard_clip=false, read_group=None, copy_tags=None))]

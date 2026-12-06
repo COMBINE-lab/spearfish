@@ -1664,6 +1664,124 @@ fn map_dna_warns_about_noisy_reads() {
     assert!(noise["divergence_median"].as_f64().unwrap() > 0.05, "{noise}");
 }
 
+/// `map-dna` measures how far the sample is from the reference on the first reads, allows for
+/// it in the mapping qualities of every read, records it, and does not take such a sample
+/// for noisy reads. The output does not depend on the number of threads, and is that of the
+/// same value given as `--divergence`.
+#[test]
+fn map_dna_measures_the_divergence_of_the_sample() {
+    use std::ffi::OsStr;
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("dna_divergence_cli");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let idx = dir.join("toy.sfg");
+    let genome = std::fs::read_to_string(toy_file("genome.fa")).unwrap();
+    // Reads of 2,000 bases from a sample 4% away, nearly all of it substitutions, each with a
+    // tail that the genome lacks; no qualities.
+    let g: Vec<u8> = genome
+        .lines()
+        .filter(|l| !l.starts_with('>'))
+        .flat_map(|l| l.bytes())
+        .collect();
+    let mut x = 5u64;
+    let mut rnd = move || {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (x >> 33) as f64 / (1u64 << 31) as f64
+    };
+    let mut far = String::new();
+    for i in 0..400 {
+        let a = (rnd() * (g.len() - 2000) as f64) as usize;
+        let mut r = Vec::new();
+        for &c in &g[a..a + 2000] {
+            let e = rnd();
+            if e < 0.036 {
+                r.push(match c {
+                    b'A' => b'C',
+                    b'C' => b'G',
+                    b'G' => b'T',
+                    _ => b'A',
+                });
+            } else if e >= 0.04 {
+                r.push(c);
+            }
+        }
+        // (and 500 bases that the genome lacks)
+        r.extend((0..500).map(|_| b"ACGT"[(rnd() * 4.0) as usize]));
+        far += &format!(">r{i}\n{}\n", String::from_utf8(r).unwrap());
+    }
+    let reads = dir.join("far.fa");
+    std::fs::write(&reads, far).unwrap();
+    let o = |s: &'static str| OsStr::new(s);
+    let gpath = toy_file("genome.fa");
+    let (ok, _, err) = spearfish(&[
+        o("index"),
+        o("--genome"),
+        gpath.as_os_str(),
+        o("-o"),
+        idx.as_os_str(),
+    ]);
+    assert!(ok, "{err}");
+    let run = |threads: &'static str, divergence: Option<&str>| {
+        let paf = dir.join("out.paf");
+        let mut args = vec![
+            o("map-dna"),
+            idx.as_os_str(),
+            reads.as_os_str(),
+            o("-t"),
+            o(threads),
+            o("--paf"),
+            paf.as_os_str(),
+        ];
+        if let Some(d) = divergence {
+            args.extend([o("--divergence"), OsStr::new(d)]);
+        }
+        let (ok, _, err) = spearfish(&args);
+        assert!(ok, "{err}");
+        let meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("out.paf.meta.json")).unwrap()).unwrap();
+        let mut lines: Vec<String> = std::fs::read_to_string(&paf)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        lines.sort();
+        (err, meta["stats"].clone(), lines)
+    };
+    let sure = |lines: &[String]| {
+        lines
+            .iter()
+            .filter(|l| l.split('\t').nth(11) == Some("60"))
+            .count()
+    };
+
+    let (err, stats, auto) = run("3", None);
+    assert!(!err.contains("warning"), "{err}");
+    assert!(err.contains("the sample differs from the reference"), "{err}");
+    assert_eq!(stats["noise"]["verdict"], "recent", "{stats}");
+    let d = &stats["divergence"];
+    assert_eq!(d["measured"], true, "{d}");
+    assert_eq!(d["reads"], 400);
+    assert!(d["sure_reads"].as_u64().unwrap() >= 100, "{d}");
+    assert!(d["substitution_share"].as_f64().unwrap() > 0.8, "{d}");
+    let value = d["value"].as_f64().unwrap();
+    assert!((0.025..0.06).contains(&value), "{d}");
+
+    // One thread writes the same records, and so does the value given.
+    assert_eq!(run("1", None).2, auto);
+    let (err, stats, given) = run("3", Some(&format!("{value}")));
+    assert_eq!(given, auto);
+    assert_eq!(stats["divergence"]["measured"], false);
+    assert!(err.contains("as asked"), "{err}");
+
+    // Without the allowance, fewer reads are sure of their place.
+    let (_, stats, none) = run("3", Some("0"));
+    assert_eq!(stats["divergence"]["value"], 0.0);
+    assert!(sure(&none) < sure(&auto), "{} {}", sure(&none), sure(&auto));
+    assert!(sure(&auto) >= 300, "{}", sure(&auto));
+}
+
 fn revcomp(s: &str) -> String {
     s.bytes()
         .rev()
