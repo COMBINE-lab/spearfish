@@ -74,14 +74,12 @@ fn main() -> anyhow::Result<()> {
     if let Some(v) = std::env::var("DNA_TYPICAL").ok().and_then(|v| v.parse::<f32>().ok()) {
         opt.typical_error = v
     }
-    if let Some(v) = env("DNA_COPIES") {
-        opt.copies.0 = v as usize
-    }
-    if let Some(v) = env("DNA_COPIES_WITHIN") {
-        opt.copies.1 = v
-    }
     if let Some(v) = env("DNA_ANCHOR_RETRIES") {
         opt.anchor_retries = v as u32
+    }
+    opt.anchor_side = std::env::var("DNA_NO_SIDE").is_err();
+    if let Some(v) = std::env::var("DNA_RIVAL_LEAD").ok().and_then(|v| v.parse::<f64>().ok()) {
+        opt.rival_lead = v
     }
     opt.skip_unsure = std::env::var("DNA_NO_SKIP").is_err();
     // DNA_QUAL: the base qualities set the costs, as the command does.

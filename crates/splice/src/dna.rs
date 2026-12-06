@@ -120,11 +120,13 @@ pub struct DnaOptions {
     /// A vote of sampled cores in which no place holds two fifths of the seeds is not
     /// extended from: all cores vote at once.
     pub skip_unsure: bool,
-    /// Places tried for a longer read while the scores of its best two are within so many
-    /// parts in a thousand of one another (0 places: no more than for any read).
-    pub copies: (usize, i64),
     /// Seed matches past a stop that are tried after one that led nowhere.
     pub anchor_retries: u32,
+    /// A seed match past a stop must lie past it on the genome as well as on the read.
+    pub anchor_side: bool,
+    /// A rival is extended only while it may come within this many times the lead that
+    /// saturates the mapping quality (0: no such bound).
+    pub rival_lead: f64,
 }
 
 impl Default for DnaOptions {
@@ -162,8 +164,9 @@ impl Default for DnaOptions {
             short_tries: 32,
             typical_error: 0.002,
             skip_unsure: true,
-            copies: (0, 0),
             anchor_retries: 3,
+            anchor_side: true,
+            rival_lead: 1.5,
         }
     }
 }
@@ -1317,6 +1320,7 @@ impl DnaMapper {
         from: u32,
         diag: i64,
         right: bool,
+        stop: Option<u32>,
     ) -> Option<(u32, u32, u32)> {
         let ix = &*self.index;
         let opt = &self.opt;
@@ -1373,9 +1377,18 @@ impl DnaMapper {
                 let (pos, _) = ix.occ(r, false);
                 let want = diag + q as i64;
                 let at = pos.partition_point(|&p| (p as i64) < want - opt.max_gap as i64);
+                // (`stop`: only matches beyond that genome position, on the side searched. A
+                // match on the near side of it is the read against genome that the piece
+                // already holds, as where the read has more copies of a tandem repeat)
+                let beyond = |p: u32| match stop {
+                    Some(t) if right => p >= t,
+                    Some(t) => p + len <= t,
+                    None => true,
+                };
                 if let Some(&p) = pos[at..]
                     .iter()
                     .take_while(|&&p| p as i64 <= want + opt.max_gap as i64)
+                    .filter(|&&p| beyond(p))
                     .min_by_key(|&&p| (p as i64 - want).abs())
                 {
                     let far = ((p as i64 - want).unsigned_abs() / 64 + 1).ilog2();
@@ -1418,12 +1431,17 @@ impl DnaMapper {
         // extends for a few dozen bases is chance. Either is passed over, and a match is looked
         // for further out, a few times.
         let retries = self.opt.anchor_retries;
+        let side = self.opt.anchor_side;
         let (mut from, mut fails) = (p.qb, 0u32);
+        // (what the place can still become, were every base outside the piece to match: a
+        // place that cannot reach the floor is not worth looking further for)
+        let hopeless =
+            |p: &Piece| (p.score + p.more).saturating_add((p.qa - ia + ib - p.qb) as i32) < floor;
         for _ in 0..16 {
-            if p.qb + 64 >= ib {
+            if p.qb + 64 >= ib || hopeless(&p) {
                 break;
             }
-            let Some((q1, p1, l1)) = self.reanchor(sc, o, (ia, ib), from.max(p.qb), p.te as i64 - p.qb as i64, true)
+            let Some((q1, p1, l1)) = self.reanchor(sc, o, (ia, ib), from.max(p.qb), p.te as i64 - p.qb as i64, true, side.then_some(p.te))
             else {
                 break;
             };
@@ -1469,10 +1487,10 @@ impl DnaMapper {
         }
         let (mut from, mut fails) = (p.qa, 0u32);
         for _ in 0..16 {
-            if p.qa < ia + 64 {
+            if p.qa < ia + 64 || hopeless(&p) {
                 break;
             }
-            let Some((q1, p1, l1)) = self.reanchor(sc, o, (ia, ib), from.min(p.qa), p.ts as i64 - p.qa as i64, false)
+            let Some((q1, p1, l1)) = self.reanchor(sc, o, (ia, ib), from.min(p.qa), p.ts as i64 - p.qa as i64, false, side.then_some(p.ts))
             else {
                 break;
             };
@@ -1754,14 +1772,7 @@ impl DnaMapper {
             let twin = n * 5 >= top * 4 && tried.len() < opt.twins;
             // (a short read whose two best places are within a tenth of one another has
             // several copies: the remaining bins may hold a better one, and are cheap to try)
-            // (a longer read whose two best places are closer still, within `copies.1` in a
-            // thousand, lies in an array of copies: more of them are tried, up to `copies.0`)
-            let (tries, within) = if short {
-                (opt.short_tries, 100)
-            } else {
-                opt.copies
-            };
-            let contest = !sc.again && tried.len() < tries && {
+            let contest = short && !sc.again && tried.len() < opt.short_tries && {
                 let mut top2 = [0i32; 2];
                 for p in &tried {
                     let v = p.score + p.more;
@@ -1771,7 +1782,7 @@ impl DnaMapper {
                         top2[1] = v;
                     }
                 }
-                top2[1] > 0 && top2[1] as i64 * 1000 >= top2[0] as i64 * (1000 - within)
+                top2[1] > 0 && top2[1] * 10 >= top2[0] * 9
             };
             if tried.len() >= most
                 && !(poor && !sc.again && tried.len() < 2 * opt.dense_candidates)
@@ -1825,12 +1836,24 @@ impl DnaMapper {
                 continue;
             }
             sc.walks += 1;
-            // (a place that cannot come within 15% of the best so far is given up early)
+            // A place that cannot come near the best so far is given up early: within 15% of
+            // its score, and within the lead in edits past which the mapping quality no longer
+            // tells one rival from another (see `quality`: four standard errors of the edits,
+            // and half as much again). The second bound is what keeps the rivals of a clean
+            // place cheap: each stops after a few dozen edits.
             let floor = tried
                 .iter()
-                .map(|p: &Piece| p.score + p.more)
-                .max()
-                .map_or(i32::MIN, |b| b - b / 7);
+                .max_by_key(|p| p.score + p.more)
+                .map_or(i32::MIN, |p: &Piece| {
+                    let b = p.score + p.more;
+                    let lead = 8.0 + 4.0 * (2.0 * p.edits as f64 + 5.0).sqrt();
+                    let near = if opt.rival_lead > 0.0 {
+                        b - (sc.edit_cost as f64 * lead * opt.rival_lead) as i32
+                    } else {
+                        i32::MIN
+                    };
+                    (b - b / 7).max(near)
+                });
             let mut p = self.walk(sc, o, range[o], q0, p0, sl, floor, false);
             p.votes = n;
             p.cast = cast[o];
