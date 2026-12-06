@@ -164,6 +164,83 @@ impl DnaMapper {
     }
 }
 
+pub use splice::dna_tags::CsForm;
+
+/// Which tags of the input reads reach the records: the tags of a BAM input record, or SAM tags
+/// (`XX:T:value`) in the comment of a FASTA/FASTQ header, as `samtools fastq -T` writes them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CopyTags {
+    /// None.
+    #[default]
+    None,
+    /// Every tag but those of an alignment (see [`DnaRecordOptions::copy_tags`]).
+    All,
+    /// These tags only.
+    Only(Vec<[u8; 2]>),
+}
+
+/// Tags that describe an alignment: the mapper writes its own (`NM`, `AS`, `SA`, and `MD`, `cs`
+/// on request), and those of an aligned input file would describe another alignment.
+const ALIGNMENT_TAGS: [&[u8; 2]; 18] = [
+    b"NM", b"MD", b"AS", b"SA", b"cs", b"cg", b"CG", b"MC", b"MQ", b"ms", b"nn", b"tp", b"cm", b"s1", b"s2",
+    b"de", b"rl", b"XA",
+];
+
+/// What DNA records carry beyond the default fields, and how supplementary records are clipped.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct DnaRecordOptions {
+    /// Write the `MD` tag (SAM, BAM and PAF).
+    pub md: bool,
+    /// Write the `cs` tag, in this form (SAM, BAM and PAF).
+    pub cs: Option<CsForm>,
+    /// Hard-clip supplementary records: their sequence and qualities hold only the aligned
+    /// bases, and base modification tags are left out of them (they would no longer fit the
+    /// sequence). By default every record is soft-clipped and carries the whole read.
+    pub hard_clip: bool,
+    /// A read group: its `@RG` header line (fields separated by tabs, or by the two characters
+    /// `\t`, as minimap2's `-R` takes it), written to SAM and BAM headers, and its `ID` to every
+    /// record as `RG:Z`.
+    pub read_group: Option<String>,
+    /// Tags of the input reads to copy to every record (SAM, BAM and PAF). Tags of an alignment
+    /// (`NM`, `MD`, `AS`, `SA`, `cs`, `cg`, `CG`, `MC`, `MQ`, `ms`, `nn`, `tp`, `cm`, `s1`, `s2`,
+    /// `de`, `rl`, `XA`) are never copied, nor `RG` when [`Self::read_group`] is set.
+    pub copy_tags: CopyTags,
+}
+
+/// A read group line made whole (`\t` turned into tabs, a line break at the end) and its ID.
+pub fn parse_read_group(line: &str) -> Result<(String, String)> {
+    let l = line.replace("\\t", "\t");
+    let l = l.trim_end_matches(['\n', '\r']);
+    anyhow::ensure!(
+        l.starts_with("@RG\t"),
+        "a read group line starts with @RG and a tab (or \\t): {line:?}"
+    );
+    anyhow::ensure!(!l.contains('\n'), "a read group line is one line: {line:?}");
+    let id = l
+        .split('\t')
+        .find_map(|f| f.strip_prefix("ID:"))
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("a read group line needs an ID field: {line:?}"))?;
+    Ok((format!("{l}\n"), id.to_string()))
+}
+
+impl DnaRecordOptions {
+    /// Whether tag `t` of an input read is copied.
+    fn keeps(&self, t: &[u8]) -> bool {
+        let t = [t[0], t[1]];
+        if ALIGNMENT_TAGS.contains(&&t) || (self.read_group.is_some() && &t == b"RG") {
+            return false;
+        }
+        match &self.copy_tags {
+            CopyTags::None => false,
+            CopyTags::All => true,
+            CopyTags::Only(v) => v.contains(&t),
+        }
+    }
+}
+
 /// Read counts of a file mapped by [`map_file`], and how noisy its reads look.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 #[non_exhaustive]
@@ -509,6 +586,22 @@ struct Processor {
     batch_reads: u64,
     ops: Vec<u32>,
     sa: Vec<u8>,
+    rec: Arc<Records>,
+    /// The read's tags to copy (BAM form), and a record's optional tags.
+    tags: Vec<u8>,
+    aux: Vec<u8>,
+}
+
+/// [`DnaRecordOptions`] as the writers use them.
+#[cfg(feature = "fasta")]
+#[derive(Default)]
+struct Records {
+    opts: DnaRecordOptions,
+    rg_id: Option<Vec<u8>>,
+    /// Anything asked beyond the default fields, other than the read group and copied tags.
+    extra: bool,
+    /// Anything to add to a PAF line.
+    paf_extra: bool,
 }
 
 #[cfg(feature = "fasta")]
@@ -532,6 +625,9 @@ impl Clone for Processor {
             batch_reads: 0,
             ops: Vec::new(),
             sa: Vec::new(),
+            rec: self.rec.clone(),
+            tags: Vec::new(),
+            aux: Vec::new(),
         }
     }
 }
@@ -540,11 +636,47 @@ impl Clone for Processor {
 impl<Rf: paraseq::Record> paraseq::prelude::ParallelProcessor<Rf> for Processor {
     fn process_record(&mut self, record: Rf) -> paraseq::Result<()> {
         let seq = record.seq();
-        let hits = self
-            .mapper
-            .map_with_qualities(&seq, record.qual(), &mut self.scratch);
-        self.noise
-            .add_read(record.qual(), self.scratch.quality_error(), &hits);
+        if self.rec.opts.copy_tags != CopyTags::None {
+            self.tags.clear();
+            comment_tags(record.id(), &self.rec.opts, &mut self.tags);
+        }
+        self.read(record.id(), &seq, record.qual())
+    }
+
+    fn on_batch_complete(&mut self) -> paraseq::Result<()> {
+        self.batch_done()
+    }
+
+    fn on_thread_complete(&mut self) -> paraseq::Result<()> {
+        self.thread_done();
+        Ok(())
+    }
+}
+
+/// Append the SAM tags in the comment of a FASTA/FASTQ header (`id`, after the name) that
+/// `opts` copies, in BAM form. `samtools fastq -T` separates them with tabs; a comment without
+/// tabs is split at spaces. Other words of the comment are left out.
+#[cfg(feature = "fasta")]
+fn comment_tags(id: &[u8], opts: &DnaRecordOptions, out: &mut Vec<u8>) {
+    let Some(sp) = id.iter().position(|c| c.is_ascii_whitespace()) else {
+        return;
+    };
+    let c = &id[sp + 1..];
+    let sep = if c.contains(&b'\t') { b'\t' } else { b' ' };
+    for f in c.split(|&b| b == sep) {
+        let f = f.trim_ascii();
+        if f.len() >= 5 && opts.keeps(f) {
+            splice::dna_tags::parse_text_tag(f, out);
+        }
+    }
+}
+
+#[cfg(feature = "fasta")]
+impl Processor {
+    /// Map one read and write its records; `self.tags` holds its tags to copy.
+    fn read(&mut self, id: &[u8], seq: &[u8], qual_in: Option<&[u8]>) -> paraseq::Result<()> {
+        let hits = self.mapper.map_with_qualities(seq, qual_in, &mut self.scratch);
+        self.noise.add_read(qual_in, self.scratch.quality_error(), &hits);
         self.batch_reads += 1;
         self.local.reads += 1;
         self.local.bases += seq.len() as u64;
@@ -560,26 +692,46 @@ impl<Rf: paraseq::Record> paraseq::prelude::ParallelProcessor<Rf> for Processor 
         if hits.is_empty() && (!self.unmapped || (self.sam.is_none() && self.bam.is_none())) {
             return Ok(());
         }
-        let id = String::from_utf8_lossy(record.id());
+        let id = String::from_utf8_lossy(id);
         let name = id.split_whitespace().next().unwrap_or("");
         let ix = self.mapper.index().raw();
-        let qual = record.qual().filter(|_| self.qualities);
+        let qual = qual_in.filter(|_| self.qualities);
+        let rec = &*self.rec;
+        let x = splice::dna_tags::RecordExtras {
+            md: rec.opts.md,
+            cs: rec.opts.cs,
+            hard_clip: rec.opts.hard_clip,
+            rg: rec.rg_id.as_deref(),
+            tags: &self.tags,
+        };
         if hits.is_empty() {
             if let Some((_, buf)) = &mut self.sam {
-                output::sam_unmapped(buf, name, &seq, qual);
+                output::sam_unmapped(buf, name, seq, qual);
+                if x.any() {
+                    buf.pop();
+                    splice::dna_tags::unmapped_sam_tags(&x, buf);
+                    buf.push(b'\n');
+                }
             }
             if let Some((_, raw, _)) = &mut self.bam {
-                output::bam_unmapped(raw, name, &seq, qual);
+                self.aux.clear();
+                splice::dna_tags::unmapped_bam_tags(&x, &mut self.aux);
+                splice::bam::unmapped_with_tags(name, seq, qual, &self.aux, raw);
             }
             return Ok(());
         }
         if let Some((_, buf)) = &mut self.paf {
             for h in &hits {
                 splice::dna::paf_line(ix, name, seq.len() as u32, h, buf);
+                if rec.paf_extra {
+                    buf.pop();
+                    splice::dna_tags::paf_tags(ix, seq, h, &x, buf);
+                    buf.push(b'\n');
+                }
             }
         }
         if let Some((_, buf)) = &mut self.sam {
-            splice::dna::sam_lines(ix, name, &seq, qual, &hits, buf);
+            splice::dna::sam_lines_with(ix, name, seq, qual, &hits, &x, buf);
         }
         if let Some((_, raw, _)) = &mut self.bam {
             for (i, h) in hits.iter().enumerate() {
@@ -587,13 +739,28 @@ impl<Rf: paraseq::Record> paraseq::prelude::ParallelProcessor<Rf> for Processor 
                 if hits.len() > 1 {
                     splice::dna::sa_text(ix, seq.len() as u32, &hits, i, &mut self.sa);
                 }
-                splice::bam::record_dna(ix, name, &seq, qual, h, &self.sa, &mut self.ops, raw);
+                self.aux.clear();
+                if rec.extra || x.rg.is_some() || !x.tags.is_empty() {
+                    splice::dna_tags::bam_tags(ix, seq, h, &x, &mut self.aux);
+                }
+                splice::bam::record_dna(
+                    ix,
+                    name,
+                    seq,
+                    qual,
+                    h,
+                    &self.sa,
+                    x.hard(h),
+                    &self.aux,
+                    &mut self.ops,
+                    raw,
+                );
             }
         }
         Ok(())
     }
 
-    fn on_batch_complete(&mut self) -> paraseq::Result<()> {
+    fn batch_done(&mut self) -> paraseq::Result<()> {
         for (out, buf) in [&mut self.paf, &mut self.sam].into_iter().flatten() {
             if !buf.is_empty() {
                 out.lock().unwrap().write_all(buf)?;
@@ -633,12 +800,11 @@ impl<Rf: paraseq::Record> paraseq::prelude::ParallelProcessor<Rf> for Processor 
         Ok(())
     }
 
-    fn on_thread_complete(&mut self) -> paraseq::Result<()> {
+    fn thread_done(&mut self) {
         self.total.lock().unwrap().add(&self.local);
         self.local = DnaCounts::default();
         self.noise_total.lock().unwrap().merge(&self.noise);
         self.noise.clear();
-        Ok(())
     }
 }
 
@@ -655,7 +821,65 @@ pub fn map_file(
     batch_size: usize,
     progress: Option<Arc<AtomicU64>>,
 ) -> Result<DnaCounts> {
+    map_file_with(
+        mapper,
+        reads,
+        out,
+        &DnaRecordOptions::default(),
+        threads,
+        batch_size,
+        progress,
+    )
+}
+
+/// [`map_file`] with the optional parts of records in `records`. The reads may also be BAM
+/// (unaligned, or aligned: then only primary records are read, and reverse-strand ones are
+/// turned back to the read as sequenced); its read group header lines go to the SAM and BAM
+/// headers.
+#[cfg(feature = "fasta")]
+pub fn map_file_with(
+    mapper: &Arc<DnaMapper>,
+    reads: Option<&Path>,
+    out: FileOutputs,
+    records: &DnaRecordOptions,
+    threads: usize,
+    batch_size: usize,
+    progress: Option<Arc<AtomicU64>>,
+) -> Result<DnaCounts> {
     use paraseq::prelude::*;
+    let threads = threads.max(1);
+    let (mut bam_in, input_other) = match crate::bam_input::sniff(reads)? {
+        crate::bam_input::Sniffed::Bam(src) => (
+            Some(crate::bam_input::BamInput::open(src, inflaters(threads))?),
+            None,
+        ),
+        crate::bam_input::Sniffed::Other(o) => (None, o),
+    };
+    // Read group lines: the input's, then the one asked for (in place of an input line of the
+    // same ID).
+    let mut rg_lines: Vec<Vec<u8>> = bam_in
+        .as_ref()
+        .map(|b| crate::bam_input::read_group_lines(&b.text))
+        .unwrap_or_default();
+    let mut rg_id = None;
+    if let Some(l) = &records.read_group {
+        let (line, id) = parse_read_group(l)?;
+        let field = format!("\tID:{id}\t");
+        rg_lines.retain(|l| {
+            let mut l = l.clone();
+            l.pop();
+            l.push(b'\t');
+            !l.windows(field.len()).any(|w| w == field.as_bytes())
+        });
+        rg_lines.push(line.into_bytes());
+        rg_id = Some(id.into_bytes());
+    }
+    let rec = Arc::new(Records {
+        extra: records.md || records.cs.is_some() || records.hard_clip,
+        paf_extra: records.md || records.cs.is_some() || records.copy_tags != CopyTags::None,
+        opts: records.clone(),
+        rg_id,
+    });
     let share = |w: Option<Box<dyn std::io::Write + Send>>| -> Option<Out> {
         w.map(|w| {
             let w: Box<dyn std::io::Write + Send> = Box::new(std::io::BufWriter::with_capacity(1 << 20, w));
@@ -663,14 +887,21 @@ pub fn map_file(
         })
     };
     let (paf, sam, bam) = (share(out.paf), share(out.sam), share(out.bam));
+    let mut text = Vec::new();
+    output::sam_header(&mut text, mapper.index(), &out.command_line);
+    if !rg_lines.is_empty() {
+        // (read groups go before the program line, as samtools orders them)
+        let at = text.windows(4).position(|w| w == b"@PG\t").unwrap_or(text.len());
+        let tail = text.split_off(at);
+        rg_lines.iter().for_each(|l| text.extend_from_slice(l));
+        text.extend_from_slice(&tail);
+    }
     if let Some(o) = &sam {
-        let mut h = Vec::new();
-        output::sam_header(&mut h, mapper.index(), &out.command_line);
-        o.lock().unwrap().write_all(&h)?;
+        o.lock().unwrap().write_all(&text)?;
     }
     if let Some(o) = &bam {
         let (mut h, mut z) = (Vec::new(), Vec::new());
-        output::bam_header(&mut h, mapper.index(), &out.command_line);
+        splice::bam::header_from_text(mapper.index().raw(), &text, &mut h);
         output::bgzf(&h, out.bam_level, &mut z);
         o.lock().unwrap().write_all(&z)?;
     }
@@ -694,9 +925,20 @@ pub fn map_file(
         batch_reads: 0,
         ops: Vec::new(),
         sa: Vec::new(),
+        rec,
+        tags: Vec::new(),
+        aux: Vec::new(),
     };
-    let reader = crate::open_fastx(reads, Some(batch_size.max(1)))?;
-    reader.process_parallel(&mut proc, threads.max(1))?;
+    match (bam_in.take(), input_other) {
+        (Some(b), _) => map_bam(b, &proc, threads, batch_size.max(1))?,
+        (None, src) => {
+            let reader = match src {
+                Some(src) => crate::open_fastx_from(src, Some(batch_size.max(1)))?,
+                None => crate::open_fastx(reads, Some(batch_size.max(1)))?,
+            };
+            reader.process_parallel(&mut proc, threads)?;
+        }
+    }
     if let Some(o) = &bam {
         o.lock().unwrap().write_all(&output::BGZF_EOF)?;
     }
@@ -709,6 +951,96 @@ pub fn map_file(
         log::warn!("{}", t.noise.warning(false));
     }
     Ok(t)
+}
+
+/// Threads that inflate BAM input for `threads` mapping threads: inflating a base takes about
+/// a tenth of the time mapping it does, with room to spare.
+#[cfg(feature = "fasta")]
+fn inflaters(threads: usize) -> usize {
+    threads.div_ceil(6).clamp(1, 8)
+}
+
+/// Map the reads of a BAM file on `threads` threads, each with a copy of `proc`: one more thread
+/// reads the file and hands out batches of records.
+#[cfg(feature = "fasta")]
+fn map_bam(
+    mut input: crate::bam_input::BamInput,
+    proc: &Processor,
+    threads: usize,
+    batch_size: usize,
+) -> Result<()> {
+    use crate::bam_input::{Batch, decode};
+    let (to_workers, batches) = std::sync::mpsc::sync_channel::<Batch>(2 * threads);
+    let (to_reader, spent) = std::sync::mpsc::channel::<Batch>();
+    // (the workers alone hold the receiving end, so that once they all stop, the reader does)
+    let batches = Arc::new(Mutex::new(batches));
+    // (records that are not the read's primary record are skipped; a record with hard clips
+    // holds only part of its read, which is mapped as it is, with a warning)
+    let clipped = AtomicBool::new(false);
+    std::thread::scope(|s| -> Result<()> {
+        let reader = s.spawn(move || -> Result<()> {
+            loop {
+                let mut b = spent.try_recv().unwrap_or_default();
+                if !input.next_batch(batch_size, &mut b)? {
+                    return Ok(());
+                }
+                if to_workers.send(b).is_err() {
+                    // (the workers stopped on an error, which they report)
+                    return Ok(());
+                }
+            }
+        });
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                let mut p = proc.clone();
+                let (batches, to_reader, clipped) = (batches.clone(), to_reader.clone(), &clipped);
+                s.spawn(move || -> Result<()> {
+                    let (mut seq, mut qual) = (Vec::new(), Vec::new());
+                    loop {
+                        let next = batches.lock().unwrap().recv();
+                        let Ok(b) = next else { break };
+                        for r in b.records() {
+                            let Some(d) = decode(r, &mut seq, &mut qual) else {
+                                anyhow::bail!("a BAM record that is not valid");
+                            };
+                            if d.flag & 0x900 != 0 {
+                                continue;
+                            }
+                            if d.clipped && !clipped.swap(true, Ordering::Relaxed) {
+                                log::warn!(
+                                    "the input has records with hard clips (the first: {}): only the bases they hold are mapped",
+                                    String::from_utf8_lossy(d.name)
+                                );
+                            }
+                            p.tags.clear();
+                            if p.rec.opts.copy_tags != CopyTags::None {
+                                for e in splice::dna_tags::aux_entries(d.aux) {
+                                    if p.rec.opts.keeps(e) {
+                                        p.tags.extend_from_slice(e);
+                                    }
+                                }
+                            }
+                            p.read(d.name, &seq, d.has_qual.then_some(&qual[..]))?;
+                        }
+                        p.batch_done()?;
+                        let _ = to_reader.send(b);
+                    }
+                    p.thread_done();
+                    Ok(())
+                })
+            })
+            .collect();
+        drop((to_reader, batches));
+        let mut res = Ok(());
+        for w in workers {
+            let r = w.join().expect("a mapping thread");
+            if res.is_ok() {
+                res = r;
+            }
+        }
+        let r = reader.join().expect("the reading thread");
+        res.and(r)
+    })
 }
 
 #[cfg(test)]

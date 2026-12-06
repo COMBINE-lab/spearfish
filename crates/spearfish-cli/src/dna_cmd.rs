@@ -13,7 +13,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use serde::Serialize;
-use spearfish::dna::{DnaCounts, DnaMapper, DnaOptions, DnaPreset};
+use spearfish::dna::{CopyTags, CsForm, DnaCounts, DnaMapper, DnaOptions, DnaPreset, DnaRecordOptions};
 use spearfish::genome::{FileOutputs, GenomeIndex, GenomeManifest, output};
 
 use crate::runinfo::{self, Invocation, Usage};
@@ -32,6 +32,14 @@ pub enum PresetArg {
     OntNoisy,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum CsArg {
+    /// Runs of matches as their length (`:120`).
+    Short,
+    /// Runs of matches as their bases (`=ACGT`).
+    Long,
+}
+
 impl From<PresetArg> for DnaPreset {
     fn from(p: PresetArg) -> Self {
         match p {
@@ -46,7 +54,8 @@ impl From<PresetArg> for DnaPreset {
 pub struct Args {
     /// Genome index built by `spearfish index --genome`.
     index: PathBuf,
-    /// Reads (FASTA/FASTQ, optionally gzip/bzip2/zstd-compressed); `-` reads stdin.
+    /// Reads (FASTA/FASTQ, optionally gzip/bzip2/zstd-compressed, or BAM); `-` reads stdin.
+    /// Of an aligned BAM, the primary records are read.
     reads: PathBuf,
     /// Worker threads (0: every available CPU).
     #[arg(short, long, default_value_t = 0, help_heading = IO)]
@@ -69,6 +78,27 @@ pub struct Args {
     /// Leave base qualities out of SAM and BAM.
     #[arg(long, help_heading = IO)]
     no_qualities: bool,
+    /// Write the MD tag (the reference bases of mismatches and deletions).
+    #[arg(long, help_heading = IO)]
+    md: bool,
+    /// Write the cs tag (the differences from the reference): `--cs` or `--cs=short` writes runs
+    /// of matches as their length, `--cs=long` as their bases.
+    #[arg(long, value_enum, value_name = "FORM", num_args = 0..=1, require_equals = true, default_missing_value = "short", help_heading = IO)]
+    cs: Option<CsArg>,
+    /// Copy the tags of the input reads to every record: those of BAM input, or SAM tags
+    /// (`XX:T:value`) in FASTA/FASTQ comments, as `samtools fastq -T` writes them. All tags but
+    /// those of an alignment (NM, MD, AS, SA, ...), or only those listed (`-y=MM,ML`).
+    #[arg(short = 'y', long, value_name = "TAGS", num_args = 0..=1, require_equals = true, default_missing_value = "*", value_delimiter = ',', help_heading = IO)]
+    copy_tags: Option<Vec<String>>,
+    /// Hard-clip supplementary records, as minimap2 does without -Y: they then hold only the
+    /// aligned bases, and no base modification tags. By default every record holds the whole
+    /// read, soft-clipped.
+    #[arg(long, help_heading = IO)]
+    hard_clip: bool,
+    /// Read group header line, such as '@RG\tID:sample1\tSM:sample1' (as minimap2's -R); its ID
+    /// goes to every SAM and BAM record.
+    #[arg(short = 'R', long, value_name = "LINE", help_heading = IO)]
+    rg: Option<String>,
     /// Run record (JSON) [default: <first output file>.meta.json; none if no output is a regular
     /// file].
     #[arg(long, value_name = "FILE", help_heading = IO)]
@@ -169,6 +199,31 @@ pub fn run(args: Args) -> Result<()> {
         (None, None, None) => Some(PathBuf::from("-")),
         (p, _, _) => p.clone(),
     };
+    let mut records = DnaRecordOptions::default();
+    records.md = args.md;
+    records.cs = args.cs.map(|c| match c {
+        CsArg::Short => CsForm::Short,
+        CsArg::Long => CsForm::Long,
+    });
+    records.hard_clip = args.hard_clip;
+    if let Some(l) = &args.rg {
+        spearfish::dna::parse_read_group(l).context("--rg")?;
+        records.read_group = Some(l.clone());
+    }
+    records.copy_tags = match &args.copy_tags {
+        None => CopyTags::None,
+        Some(v) if v.iter().any(|t| t == "*") => CopyTags::All,
+        Some(v) => CopyTags::Only(
+            v.iter()
+                .map(|t| match t.as_bytes() {
+                    &[a, b] if a.is_ascii_alphabetic() && b.is_ascii_alphanumeric() => Ok([a, b]),
+                    _ => Err(anyhow::anyhow!(
+                        "--copy-tags: {t:?} is not a tag name (two letters or a letter and a digit)"
+                    )),
+                })
+                .collect::<Result<_>>()?,
+        ),
+    };
     let outs = [&paf_path, &args.sam, &args.bam];
     if outs
         .iter()
@@ -225,10 +280,11 @@ pub fn run(args: Args) -> Result<()> {
     let t1 = Instant::now();
     let c = {
         let _p = crate::map_cmd::Progress::start(progress.clone());
-        spearfish::dna::map_file(
+        spearfish::dna::map_file_with(
             &mapper,
             input.as_deref(),
             outputs,
+            &records,
             threads,
             args.batch_size,
             Some(progress),

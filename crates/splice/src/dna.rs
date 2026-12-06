@@ -2627,8 +2627,30 @@ pub fn sam_lines(
     hits: &[DnaHit],
     out: &mut Vec<u8>,
 ) {
+    sam_lines_with(
+        ix,
+        name,
+        read,
+        qual,
+        hits,
+        &crate::dna_tags::RecordExtras::default(),
+        out,
+    );
+}
+
+/// [`sam_lines`] with the optional parts of `x`: hard clips on supplementary records (their
+/// sequence and qualities then hold only the aligned bases), `MD`, `cs`, `RG` and copied tags.
+pub fn sam_lines_with(
+    ix: &GenomeIndex,
+    name: &str,
+    full_read: &[u8],
+    full_qual: Option<&[u8]>,
+    hits: &[DnaHit],
+    x: &crate::dna_tags::RecordExtras,
+    out: &mut Vec<u8>,
+) {
     use std::io::Write as _;
-    let qlen = read.len() as u32;
+    let qlen = full_read.len() as u32;
     for (i, h) in hits.iter().enumerate() {
         let flag = if h.reverse { 16 } else { 0 } | if h.supplementary { 2048 } else { 0 };
         let _ = write!(
@@ -2638,7 +2660,17 @@ pub fn sam_lines(
             h.ts + 1,
             h.mapq
         );
-        cigar_text(h, qlen, (b'S', b'S'), out);
+        let hard = x.hard(h);
+        let (read, qual) = if hard {
+            let (s, e) = (h.qs as usize, h.qe as usize);
+            (
+                &full_read[s..e],
+                full_qual.filter(|q| q.len() == full_read.len()).map(|q| &q[s..e]),
+            )
+        } else {
+            (full_read, full_qual)
+        };
+        cigar_text(h, qlen, if hard { (b'H', b'H') } else { (b'S', b'S') }, out);
         out.extend_from_slice(b"\t*\t0\t0\t");
         if h.reverse {
             // (complemented in place of the copy, then turned around: two passes of vector
@@ -2673,6 +2705,7 @@ pub fn sam_lines(
             out.extend_from_slice(b"\tSA:Z:");
             sa_text(ix, qlen, hits, i, out);
         }
+        crate::dna_tags::sam_tags(ix, full_read, h, x, out);
         out.push(b'\n');
     }
 }
@@ -2715,20 +2748,22 @@ pub fn sa_text(ix: &GenomeIndex, qlen: u32, hits: &[DnaHit], i: usize, out: &mut
     }
 }
 
-/// The operations of a record with its soft clips, for a BAM record.
-pub fn bam_ops(h: &DnaHit, qlen: u32, out: &mut Vec<u32>) {
+/// The operations of a record with its clips (soft, or `hard`), for a BAM record.
+pub fn bam_ops(h: &DnaHit, qlen: u32, hard: bool, out: &mut Vec<u32>) {
     out.clear();
     let (head, tail) = if h.reverse {
         (qlen - h.qe, h.qs)
     } else {
         (h.qs, qlen - h.qe)
     };
+    // (BAM's hard clip, `H`, is the operation after the soft clip)
+    let clip = if hard { S + 1 } else { S };
     if head > 0 {
-        out.push(head << 4 | S);
+        out.push(head << 4 | clip);
     }
     out.extend(merged(&h.ops).map(|(l, op)| l << 4 | op));
     if tail > 0 {
-        out.push(tail << 4 | S);
+        out.push(tail << 4 | clip);
     }
 }
 
