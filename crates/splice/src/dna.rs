@@ -1319,7 +1319,9 @@ impl DnaMapper {
     /// A seed match past where an extension stopped, near its diagonal: cores of windows of the
     /// read further and further from the stop (`right`: after read position `from`, else
     /// before it) are looked up, and the first with an occurrence within `max_gap` of
-    /// diagonal `diag` is returned as (read position, genome position, length).
+    /// diagonal `diag` is returned as (read position, genome position, length). With `stop`,
+    /// the genome position where the extension stopped, only matches past it count.
+    #[allow(clippy::too_many_arguments)]
     fn reanchor(
         &self,
         sc: &mut DnaScratch,
@@ -1443,14 +1445,20 @@ impl DnaMapper {
         let (mut from, mut fails) = (p.qb, 0u32);
         // (what the place can still become, were every base outside the piece to match: a
         // place that cannot reach the floor is not worth looking further for)
-        let hopeless =
-            |p: &Piece| (p.score + p.more).saturating_add((p.qa - ia + ib - p.qb) as i32) < floor;
+        let hopeless = |p: &Piece| (p.score + p.more).saturating_add((p.qa - ia + ib - p.qb) as i32) < floor;
         for _ in 0..16 {
             if p.qb + 64 >= ib || hopeless(&p) {
                 break;
             }
-            let Some((q1, p1, l1)) = self.reanchor(sc, o, (ia, ib), from.max(p.qb), p.te as i64 - p.qb as i64, true, side.then_some(p.te))
-            else {
+            let Some((q1, p1, l1)) = self.reanchor(
+                sc,
+                o,
+                (ia, ib),
+                from.max(p.qb),
+                p.te as i64 - p.qb as i64,
+                true,
+                side.then_some(p.te),
+            ) else {
                 break;
             };
             let ry = (p.qb.saturating_sub(256).max(p.qa + 1).min(q1), ib);
@@ -1498,8 +1506,15 @@ impl DnaMapper {
             if p.qa < ia + 64 || hopeless(&p) {
                 break;
             }
-            let Some((q1, p1, l1)) = self.reanchor(sc, o, (ia, ib), from.min(p.qa), p.ts as i64 - p.qa as i64, false, side.then_some(p.ts))
-            else {
+            let Some((q1, p1, l1)) = self.reanchor(
+                sc,
+                o,
+                (ia, ib),
+                from.min(p.qa),
+                p.ts as i64 - p.qa as i64,
+                false,
+                side.then_some(p.ts),
+            ) else {
                 break;
             };
             let rx = (ia, (p.qa + 256).min(p.qb - 1).max(q1 + l1));
@@ -1705,7 +1720,13 @@ impl DnaMapper {
         // that voted (see `sure` in `map_once`). When no bin does, every core will vote anyway,
         // and extensions from this vote would spend the read's allowance on places that the
         // full vote ranks low.
-        if !dense && self.opt.skip_unsure && !sc.bins.iter().any(|b| b.n >= 3 && b.n * 5 >= cast[(b.place >> 24) as usize] * 2) {
+        if !dense
+            && self.opt.skip_unsure
+            && !sc
+                .bins
+                .iter()
+                .any(|b| b.n >= 3 && b.n * 5 >= cast[(b.place >> 24) as usize] * 2)
+        {
             return None;
         }
         let mut tried: Vec<Piece> = Vec::new();
@@ -1739,7 +1760,13 @@ impl DnaMapper {
                 let d = ((b.place & 0xff_ffff) as u64 * BIN as u64).saturating_sub(DIAG0);
                 let d = d.min(ix.total_len() as u64 - 1) as u32;
                 let (rid, pos) = ix.locate(d);
-                eprintln!("    bin o={} {}:{} n={} {what}", b.place >> 24, ix.names()[rid], pos, b.n);
+                eprintln!(
+                    "    bin o={} {}:{} n={} {what}",
+                    b.place >> 24,
+                    ix.names()[rid],
+                    pos,
+                    b.n
+                );
             }
         };
         if opt.trace {
@@ -2608,7 +2635,8 @@ impl DnaMapper {
 /// than that error and one base in a hundred if that is less (a read at its own place
 /// diverges as much as it is noisy, one at a copy by more), when much of its
 /// alignment lies in long gaps, when few bases are aligned, and when part of the read is
-/// left out (of a primary record: the rest may fit another place whole).
+/// left out (of a primary record: the rest may fit another place whole). A place with a
+/// rival within one edit is written as a toss whatever the model says.
 ///
 /// The weights were fitted on simulated HiFi and ONT reads of two human assemblies, half of
 /// them cut to 150 to 8,000 bases, together with real reads of both kinds labelled by two
@@ -2664,10 +2692,17 @@ fn quality(h: &DnaHit, qlen: u32, cost: i32) -> u8 {
     let q = (-10.0 * wrong.max(1e-7).log10()).max(0.0);
     let k = SCALE.partition_point(|s| s.0 <= q);
     if k == SCALE.len() {
-        return 60;
+        return if h.rival > 0 && lead <= 1.0 { 3 } else { 60 };
     }
     let ((q0, m0), (q1, m1)) = (SCALE[k - 1], SCALE[k]);
-    (m0 + (q - q0) * (m1 - m0) / (q1 - q0)) as u8
+    let written = (m0 + (q - q0) * (m1 - m0) / (q1 - q0)) as u8;
+    // A rival within one edit is a tie, whatever else speaks for the place: which of the two
+    // is reported is a toss, and the quality says so. (Places are scored alike, so equal
+    // scores mean equal alignments; among reads with such a rival, half and more were wrong.)
+    if h.rival > 0 && lead <= 1.0 {
+        return written.min(3);
+    }
+    written
 }
 
 /// The operations with matches and mismatches as one `M` run.
@@ -2992,6 +3027,18 @@ mod tests {
             .collect();
         assert_eq!(fields[9].as_bytes(), &want[..]);
         assert!(fields[10].bytes().eq(qual.iter().rev().copied()));
+    }
+
+    #[test]
+    fn a_place_is_scored_by_its_operations() {
+        // 100 matches, 2 mismatches, an insertion of 10, 100 matches, a deletion of 800
+        let ops = [100 << 4 | M, 2 << 4 | X, 10 << 4 | I, 100 << 4 | M, 800 << 4 | D];
+        assert_eq!(place_gap(10), 10);
+        assert_eq!(place_gap(50), 50);
+        assert_eq!(place_gap(800), 50 + 10 * 4);
+        assert_eq!(score_of(&ops, 4), 202 - 4 * (2 + 10 + 90));
+        // a long gap costs less than as many mismatches, and more than a short one
+        assert!(place_gap(800) < 800 && place_gap(800) > place_gap(100));
     }
 
     #[test]
