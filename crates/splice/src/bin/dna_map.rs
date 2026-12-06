@@ -87,6 +87,7 @@ fn main() -> anyhow::Result<()> {
     {
         opt.rival_lead = v
     }
+    opt.sample_scale = std::env::var("DNA_NO_SCALE").is_err();
     opt.skip_unsure = std::env::var("DNA_NO_SKIP").is_err();
     // DNA_QUAL: the base qualities set the costs, as the command does.
     let with_qual = std::env::var("DNA_QUAL").is_ok();

@@ -127,6 +127,8 @@ pub struct DnaOptions {
     /// A rival is extended only while it may come within this many times the lead that
     /// saturates the mapping quality (0: no such bound).
     pub rival_lead: f64,
+    /// The votes of a place found after an unsure sample are written on the sample's scale.
+    pub sample_scale: bool,
 }
 
 impl Default for DnaOptions {
@@ -167,6 +169,7 @@ impl Default for DnaOptions {
             anchor_retries: 3,
             anchor_side: true,
             rival_lead: 1.5,
+            sample_scale: true,
         }
     }
 }
@@ -486,6 +489,9 @@ pub struct DnaScratch {
     wave: crate::wave::Scratch,
     /// What the last alignment is charged in wavefront cells (see `DnaMapper::align`).
     charge: u64,
+    /// The seeds that voted in each orientation when the sample of a stretch's cores was not
+    /// extended from (see `DnaOptions::skip_unsure`); none otherwise.
+    unsure: Option<[u32; 2]>,
 }
 
 impl DnaScratch {
@@ -1727,6 +1733,7 @@ impl DnaMapper {
                 .iter()
                 .any(|b| b.n >= 3 && b.n * 5 >= cast[(b.place >> 24) as usize] * 2)
         {
+            sc.unsure = Some(cast);
             return None;
         }
         let mut tried: Vec<Piece> = Vec::new();
@@ -1966,6 +1973,19 @@ impl DnaMapper {
             0
         };
         best.untried = untried;
+        // The votes of a place found after the sample of cores was unsure are counted on the
+        // sample's scale: with every core voting, a place leads another by a few seeds on
+        // chance alone, and the sample has already said that the read has no clear place.
+        if let (true, true, Some(sample)) = (dense, opt.sample_scale, sc.unsure) {
+            let (a, b) = (sample[best.o] as u64, cast[best.o].max(1) as u64);
+            if a < b {
+                let scale = |v: u32| (v as u64 * a / b) as u32;
+                best.votes = scale(best.votes);
+                best.second = scale(best.second);
+                best.untried = scale(best.untried);
+                best.cast = scale(best.cast);
+            }
+        }
         // (a floor on what is reported: a hundred aligned bases, or most of a stretch shorter
         // than that; a lone seed match is not an alignment)
         let need = 100.min((rb - ra) * 4 / 5);
@@ -2079,6 +2099,7 @@ impl DnaMapper {
             // Sparse first; a stretch that finds no place, or one that holds for under half of
             // it, is tried again with all of its cores. (All cores of a short read vote in
             // either case: it is placed once, the second way.)
+            sc.unsure = None;
             let mut got = if len <= opt.short {
                 None
             } else {
@@ -2093,6 +2114,7 @@ impl DnaMapper {
             };
             if !got.as_ref().is_some_and(sure) {
                 let again = self.place(sc, len, r, near, true);
+                sc.unsure = None;
                 if again.as_ref().map_or(0, |p| p.score) > got.as_ref().map_or(0, |p| p.score) {
                     got = again;
                 }
