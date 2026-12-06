@@ -272,3 +272,91 @@ class SplicedMapper:
         unmapped: bool = True,
         qualities: bool = True,
     ) -> dict[str, int]: ...
+
+DNA_SETTINGS: Tuple[str, ...]
+
+class DnaAlignment:
+    """One record of a read's alignment to the genome (the primary or a supplementary one)."""
+
+    sequence: str
+    sequence_id: int
+    start: int
+    end: int
+    query_start: int
+    query_end: int
+    strand: Literal["+", "-"]
+    mapq: int
+    score: int
+    edits: int
+    is_primary: bool
+    is_supplementary: bool
+    cigar: str
+    operations: list[Tuple[int, str]]
+    votes: int
+    rival: int
+    cast: int
+    untried: int
+    close: int
+    second: int
+    unique: int
+    min_occ: int
+    error: float
+
+    def md(self) -> str: ...
+    def cs(self, form: Literal["short", "long"] = "short") -> str: ...
+
+class DnaRead:
+    """The records of one read, the primary first; none when the read does not map."""
+
+    name: str | None
+    length: int
+    alignments: list[DnaAlignment]
+    is_mapped: bool
+    best: DnaAlignment | None
+
+    def to_paf(self) -> bytes: ...
+    def to_sam(
+        self, *, md: bool = False, cs: Literal["short", "long"] | None = None, hard_clip: bool = False
+    ) -> bytes: ...
+    def __len__(self) -> int: ...
+
+class DnaMapper:
+    """Maps long genomic DNA reads to a genome index (immutable, thread-safe)."""
+
+    def __init__(
+        self,
+        index: GenomeIndex,
+        preset: Literal["hifi", "ont", "ont-noisy"] = "hifi",
+        *,
+        threads: int = 0,
+        **settings: Any,
+    ) -> None: ...
+
+    index: GenomeIndex
+    preset: str
+    threads: int
+    options: dict[str, Any]
+
+    def map(self, seq: Seq, name: str | None = None, qualities: Seq | None = None) -> DnaRead: ...
+    def map_batch(
+        self,
+        seqs: Iterable[Seq],
+        names: Iterable[str] | None = None,
+        qualities: Iterable[Seq] | None = None,
+    ) -> list[DnaRead]: ...
+    def map_file(
+        self,
+        reads: PathLike,
+        *,
+        paf: PathLike | None = None,
+        sam: PathLike | None = None,
+        bam: PathLike | None = None,
+        bam_level: int = 1,
+        unmapped: bool = True,
+        qualities: bool = True,
+        md: bool = False,
+        cs: Literal["short", "long"] | None = None,
+        hard_clip: bool = False,
+        read_group: str | None = None,
+        copy_tags: bool | Iterable[str] | None = None,
+    ) -> dict[str, Any]: ...

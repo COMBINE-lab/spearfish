@@ -27,7 +27,7 @@ use crate::{SIGNAL_CHECK_READS, io_err, pool, seq_bytes, value_err};
 /// shared by any number of mappers and threads.
 #[pyclass(name = "GenomeIndex", module = "spearfish", frozen)]
 pub struct PyGenomeIndex {
-    inner: GenomeIndex,
+    pub(crate) inner: GenomeIndex,
     path: Option<PathBuf>,
 }
 

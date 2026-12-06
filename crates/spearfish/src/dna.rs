@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::genome::GenomeIndex;
 #[cfg(feature = "fasta")]
@@ -48,7 +48,7 @@ impl DnaPreset {
 }
 
 /// Settings of the DNA mapper.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct DnaOptions {
     /// The longest insertion or deletion one record holds.
@@ -161,6 +161,44 @@ impl DnaMapper {
         scratch: &mut DnaScratch,
     ) -> Vec<DnaHit> {
         self.inner.map_with_qualities(seq, qual, scratch)
+    }
+
+    /// Append the PAF lines of a read's records (`hits`, of a read of `len` bases), as
+    /// `spearfish map-dna` writes them.
+    pub fn paf_lines(&self, name: &str, len: u32, hits: &[DnaHit], out: &mut Vec<u8>) {
+        for h in hits {
+            splice::dna::paf_line(self.index.raw(), name, len, h, out);
+        }
+    }
+
+    /// Append the SAM records of a read's records (`hits`), as `spearfish map-dna` writes them
+    /// with the optional parts of `records` (its read group and copied tags left out).
+    pub fn sam_lines(
+        &self,
+        name: &str,
+        read: &[u8],
+        qual: Option<&[u8]>,
+        hits: &[DnaHit],
+        records: &DnaRecordOptions,
+        out: &mut Vec<u8>,
+    ) {
+        let x = splice::dna_tags::RecordExtras {
+            md: records.md,
+            cs: records.cs,
+            hard_clip: records.hard_clip,
+            ..Default::default()
+        };
+        splice::dna::sam_lines_with(self.index.raw(), name, read, qual, hits, &x, out);
+    }
+
+    /// Append the value of the `MD` tag of `hit`.
+    pub fn md(&self, hit: &DnaHit, out: &mut Vec<u8>) {
+        splice::dna_tags::md(self.index.raw(), hit, out);
+    }
+
+    /// Append the value of the `cs` tag of `hit`, a record of `read` (as sequenced).
+    pub fn cs(&self, read: &[u8], hit: &DnaHit, form: CsForm, out: &mut Vec<u8>) {
+        splice::dna_tags::cs(self.index.raw(), read, hit, form, out);
     }
 }
 
