@@ -798,7 +798,7 @@ fn gap_cost(l: u32) -> u32 {
 }
 
 /// The score of an alignment: the read bases paired with a genome base, less `cost` for
-/// every mismatch and for every gap what [`gap_cost`] makes of its length. Every place of a
+/// every mismatch and for every gap what [`place_gap`] makes of its length. Every place of a
 /// read is scored this way from its operations alone, so that two places compare by what
 /// their alignments are and not by how the extensions happened to be cut and joined. Bases
 /// of an insertion count for nothing: a place that leaves much of the read out between two
@@ -813,10 +813,18 @@ fn score_of(ops: &[u32], cost: i32) -> i32 {
                 paired += l;
                 edits += l;
             }
-            _ => edits += gap_cost(l),
+            _ => edits += place_gap(l),
         }
     }
     paired as i32 - cost * edits as i32
+}
+
+/// What a gap of `l` bases costs when places are compared, in edits: [`gap_cost`] with the
+/// full length up to 50 bases. Copies of a repeat differ by gaps of a few dozen bases as
+/// often as by mismatches, and between two copies those bases are differences like any
+/// other; a longer gap is one event of the sample.
+fn place_gap(l: u32) -> u32 {
+    if l <= 50 { l } else { 50 + 10 * (l / 50).ilog2() }
 }
 
 /// Read and genome bases an operation list covers.
