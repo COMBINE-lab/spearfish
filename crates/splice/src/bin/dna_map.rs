@@ -71,6 +71,24 @@ fn main() -> anyhow::Result<()> {
     if let Some(v) = env("DNA_EDIT_COST") {
         opt.edit_cost = v as i32
     }
+    if let Some(v) = std::env::var("DNA_TYPICAL")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+    {
+        opt.typical_error = v
+    }
+    if let Some(v) = env("DNA_ANCHOR_RETRIES") {
+        opt.anchor_retries = v as u32
+    }
+    opt.anchor_side = std::env::var("DNA_NO_SIDE").is_err();
+    if let Some(v) = std::env::var("DNA_RIVAL_LEAD")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+    {
+        opt.rival_lead = v
+    }
+    opt.sample_scale = std::env::var("DNA_NO_SCALE").is_err();
+    opt.skip_unsure = std::env::var("DNA_NO_SKIP").is_err();
     // DNA_QUAL: the base qualities set the costs, as the command does.
     let with_qual = std::env::var("DNA_QUAL").is_ok();
     let slow: f64 = std::env::var("DNA_SLOW")
