@@ -1682,6 +1682,46 @@ fn tidy(blocks: &mut Vec<Block>, qlen: u32) -> bool {
     changed
 }
 
+/// Cut every block that runs over the end of a sequence (`offsets`: the sequences' starts on
+/// the concatenated axis, then the total length) into one piece per sequence. A piece that
+/// holds the block's start keeps the read bases on the start's diagonal, one that holds its
+/// end those on the end's, and one between keeps those in between; a piece left without read
+/// bases is dropped. Returns whether any block was cut.
+fn cut_at_ends(blocks: &mut Vec<Block>, offsets: &[u32]) -> bool {
+    let seq_end = |p: u32| offsets[offsets.partition_point(|&x| x <= p)];
+    if blocks.iter().all(|b| b.te <= seq_end(b.ts)) {
+        return false;
+    }
+    let mut out = Vec::with_capacity(blocks.len() + 1);
+    for &b in blocks.iter() {
+        let end = seq_end(b.ts);
+        if b.te <= end {
+            out.push(b);
+            continue;
+        }
+        let mut ts = b.ts;
+        while ts < b.te {
+            let te = seq_end(ts).min(b.te);
+            let qs = if ts == b.ts {
+                b.qs
+            } else {
+                b.qe.saturating_sub(b.te - ts).max(b.qs)
+            };
+            let qe = if te == b.te {
+                b.qe
+            } else {
+                (b.qs + (te - b.ts)).min(b.qe)
+            };
+            if qe > qs {
+                out.push(Block { qs, qe, ts, te });
+            }
+            ts = te;
+        }
+    }
+    *blocks = out;
+    true
+}
+
 struct EndSolved {
     cost: u32,
     /// Junctions in the direction of travel (away from the chain).
@@ -3457,8 +3497,15 @@ impl Mapper {
             origins = vec![b'?'; blocks.len().saturating_sub(1)];
         }
         sc.stats.tidied += fixed as u64;
+        // A chain can run from one sequence on into the next (the sequences lie end to end, and
+        // a read can match across the join): a block that does is cut where the sequence ends.
+        // Each piece keeps the read bases on the diagonal of the block's end it holds.
+        if cut_at_ends(&mut blocks, self.index.offsets()) {
+            origins = vec![b'?'; blocks.len().saturating_sub(1)];
+        }
         // A hit lies on one sequence, that of its longest block: blocks that a chain or a read
-        // end reached on a neighbouring one (the sequences lie end to end) are dropped.
+        // end reached on a neighbouring one are dropped, and the read bases they held are
+        // clipped.
         if !blocks.is_empty() {
             let k = (0..blocks.len())
                 .max_by_key(|&x| blocks[x].te - blocks[x].ts)
@@ -3498,6 +3545,10 @@ impl Mapper {
                 blocks[nb].qe = qlen;
                 blocks[nb].te += d;
             }
+            debug_assert!(
+                blocks[0].ts >= lo && blocks[nb].te <= hi,
+                "a hit crosses a sequence end"
+            );
         }
         let tx_strand = if tx_strand == b'.' && blocks.len() > 1 && !self.opt.forward_only {
             if left.minus.or(right.minus).unwrap_or(minus) {
@@ -3716,19 +3767,23 @@ impl Mapper {
                     self.rescue(reverse, Some(here), None, 0, q + me as u32, sc)
                 };
                 // windows start at the unexplained bases, not at the start of this round
+                // (on the hit's sequence only)
                 let windows = |hits: &[Anchor]| {
                     if left {
                         windows_of(
                             hits,
                             q.saturating_sub(me as u32),
                             q - slack,
-                            t.saturating_sub(self.opt.max_intron),
+                            t.saturating_sub(self.opt.max_intron)
+                                .max(t - ix.seq_room(t, true)),
                             t,
                             4,
                             END_HIT_GAP,
                         )
                     } else {
-                        let hi = t.saturating_add(self.opt.max_intron).min(ix.total_len());
+                        let hi = t
+                            .saturating_add(self.opt.max_intron)
+                            .min(t + ix.seq_room(t, false));
                         windows_of(hits, q + slack, q + me as u32, t, hi, 4, END_HIT_GAP)
                     }
                 };
@@ -3899,7 +3954,10 @@ impl Mapper {
         let ix = &*self.index;
         let avail = if left { q as usize } else { read.len() - q as usize };
         let gv = View { origin: t, rev: left };
-        if avail < 24 || gv.room(ix) <= 32 {
+        // (the bases looked at are those just aligned, behind the end that the view's room
+        // is measured from: only the genome's own ends limit them)
+        let whole = if left { t } else { ix.total_len() - t };
+        if avail < 24 || whole <= 32 {
             return 0;
         }
         let Some(g) = gv.word(ix, 0) else { return 0 };
@@ -4732,13 +4790,24 @@ impl Mapper {
             return Vec::new();
         }
         let ix = &*self.index;
+        // (a search past a read end stays on the sequence of the anchor it starts from)
         let (qa, ta) = match a {
             Some(a) => (a.q + a.ql as u32, a.t + a.tl as u32),
-            None => (q_lo, b.map_or(0, |b| b.t.saturating_sub(self.opt.max_intron))),
+            None => (
+                q_lo,
+                b.map_or(0, |b| {
+                    b.t.saturating_sub(self.opt.max_intron)
+                        .max(b.t - ix.seq_room(b.t, true))
+                }),
+            ),
         };
         let (qb, tb) = match b {
             Some(b) => (b.q, b.t),
-            None => (q_hi, ta.saturating_add(self.opt.max_intron).min(ix.total_len())),
+            None => (
+                q_hi,
+                ta.saturating_add(self.opt.max_intron)
+                    .min(ta + ix.seq_room(ta, false)),
+            ),
         };
         if qb < qa + 8 || tb <= ta {
             return Vec::new();
@@ -5096,11 +5165,8 @@ impl Mapper {
         }
         let band = (8 + m / 20).min(32);
         let w = 2 * band + 1;
-        let n = if left {
-            (m + band).min(t as usize)
-        } else {
-            (m + band).min((ix.total_len() - t) as usize)
-        };
+        // (no further than the end of the sequence: the next one lies right after it)
+        let n = (m + band).min(ix.seq_room(t, left) as usize);
         if left {
             ix.bases(t - n as u32, t, &mut sc.g1);
         } else {
@@ -5436,6 +5502,46 @@ pub fn sam_unmapped(name: &str, read: &[u8], qual: Option<&[u8]>, out: &mut Vec<
 
 #[cfg(test)]
 mod tests {
+    use super::{Block, cut_at_ends};
+
+    /// A block that runs from one sequence into the next is cut where the first one ends;
+    /// blocks within a sequence are left alone.
+    #[test]
+    fn blocks_are_cut_at_sequence_ends() {
+        let b = |qs, qe, ts, te| Block { qs, qe, ts, te };
+        let offsets = [0, 1000, 1100, 3000];
+        let mut v = vec![b(0, 300, 500, 800), b(300, 700, 2000, 2400)];
+        assert!(!cut_at_ends(&mut v, &offsets));
+        assert_eq!(v, [b(0, 300, 500, 800), b(300, 700, 2000, 2400)]);
+        // over one join, a block with a deletion (more genome than read): each piece keeps the
+        // diagonal of the block's end it holds
+        let mut v = vec![b(0, 200, 300, 500), b(200, 400, 850, 1060)];
+        assert!(cut_at_ends(&mut v, &offsets));
+        assert_eq!(
+            v,
+            [
+                b(0, 200, 300, 500),
+                b(200, 350, 850, 1000),
+                b(340, 400, 1000, 1060)
+            ]
+        );
+        // over a whole short sequence: the piece in between keeps what lies on both diagonals
+        let mut v = vec![b(10, 610, 900, 1500)];
+        assert!(cut_at_ends(&mut v, &offsets));
+        assert_eq!(
+            v,
+            [
+                b(10, 110, 900, 1000),
+                b(110, 210, 1000, 1100),
+                b(210, 610, 1100, 1500)
+            ]
+        );
+        // ... and is dropped when that leaves it no read bases (an insertion in the block)
+        let mut v = vec![b(0, 400, 950, 1150)];
+        assert!(cut_at_ends(&mut v, &offsets));
+        assert_eq!(v, [b(0, 50, 950, 1000), b(350, 400, 1100, 1150)]);
+    }
+
     /// With the default costs a site is priced at its kind's code: the tables of kinds are
     /// then the tables of costs, as before the costs were settings.
     #[test]

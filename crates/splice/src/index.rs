@@ -812,6 +812,22 @@ impl GenomeIndex {
         (i, p - o[i])
     }
 
+    /// Bases from boundary `p` to the end of its sequence, read forwards or backwards (`rev`).
+    /// The sequences lie end to end, so a boundary between two of them belongs to both; it is
+    /// taken to belong to the sequence behind it in the direction of travel, where an alignment
+    /// that reached `p` lies: forwards, the one that holds base `p - 1`; backwards, the one that
+    /// holds base `p`.
+    pub fn seq_room(&self, p: u32, rev: bool) -> u32 {
+        let o = self.offsets();
+        if rev {
+            let i = (o.partition_point(|&x| x <= p) - 1).min(o.len() - 2);
+            p - o[i]
+        } else {
+            let k = o.partition_point(|&x| x < p).max(1);
+            o[k] - p
+        }
+    }
+
     /// The runs of symbols other than A, C, G, T, as sorted `start, end` pairs one after the
     /// other (the sequence holds some base there).
     pub fn n_runs(&self) -> &[u32] {
@@ -1212,6 +1228,32 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The room to a sequence's end is measured on the sequence behind the boundary.
+    #[test]
+    fn room_to_the_end_of_a_sequence() {
+        let (text, _, o) = fasta();
+        let opt = BuildOptions {
+            max_occ: 1000,
+            hpc: false,
+        };
+        let ix = GenomeIndex::build_from_reader(text.as_bytes(), &opt).unwrap();
+        assert_eq!(ix.offsets(), &o[..]);
+        let total = ix.total_len();
+        for (p, fwd, back) in [
+            (0, o[1], 0),
+            (10, o[1] - 10, 10),
+            // at the join of s0 and s1: forwards, s0 has ended; backwards, s1 starts there
+            (o[1], 0, 0),
+            (o[1] + 1, o[2] - o[1] - 1, 1),
+            (o[2] - 1, 1, o[2] - 1 - o[1]),
+            (o[2], 0, 0),
+            (total, 0, total - o[2]),
+        ] {
+            assert_eq!(ix.seq_room(p, false), fwd, "forwards from {p}");
+            assert_eq!(ix.seq_room(p, true), back, "backwards from {p}");
+        }
     }
 
     /// A stretch of bases unpacked at once is its bases one by one.

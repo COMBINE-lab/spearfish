@@ -1544,3 +1544,127 @@ fn genome_index_and_spliced_map_on_toy() {
         "{err}"
     );
 }
+
+/// A read made of the end of one sequence and the start of the next maps to one of the two,
+/// with the other part clipped: no PAF line, SAM record or BAM record runs past the end of its
+/// sequence (the sequences lie end to end in the index).
+#[test]
+fn spliced_map_stays_on_one_sequence() {
+    use std::ffi::OsStr;
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("genome_join");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // The toy genome cut in two.
+    let genome: String = std::fs::read_to_string(toy_file("genome.fa"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with('>'))
+        .collect();
+    let (a, b) = genome.split_at(9000);
+    let fa = dir.join("two.fa");
+    std::fs::write(&fa, format!(">a\n{a}\n>b\n{b}\n")).unwrap();
+    let rc = |s: &str| -> String {
+        s.bytes()
+            .rev()
+            .map(|c| match c {
+                b'A' => 'T',
+                b'C' => 'G',
+                b'G' => 'C',
+                _ => 'A',
+            })
+            .collect()
+    };
+    let end = format!("{}{}", &a[7500..], &b[..200]);
+    let start = format!("{}{}", &a[8800..], &b[..1500]);
+    let reads = dir.join("reads.fa");
+    std::fs::write(
+        &reads,
+        format!(
+            ">end\n{end}\n>end_rc\n{}\n>start\n{start}\n>start_rc\n{}\n",
+            rc(&end),
+            rc(&start)
+        ),
+    )
+    .unwrap();
+    let idx = dir.join("two.sfg");
+    let o = |s: &'static str| OsStr::new(s);
+    let (ok, _, err) = spearfish(&[
+        o("index"),
+        o("--genome"),
+        fa.as_os_str(),
+        o("-o"),
+        idx.as_os_str(),
+    ]);
+    assert!(ok, "{err}");
+    let len = |name: &str| {
+        if name == "a" {
+            a.len() as u64
+        } else {
+            b.len() as u64
+        }
+    };
+    for level in ["blocks", "edits", "affine"] {
+        let (paf, sam) = (dir.join("out.paf"), dir.join("out.sam"));
+        let (ok, _, err) = spearfish(&[
+            o("map-spliced"),
+            idx.as_os_str(),
+            reads.as_os_str(),
+            o("--paf"),
+            paf.as_os_str(),
+            o("--sam"),
+            sam.as_os_str(),
+            o("--base-level"),
+            OsStr::new(level),
+        ]);
+        assert!(ok, "{err}");
+        let paf = std::fs::read_to_string(&paf).unwrap();
+        let mut primary = std::collections::HashMap::new();
+        for l in paf.lines() {
+            let f: Vec<&str> = l.split('\t').collect();
+            let (tlen, ts, te): (u64, u64, u64) = (
+                f[6].parse().unwrap(),
+                f[7].parse().unwrap(),
+                f[8].parse().unwrap(),
+            );
+            assert!(ts < te && te <= tlen && tlen == len(f[5]), "{level}: {l}");
+            primary.entry(f[0].to_string()).or_insert((
+                f[5].to_string(),
+                ts,
+                te,
+                f[2].to_string(),
+                f[3].to_string(),
+            ));
+        }
+        let want = |n: &str, s: &str, ts: u64, te: u64, qs: u64, qe: u64| {
+            assert_eq!(
+                primary[n],
+                (s.to_string(), ts, te, qs.to_string(), qe.to_string()),
+                "{level} {n}: {paf}"
+            );
+        };
+        want("end", "a", 7500, 9000, 0, 1500);
+        want("end_rc", "a", 7500, 9000, 200, 1700);
+        want("start", "b", 0, 1500, 200, 1700);
+        want("start_rc", "b", 0, 1500, 0, 1500);
+        for l in std::fs::read_to_string(&sam).unwrap().lines() {
+            if l.starts_with('@') {
+                continue;
+            }
+            let f: Vec<&str> = l.split('\t').collect();
+            let pos: u64 = f[3].parse().unwrap();
+            let (mut span, mut n) = (0u64, 0u64);
+            for c in f[5].bytes() {
+                if c.is_ascii_digit() {
+                    n = 10 * n + (c - b'0') as u64;
+                } else {
+                    if b"MDN=X".contains(&c) {
+                        span += n;
+                    }
+                    n = 0;
+                }
+            }
+            assert!(pos - 1 + span <= len(f[2]), "{level}: {l}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
