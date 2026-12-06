@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.1 (unreleased)
+## 0.4.1 (2026-12-06)
 
 - **Fix: `map-spliced` alignments stay on one reference sequence** (#49). A read that
   continued past the end of a reference sequence, or began before its start, could be reported
