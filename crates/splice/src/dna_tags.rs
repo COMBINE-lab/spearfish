@@ -414,25 +414,22 @@ fn parse_into(f: &[u8], out: &mut Vec<u8>) -> bool {
                         .map(|x| out.extend_from_slice(&x.to_le_bytes()))
                         .is_ok(),
                     _ => match p.parse::<i64>() {
-                        Ok(x) => {
-                            let fits = match t {
-                                b'c' => i8::try_from(x).map(|x| out.push(x as u8)).is_ok(),
-                                b'C' => u8::try_from(x).map(|x| out.push(x)).is_ok(),
-                                b's' => i16::try_from(x)
-                                    .map(|x| out.extend_from_slice(&x.to_le_bytes()))
-                                    .is_ok(),
-                                b'S' => u16::try_from(x)
-                                    .map(|x| out.extend_from_slice(&x.to_le_bytes()))
-                                    .is_ok(),
-                                b'i' => i32::try_from(x)
-                                    .map(|x| out.extend_from_slice(&x.to_le_bytes()))
-                                    .is_ok(),
-                                _ => u32::try_from(x)
-                                    .map(|x| out.extend_from_slice(&x.to_le_bytes()))
-                                    .is_ok(),
-                            };
-                            fits
-                        }
+                        Ok(x) => match t {
+                            b'c' => i8::try_from(x).map(|x| out.push(x as u8)).is_ok(),
+                            b'C' => u8::try_from(x).map(|x| out.push(x)).is_ok(),
+                            b's' => i16::try_from(x)
+                                .map(|x| out.extend_from_slice(&x.to_le_bytes()))
+                                .is_ok(),
+                            b'S' => u16::try_from(x)
+                                .map(|x| out.extend_from_slice(&x.to_le_bytes()))
+                                .is_ok(),
+                            b'i' => i32::try_from(x)
+                                .map(|x| out.extend_from_slice(&x.to_le_bytes()))
+                                .is_ok(),
+                            _ => u32::try_from(x)
+                                .map(|x| out.extend_from_slice(&x.to_le_bytes()))
+                                .is_ok(),
+                        },
                         Err(_) => false,
                     },
                 };

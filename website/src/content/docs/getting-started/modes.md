@@ -41,6 +41,12 @@ spearfish map-spliced genome.sfg reads.fastq.gz --preset ont-cdna -a annotation.
 
 Continue with the [genome quick start](/spearfish/guide/genome-quick-start/).
 
+## Genomic DNA reads
+
+The two modes above are for RNA. Long reads of genomic DNA (PacBio HiFi, ONT R10.4.1 or
+later) map to the same genome index with `spearfish map-dna`, in development: see
+[Mapping genomic DNA reads](/spearfish/guide/dna-mapping/).
+
 ## Side by side
 
 | | Transcriptome mode | Genome mode |

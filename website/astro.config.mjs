@@ -66,6 +66,10 @@ export default defineConfig({
           ],
         },
         {
+          label: 'Genomic DNA mapping',
+          items: [{ label: 'Mapping DNA reads', slug: 'guide/dna-mapping' }],
+        },
+        {
           label: 'Library and Python',
           items: [{ label: 'Using the library', slug: 'guide/library' }],
         },

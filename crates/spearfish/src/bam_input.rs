@@ -329,8 +329,10 @@ pub(crate) fn decode<'a>(r: &'a [u8], seq: &mut Vec<u8>, qual: &mut Vec<u8>) -> 
     }
     let name = &r[32..name_end - 1];
     let clipped = r[name_end..cigar_end]
-        .chunks_exact(4)
-        .any(|c| u32::from_le_bytes(c.try_into().unwrap()) & 15 == 5);
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|c| u32::from_le_bytes(*c) & 15 == 5);
     // (two letters a byte from a table: a step per byte where pushing them costs several)
     static PAIRS: [[u8; 2]; 256] = {
         let mut t = [[0u8; 2]; 256];

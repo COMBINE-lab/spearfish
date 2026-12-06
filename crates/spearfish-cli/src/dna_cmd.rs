@@ -132,6 +132,17 @@ struct Outputs {
     bam: Option<String>,
 }
 
+/// The optional parts of records asked for.
+#[derive(Serialize)]
+struct RecordsInfo {
+    md: bool,
+    cs: Option<&'static str>,
+    hard_clip: bool,
+    read_group: Option<String>,
+    /// `["*"]` for every tag.
+    copy_tags: Option<Vec<String>>,
+}
+
 #[derive(Serialize)]
 struct IndexInfo {
     path: String,
@@ -168,6 +179,7 @@ struct RunRecord<'a> {
     preset: &'static str,
     /// Every parameter used.
     parameters: &'a DnaOptions,
+    records: RecordsInfo,
     bam_deflate: &'static str,
     finished_unix: u64,
     stats: RunStats,
@@ -331,6 +343,16 @@ pub fn run(args: Args) -> Result<()> {
             },
             preset: preset.name(),
             parameters: &opts,
+            records: RecordsInfo {
+                md: args.md,
+                cs: args.cs.map(|c| match c {
+                    CsArg::Short => "short",
+                    CsArg::Long => "long",
+                }),
+                hard_clip: args.hard_clip,
+                read_group: args.rg.clone(),
+                copy_tags: args.copy_tags.clone(),
+            },
             bam_deflate: output::deflate_engine(),
             finished_unix: runinfo::unix_now(),
             stats: RunStats {
