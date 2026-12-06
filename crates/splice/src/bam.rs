@@ -507,3 +507,85 @@ pub fn record_dna(
     }
     finish(start, out);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dna::DnaHit;
+
+    /// Fields of a record made by [`record_dna`]: CIGAR operations, sequence length, and the
+    /// operations of the `CG` tag if there is one.
+    fn fields(rec: &[u8]) -> (Vec<u32>, usize, Option<Vec<u32>>) {
+        let u32_at = |i: usize| u32::from_le_bytes(rec[i..i + 4].try_into().unwrap());
+        assert_eq!(u32_at(0) as usize, rec.len() - 4);
+        let r = &rec[4..];
+        let l_name = r[8] as usize;
+        let n_cigar = u16::from_le_bytes([r[12], r[13]]) as usize;
+        let l_seq = u32::from_le_bytes(r[16..20].try_into().unwrap()) as usize;
+        let at = 32 + l_name;
+        let ops: Vec<u32> = (0..n_cigar)
+            .map(|i| u32::from_le_bytes(r[at + 4 * i..at + 4 * i + 4].try_into().unwrap()))
+            .collect();
+        let mut aux = &r[at + 4 * n_cigar + l_seq.div_ceil(2) + l_seq..];
+        let mut cg = None;
+        while !aux.is_empty() {
+            let n = crate::dna_tags::aux_len(aux).expect("whole tags");
+            if &aux[..3] == b"CGB" {
+                let k = u32::from_le_bytes(aux[4..8].try_into().unwrap()) as usize;
+                cg = Some(
+                    (0..k)
+                        .map(|i| u32::from_le_bytes(aux[8 + 4 * i..12 + 4 * i].try_into().unwrap()))
+                        .collect(),
+                );
+            }
+            aux = &aux[n..];
+        }
+        (ops, l_seq, cg)
+    }
+
+    /// A CIGAR of more than 65,535 operations goes to the `CG` tag, with soft or hard clips.
+    #[test]
+    fn long_cigars_go_to_the_cg_tag() {
+        let mut fa = b">g\n".to_vec();
+        fa.extend((0..100_000).map(|i| b"ACGT"[(i * 7 + i / 3) % 4]));
+        fa.push(b'\n');
+        let ix = GenomeIndex::build_from_reader(&fa[..], &crate::index::BuildOptions::default()).unwrap();
+        // 35,000 times a matched and an inserted base: 70,000 operations, 70,000 read bases over
+        // 35,000 reference bases; 10 clipped read bases before, 5 after.
+        let ops: Vec<u32> = (0..70_000).map(|i| 1 << 4 | (i % 2) as u32).collect();
+        let read = vec![b'A'; 70_015];
+        let mut h = DnaHit {
+            ts: 100,
+            te: 35_100,
+            qs: 10,
+            qe: 70_010,
+            ops,
+            ..Default::default()
+        };
+        let mut work = Vec::new();
+        for (hard, supplementary) in [(false, false), (true, true), (true, false)] {
+            h.supplementary = supplementary;
+            let hard = hard && supplementary;
+            let mut out = Vec::new();
+            record_dna(&ix, "r", &read, None, &h, b"", hard, b"", &mut work, &mut out);
+            let (ops, l_seq, cg) = fields(&out);
+            let seq = if hard { 70_000 } else { 70_015 };
+            assert_eq!(l_seq, seq);
+            assert_eq!(ops, vec![(seq as u32) << 4 | 4, 35_000 << 4 | 3]);
+            let cg = cg.expect("a CG tag");
+            let clip = if hard { 5 } else { 4 };
+            assert_eq!(cg.len(), 70_002);
+            assert_eq!((cg[0], cg[70_001]), (10 << 4 | clip, 5 << 4 | clip));
+            assert_eq!(&cg[1..70_001], &h.ops[..]);
+        }
+        // A short CIGAR stays in its place.
+        h.ops.truncate(1000);
+        h.qe = 10 + 1000;
+        h.te = 100 + 500;
+        let read = vec![b'A'; 1015];
+        let mut out = Vec::new();
+        record_dna(&ix, "r", &read, None, &h, b"", false, b"", &mut work, &mut out);
+        let (ops, _, cg) = fields(&out);
+        assert!(cg.is_none() && ops.len() == 1002);
+    }
+}
