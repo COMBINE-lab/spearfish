@@ -158,23 +158,31 @@ pub fn bgzf_block_len(head: &[u8]) -> Option<usize> {
     None
 }
 
-/// Append the uncompressed bytes of one whole BGZF block (`block`, as [`bgzf_block_len`]
-/// measures it) to `out`, checking its length and CRC-32. Fails for a block that is not valid.
-pub fn inflate_block(block: &[u8], out: &mut Vec<u8>) -> Result<(), &'static str> {
+/// The uncompressed length of a whole BGZF block (`block`, as [`bgzf_block_len`] measures
+/// it), from its footer.
+pub fn bgzf_block_size(block: &[u8]) -> usize {
+    u32::from_le_bytes(block[block.len() - 4..].try_into().unwrap()) as usize
+}
+
+/// Inflate one whole BGZF block (`block`, as [`bgzf_block_len`] measures it) into `out`, which
+/// must be [`bgzf_block_size`] long, checking its length and CRC-32. Fails for a block that is
+/// not valid.
+pub fn inflate_block(block: &[u8], out: &mut [u8]) -> Result<(), &'static str> {
     let n = block.len();
+    if n < 12 {
+        return Err("a BGZF block too short");
+    }
     let xlen = u16::from_le_bytes([block[10], block[11]]) as usize;
     if n < 12 + xlen + 8 {
         return Err("a BGZF block too short");
     }
     let data = &block[12 + xlen..n - 8];
     let crc = u32::from_le_bytes(block[n - 8..n - 4].try_into().unwrap());
-    let size = u32::from_le_bytes(block[n - 4..].try_into().unwrap()) as usize;
-    if size > 1 << 16 {
+    let size = bgzf_block_size(block);
+    if size > 1 << 16 || out.len() != size {
         return Err("a BGZF block of more than 64 KiB");
     }
-    let at = out.len();
-    out.resize(at + size, 0);
-    match inflate_raw(data, &mut out[at..]) {
+    match inflate_raw(data, out) {
         Some((m, c)) if m == size && c == crc => Ok(()),
         Some(_) => Err("a BGZF block whose length or checksum does not match"),
         None => Err("a BGZF block that does not decompress"),

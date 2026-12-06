@@ -9,6 +9,7 @@
 
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -54,7 +55,7 @@ pub(crate) fn sniff(path: Option<&Path>) -> Result<Sniffed> {
         if let Some(len) = splice::bam::bgzf_block_len(&head[..n]) {
             head.resize(len.max(n), 0);
             n += read_full(&mut *src, &mut head[n..])?;
-            let mut out = Vec::new();
+            let mut out = vec![0; splice::bam::bgzf_block_size(&head[..n]).min(1 << 16)];
             bam = n == len
                 && splice::bam::inflate_block(&head, &mut out).is_ok()
                 && out.starts_with(b"BAM\x01");
@@ -69,35 +70,93 @@ pub(crate) fn sniff(path: Option<&Path>) -> Result<Sniffed> {
     })
 }
 
-/// Whole BAM records, as stored after their length, one after the other.
+/// Whole BAM records (as stored after their length) in a stretch of inflated bytes.
 #[derive(Default)]
 pub(crate) struct Batch {
-    pub data: Vec<u8>,
-    pub ends: Vec<usize>,
+    buf: Arc<Vec<u8>>,
+    spans: Vec<(usize, usize)>,
 }
 
 impl Batch {
     pub fn records(&self) -> impl Iterator<Item = &[u8]> {
-        let mut at = 0;
-        self.ends.iter().map(move |&e| {
-            let r = &self.data[at..e];
-            at = e;
-            r
-        })
+        self.spans.iter().map(|&(a, b)| &self.buf[a..b])
     }
 }
 
-/// A BAM file being read: its header, then batches of records.
-pub(crate) struct BamInput {
-    src: std::io::BufReader<Box<dyn Read + Send>>,
-    /// Compressed blocks read and not yet inflated, and where each ends.
+/// Compressed BGZF blocks one after the other, and where each ends.
+#[derive(Default)]
+struct RawGroup {
     raw: Vec<u8>,
-    raw_ends: Vec<usize>,
-    /// Inflated bytes; those before `at` are used.
-    data: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+/// Read up to `n` whole BGZF blocks from `src` into `g` (cleared first).
+fn read_group(src: &mut dyn Read, n: usize, g: &mut RawGroup) -> Result<()> {
+    g.raw.clear();
+    g.ends.clear();
+    let truncated = "the BAM file ends inside a block (truncated?)";
+    while g.ends.len() < n {
+        let at = g.raw.len();
+        g.raw.resize(at + 12, 0);
+        let k = read_full(src, &mut g.raw[at..])?;
+        if k == 0 {
+            g.raw.truncate(at);
+            break;
+        }
+        ensure!(k == 12, truncated);
+        let xlen = u16::from_le_bytes([g.raw[at + 10], g.raw[at + 11]]) as usize;
+        g.raw.resize(at + 12 + xlen, 0);
+        ensure!(read_full(src, &mut g.raw[at + 12..])? == xlen, truncated);
+        let Some(len) = splice::bam::bgzf_block_len(&g.raw[at..]).filter(|&l| l >= 12 + xlen + 8) else {
+            bail!("not a BGZF block in the BAM file");
+        };
+        g.raw.resize(at + len, 0);
+        ensure!(
+            read_full(src, &mut g.raw[at + 12 + xlen..])? == len - 12 - xlen,
+            truncated
+        );
+        g.ends.push(at + len);
+    }
+    Ok(())
+}
+
+/// Inflate the blocks of `g` into one buffer.
+fn inflate_group(g: &RawGroup) -> Result<Vec<u8>> {
+    let mut s = 0;
+    let blocks: Vec<&[u8]> = g
+        .ends
+        .iter()
+        .map(|&e| {
+            let b = &g.raw[s..e];
+            s = e;
+            b
+        })
+        .collect();
+    let total = blocks.iter().map(|b| splice::bam::bgzf_block_size(b)).sum();
+    let mut out = vec![0u8; total];
+    let mut rest = &mut out[..];
+    for b in blocks {
+        let (here, r) = rest.split_at_mut(splice::bam::bgzf_block_size(b));
+        splice::bam::inflate_block(b, here).map_err(|e| anyhow::anyhow!("BAM input: {e}"))?;
+        rest = r;
+    }
+    Ok(out)
+}
+
+/// A BAM file being read: its header, then batches of records.
+///
+/// One thread reads groups of compressed blocks, a few threads inflate a group each at a time,
+/// and the caller cuts the inflated groups, in order, into batches of records. A batch points
+/// into its group's buffer, so that bytes are not copied after inflating; only a record that
+/// crosses from one group into the next is gathered into a buffer of its own.
+pub(crate) struct BamInput {
+    inflated: std::sync::mpsc::Receiver<(u64, Result<Vec<u8>>)>,
+    /// Groups inflated ahead of their turn, and the number of the next.
+    ahead: std::collections::BTreeMap<u64, Result<Vec<u8>>>,
+    next: u64,
+    /// The group being cut; bytes before `at` are used.
+    data: Arc<Vec<u8>>,
     at: usize,
-    /// Threads that inflate.
-    threads: usize,
     /// The SAM header text.
     pub text: Vec<u8>,
 }
@@ -105,159 +164,139 @@ pub(crate) struct BamInput {
 impl BamInput {
     /// Read the header of BAM `src`, with `threads` threads to inflate.
     pub fn open(src: Box<dyn Read + Send>, threads: usize) -> Result<Self> {
+        use std::sync::mpsc::sync_channel;
+        let threads = threads.max(1);
+        let (to_inflate, raw) = sync_channel::<(u64, Result<RawGroup>)>(threads);
+        let (to_cut, inflated) = sync_channel::<(u64, Result<Vec<u8>>)>(2 * threads);
+        // (each thread stops at the end of its input, or once nothing takes what it makes;
+        // an error goes on in its place in the order)
+        std::thread::spawn(move || {
+            let mut src = std::io::BufReader::with_capacity(1 << 22, src);
+            for n in 0.. {
+                let mut g = RawGroup::default();
+                let r = read_group(&mut src, GROUP, &mut g);
+                let end = r.is_err() || g.ends.is_empty();
+                if end && r.is_ok() {
+                    return;
+                }
+                if to_inflate.send((n, r.map(|_| g))).is_err() || end {
+                    return;
+                }
+            }
+        });
+        let raw = Arc::new(std::sync::Mutex::new(raw));
+        for _ in 0..threads {
+            let (raw, to_cut) = (raw.clone(), to_cut.clone());
+            std::thread::spawn(move || {
+                loop {
+                    let next = raw.lock().unwrap().recv();
+                    let Ok((n, g)) = next else { return };
+                    let out = g.and_then(|g| inflate_group(&g));
+                    if to_cut.send((n, out)).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
         let mut b = BamInput {
-            src: std::io::BufReader::with_capacity(1 << 22, src),
-            raw: Vec::new(),
-            raw_ends: Vec::new(),
-            data: Vec::new(),
+            inflated,
+            ahead: Default::default(),
+            next: 0,
+            data: Arc::new(Vec::new()),
             at: 0,
-            threads: threads.max(1),
             text: Vec::new(),
         };
-        b.need(8)?;
-        ensure!(&b.data[..4] == b"BAM\x01", "not a BAM file");
-        let l_text = b.u32_at(4) as usize;
-        b.at = 8;
-        b.need(l_text + 4)?;
-        let text = &b.data[b.at..b.at + l_text];
+        let mut h = Vec::new();
+        let truncated = "the BAM file ends inside its header (truncated?)";
+        ensure!(b.gather(8, &mut h)?, truncated);
+        ensure!(&h[..4] == b"BAM\x01", "not a BAM file");
+        let l_text = u32::from_le_bytes(h[4..8].try_into().unwrap()) as usize;
+        h.clear();
+        ensure!(b.gather(l_text + 4, &mut h)?, truncated);
         // (the text may end in NUL bytes)
-        let end = text.iter().position(|&c| c == 0).unwrap_or(text.len());
-        b.text = text[..end].to_vec();
-        b.at += l_text;
-        let n_ref = b.u32_at(b.at) as usize;
-        b.at += 4;
+        let end = h[..l_text].iter().position(|&c| c == 0).unwrap_or(l_text);
+        b.text = h[..end].to_vec();
+        let n_ref = u32::from_le_bytes(h[l_text..].try_into().unwrap());
         for _ in 0..n_ref {
-            b.need(4)?;
-            let l = b.u32_at(b.at) as usize;
-            b.need(4 + l + 4)?;
-            b.at += 4 + l + 4;
+            h.clear();
+            ensure!(b.gather(4, &mut h)?, truncated);
+            let l = u32::from_le_bytes(h[..4].try_into().unwrap()) as usize;
+            ensure!(b.gather(l + 4, &mut h)?, truncated);
         }
         Ok(b)
     }
 
-    fn u32_at(&self, i: usize) -> u32 {
-        u32::from_le_bytes(self.data[i..i + 4].try_into().unwrap())
-    }
-
-    /// Make sure `n` bytes from `at` on are inflated; fails at the end of the file.
-    fn need(&mut self, n: usize) -> Result<()> {
-        while self.data.len() - self.at < n {
-            if !self.fill()? {
-                bail!("the BAM file ends inside a record (truncated?)");
+    /// Move on to the next group; false at the end of the file.
+    fn advance(&mut self) -> Result<bool> {
+        while !self.ahead.contains_key(&self.next) {
+            match self.inflated.recv() {
+                Ok((n, g)) => {
+                    self.ahead.insert(n, g);
+                }
+                // (every group was handed over before the threads stopped)
+                Err(_) => return Ok(false),
             }
         }
-        Ok(())
+        let g = self.ahead.remove(&self.next).unwrap()?;
+        self.next += 1;
+        self.data = Arc::new(g);
+        self.at = 0;
+        Ok(true)
     }
 
-    /// Whether `n` bytes from `at` on are inflated or can be; false at a clean end.
-    fn more(&mut self, n: usize) -> Result<bool> {
-        while self.data.len() - self.at < n {
-            if !self.fill()? {
-                ensure!(
-                    self.data.len() == self.at,
-                    "the BAM file ends inside a record (truncated?)"
-                );
+    /// Append the next `n` bytes to `out`, across groups; false if the file ended before the
+    /// first of them, an error if it ended among them.
+    fn gather(&mut self, n: usize, out: &mut Vec<u8>) -> Result<bool> {
+        let mut left = n;
+        while left > 0 {
+            if self.at == self.data.len() && !self.advance()? {
+                ensure!(left == n, "the BAM file ends inside a record (truncated?)");
                 return Ok(false);
             }
+            let k = left.min(self.data.len() - self.at);
+            out.extend_from_slice(&self.data[self.at..self.at + k]);
+            self.at += k;
+            left -= k;
         }
         Ok(true)
     }
 
-    /// Read and inflate the next group of blocks; false if the file has none left.
-    fn fill(&mut self) -> Result<bool> {
-        // Keep what is not used yet.
-        self.data.drain(..self.at);
-        self.at = 0;
-        self.raw.clear();
-        self.raw_ends.clear();
-        while self.raw_ends.len() < GROUP * self.threads {
-            let at = self.raw.len();
-            self.raw.resize(at + 12, 0);
-            let n = read_full(&mut self.src, &mut self.raw[at..])?;
-            if n == 0 {
-                self.raw.truncate(at);
-                break;
-            }
-            ensure!(n == 12, "the BAM file ends inside a block (truncated?)");
-            let xlen = u16::from_le_bytes([self.raw[at + 10], self.raw[at + 11]]) as usize;
-            self.raw.resize(at + 12 + xlen, 0);
-            ensure!(
-                read_full(&mut self.src, &mut self.raw[at + 12..])? == xlen,
-                "the BAM file ends inside a block (truncated?)"
-            );
-            let Some(len) = splice::bam::bgzf_block_len(&self.raw[at..]).filter(|&l| l >= 12 + xlen + 8)
-            else {
-                bail!("not a BGZF block in the BAM file");
-            };
-            self.raw.resize(at + len, 0);
-            ensure!(
-                read_full(&mut self.src, &mut self.raw[at + 12 + xlen..])? == len - 12 - xlen,
-                "the BAM file ends inside a block (truncated?)"
-            );
-            self.raw_ends.push(at + len);
-        }
-        if self.raw_ends.is_empty() {
-            return Ok(false);
-        }
-        let blocks: Vec<&[u8]> = {
-            let mut s = 0;
-            self.raw_ends
-                .iter()
-                .map(|&e| {
-                    let b = &self.raw[s..e];
-                    s = e;
-                    b
-                })
-                .collect()
-        };
-        let inflate = |bs: &[&[u8]], out: &mut Vec<u8>| -> Result<()> {
-            for b in bs {
-                splice::bam::inflate_block(b, out).map_err(|e| anyhow::anyhow!("BAM input: {e}"))?;
-            }
-            Ok(())
-        };
-        if self.threads == 1 || blocks.len() <= GROUP {
-            inflate(&blocks, &mut self.data)?;
-        } else {
-            let parts: Vec<Result<Vec<u8>>> = std::thread::scope(|s| {
-                let hs: Vec<_> = blocks
-                    .chunks(blocks.len().div_ceil(self.threads))
-                    .map(|c| {
-                        s.spawn(move || {
-                            let mut out = Vec::with_capacity(c.len() << 16);
-                            inflate(c, &mut out).map(|_| out)
-                        })
-                    })
-                    .collect();
-                hs.into_iter()
-                    .map(|h| h.join().expect("an inflating thread"))
-                    .collect()
-            });
-            for p in parts {
-                self.data.extend_from_slice(&p?);
-            }
-        }
-        Ok(true)
-    }
-
-    /// Fill `batch` with up to `n` records; false if none are left.
+    /// Fill `batch` with up to `n` records; false if none are left. The records of a batch are
+    /// in one buffer, so a batch holds fewer where a group ends.
     pub fn next_batch(&mut self, n: usize, batch: &mut Batch) -> Result<bool> {
-        batch.data.clear();
-        batch.ends.clear();
-        while batch.ends.len() < n {
-            if !self.more(4)? {
+        batch.spans.clear();
+        while batch.spans.len() < n {
+            let left = self.data.len() - self.at;
+            let len = (left >= 4)
+                .then(|| u32::from_le_bytes(self.data[self.at..self.at + 4].try_into().unwrap()) as usize);
+            if let Some(len) = len.filter(|&l| left >= 4 + l) {
+                ensure!(len >= 32, "a BAM record too short");
+                if batch.spans.is_empty() {
+                    batch.buf = self.data.clone();
+                }
+                batch.spans.push((self.at + 4, self.at + 4 + len));
+                self.at += 4 + len;
+                continue;
+            }
+            if !batch.spans.is_empty() {
                 break;
             }
-            let len = self.u32_at(self.at) as usize;
+            // A record that crosses into the next group, alone in its batch.
+            let mut rec = Vec::new();
+            if !self.gather(4, &mut rec)? {
+                return Ok(false);
+            }
+            let len = u32::from_le_bytes(rec[..4].try_into().unwrap()) as usize;
             ensure!(len >= 32, "a BAM record too short");
-            self.need(4 + len)?;
-            batch
-                .data
-                .extend_from_slice(&self.data[self.at + 4..self.at + 4 + len]);
-            batch.ends.push(batch.data.len());
-            self.at += 4 + len;
+            ensure!(
+                self.gather(len, &mut rec)?,
+                "the BAM file ends inside a record (truncated?)"
+            );
+            batch.buf = Arc::new(rec);
+            batch.spans.push((4, 4 + len));
+            break;
         }
-        Ok(!batch.ends.is_empty())
+        Ok(!batch.spans.is_empty())
     }
 }
 
@@ -292,18 +331,27 @@ pub(crate) fn decode<'a>(r: &'a [u8], seq: &mut Vec<u8>, qual: &mut Vec<u8>) -> 
     let clipped = r[name_end..cigar_end]
         .chunks_exact(4)
         .any(|c| u32::from_le_bytes(c.try_into().unwrap()) & 15 == 5);
+    // (two letters a byte from a table: a step per byte where pushing them costs several)
+    static PAIRS: [[u8; 2]; 256] = {
+        let mut t = [[0u8; 2]; 256];
+        let mut i = 0;
+        while i < 256 {
+            t[i] = [LETTERS[i >> 4], LETTERS[i & 15]];
+            i += 1;
+        }
+        t
+    };
     seq.clear();
-    seq.reserve(l_seq + 1);
-    for &b in &r[cigar_end..seq_end] {
-        seq.push(LETTERS[(b >> 4) as usize]);
-        seq.push(LETTERS[(b & 15) as usize]);
+    seq.resize(2 * l_seq.div_ceil(2), 0);
+    for (o, &b) in seq.as_chunks_mut::<2>().0.iter_mut().zip(&r[cigar_end..seq_end]) {
+        *o = PAIRS[b as usize];
     }
     seq.truncate(l_seq);
     qual.clear();
     let q = &r[seq_end..qual_end];
     let has_qual = l_seq > 0 && q[0] != 0xff;
     if has_qual {
-        qual.extend(q.iter().map(|&c| c.saturating_add(33)));
+        qual.extend(q.iter().map(|&c| c.min(93) + 33));
     }
     if flag & 16 != 0 {
         seq.reverse();
@@ -393,15 +441,16 @@ mod tests {
 
     #[test]
     fn a_bam_file_in_blocks_reads_back() {
-        // Records spread over many blocks: a header, then 3,000 records of 300 bases.
+        // Records spread over many blocks and more than one group: a header, then 20,000
+        // records of 400 bases.
         let mut raw = b"BAM\x01".to_vec();
         let text = b"@HD\tVN:1.6\n@RG\tID:a\tSM:x\n";
         raw.extend_from_slice(&(text.len() as u32).to_le_bytes());
         raw.extend_from_slice(text);
         raw.extend_from_slice(&0u32.to_le_bytes());
         let mut names = Vec::new();
-        for i in 0..3000 {
-            let seq: Vec<u8> = (0..300).map(|k| b"ACGT"[(i * 7 + k * 3) % 4]).collect();
+        for i in 0..20_000 {
+            let seq: Vec<u8> = (0..400).map(|k| b"ACGT"[(i * 7 + k * 3) % 4]).collect();
             let r = record(&format!("read{i}"), 4, &seq, None, b"");
             raw.extend_from_slice(&(r.len() as u32).to_le_bytes());
             raw.extend_from_slice(&r);
@@ -410,6 +459,7 @@ mod tests {
         let mut z = Vec::new();
         splice::bam::bgzf(&raw, splice::bam::Level(1), &mut z);
         z.extend_from_slice(&splice::bam::EOF);
+        assert!(raw.len() > 2 * GROUP * 0xff00);
         for threads in [1, 3] {
             let mut b = BamInput::open(Box::new(std::io::Cursor::new(z.clone())), threads).unwrap();
             assert_eq!(read_group_lines(&b.text), vec![b"@RG\tID:a\tSM:x\n".to_vec()]);

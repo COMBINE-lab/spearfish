@@ -953,11 +953,12 @@ pub fn map_file_with(
     Ok(t)
 }
 
-/// Threads that inflate BAM input for `threads` mapping threads: inflating a base takes about
-/// a tenth of the time mapping it does, with room to spare.
+/// Threads that inflate BAM input for `threads` mapping threads: inflating a read takes about a
+/// tenth of the time mapping it does, and a quarter as many threads keep ahead with room to
+/// spare (they wait when the mapping threads fall behind).
 #[cfg(feature = "fasta")]
 fn inflaters(threads: usize) -> usize {
-    threads.div_ceil(6).clamp(1, 8)
+    threads.div_ceil(4).clamp(1, 8)
 }
 
 /// Map the reads of a BAM file on `threads` threads, each with a copy of `proc`: one more thread
@@ -971,7 +972,6 @@ fn map_bam(
 ) -> Result<()> {
     use crate::bam_input::{Batch, decode};
     let (to_workers, batches) = std::sync::mpsc::sync_channel::<Batch>(2 * threads);
-    let (to_reader, spent) = std::sync::mpsc::channel::<Batch>();
     // (the workers alone hold the receiving end, so that once they all stop, the reader does)
     let batches = Arc::new(Mutex::new(batches));
     // (records that are not the read's primary record are skipped; a record with hard clips
@@ -980,7 +980,7 @@ fn map_bam(
     std::thread::scope(|s| -> Result<()> {
         let reader = s.spawn(move || -> Result<()> {
             loop {
-                let mut b = spent.try_recv().unwrap_or_default();
+                let mut b = Batch::default();
                 if !input.next_batch(batch_size, &mut b)? {
                     return Ok(());
                 }
@@ -993,7 +993,7 @@ fn map_bam(
         let workers: Vec<_> = (0..threads)
             .map(|_| {
                 let mut p = proc.clone();
-                let (batches, to_reader, clipped) = (batches.clone(), to_reader.clone(), &clipped);
+                let (batches, clipped) = (batches.clone(), &clipped);
                 s.spawn(move || -> Result<()> {
                     let (mut seq, mut qual) = (Vec::new(), Vec::new());
                     loop {
@@ -1023,14 +1023,13 @@ fn map_bam(
                             p.read(d.name, &seq, d.has_qual.then_some(&qual[..]))?;
                         }
                         p.batch_done()?;
-                        let _ = to_reader.send(b);
                     }
                     p.thread_done();
                     Ok(())
                 })
             })
             .collect();
-        drop((to_reader, batches));
+        drop(batches);
         let mut res = Ok(());
         for w in workers {
             let r = w.join().expect("a mapping thread");
