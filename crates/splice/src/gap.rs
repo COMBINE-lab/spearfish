@@ -66,12 +66,10 @@ impl View {
         w = ((w >> 2) & 0x3333_3333_3333_3333) | ((w & 0x3333_3333_3333_3333) << 2);
         Some(w)
     }
+    /// Bases the view has before it reaches the end of the sequence it starts in (see
+    /// [`GenomeIndex::seq_room`]): an alignment never runs on into the next sequence.
     pub fn room(&self, ix: &GenomeIndex) -> u32 {
-        if self.rev {
-            self.origin
-        } else {
-            ix.total_len() - self.origin
-        }
+        ix.seq_room(self.origin, self.rev)
     }
     /// Cost of an intron starting at boundary `p` in the direction of travel.
     #[inline]
