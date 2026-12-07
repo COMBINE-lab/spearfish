@@ -170,6 +170,9 @@ pub struct DnaOptions {
     /// along its own line through the read bases that the records beside it hold, and stands
     /// in for them where it explains those bases as well (see `through`).
     pub through: bool,
+    /// The second try of a read as a noisy one also looks where the first try put it (see
+    /// `place`).
+    pub first_place: bool,
 }
 
 impl Default for DnaOptions {
@@ -217,6 +220,7 @@ impl Default for DnaOptions {
             keep_ties: true,
             regap: true,
             through: true,
+            first_place: true,
             twin_places: true,
             retry_by_cover: true,
             short_record: 500,
@@ -604,6 +608,9 @@ pub struct DnaScratch {
     /// The read bases that the first record of the last try held before its ends were
     /// clipped (0: no record).
     held: u32,
+    /// Where the first try put its best record, while the read is tried again as a noisy
+    /// one: the orientation and the diagonal bins of the record's two ends (see `place`).
+    first: Option<(u32, u32, u32)>,
 }
 
 impl DnaScratch {
@@ -2026,6 +2033,25 @@ impl DnaMapper {
         }
         sc.bins.retain(|b| b.n * 8 >= top);
         let strong = sc.bins.len();
+        // A read that is tried again as a noisy one is compared at its two strongest bins
+        // only. Where the first try put it is a place that try preferred to those, after
+        // looking at more: unless the second try looks there too, it can only confirm
+        // itself. A read of a repeat with a partial copy elsewhere shows why: the rare cores
+        // of the partial copy make its bin the strongest, the first try finds a full copy
+        // among the many bins of equal votes, in parts that it has no allowance left to put
+        // together, and the second try, with room for more edits, carries the partial copy
+        // through most of the read and never meets the full one. So the bin of the first
+        // try's best record is tried as well (the strongest bin along that record's line).
+        let wanted = sc
+            .first
+            .filter(|_| sc.again && opt.first_place)
+            .and_then(|(o, lo, hi)| {
+                sc.bins
+                    .iter()
+                    .filter(|b| b.place >> 24 == o && (lo..=hi + 1).contains(&((b.place & 0xff_ffff) + 1)))
+                    .max_by_key(|b| (b.n, std::cmp::Reverse(b.place)))
+                    .copied()
+            });
         // (only the first `MOST_BINS` are looked at, and what follows moves at most two of
         // them: the rest need not be sorted)
         let order = |b: &Bin| (std::cmp::Reverse(b.n), b.place);
@@ -2062,6 +2088,14 @@ impl DnaMapper {
                 }
             }
         }
+        // (the first try's place comes right after the bins that are tried anyway)
+        if let Some(b) = wanted
+            && !sc.bins.iter().take(most).any(|x| x.place == b.place)
+        {
+            sc.bins.retain(|x| x.place != b.place);
+            sc.bins.insert(most.min(sc.bins.len()), b);
+        }
+        let wanted = wanted.map(|b| b.place);
         // (bins past those looked at are untried as well; the strongest of them is the first)
         let mut untried = sc.bins.get(MOST_BINS).map_or(0, |b| b.n);
         let past = untried;
@@ -2115,7 +2149,7 @@ impl DnaMapper {
             // that voted. A long read from sequence the genome lacks has many bins of two or
             // three chance votes, and extending from each finds nothing; a short read has few
             // seeds, and each of its bins counts)
-            if tried.len() >= 2 && n * 20 < cast[o] {
+            if tried.len() >= 2 && n * 20 < cast[o] && wanted != Some(key) {
                 untried = untried.max(n);
                 skipped.push((key, n, lo, hi));
                 note(&this, "weak");
@@ -2146,6 +2180,7 @@ impl DnaMapper {
                 && !(poor && !sc.again && tried.len() < 2 * opt.dense_candidates)
                 && !twin
                 && !contest
+                && wanted != Some(key)
             {
                 untried = untried.max(n);
                 skipped.push((key, n, lo, hi));
@@ -2566,8 +2601,24 @@ impl DnaMapper {
         }
         self.tune(sc, 0.2);
         sc.again = true;
+        // (the diagonals of the first try's best record at its two ends, as the vote bins them)
+        sc.first = hits.first().map(|h| {
+            let (len, at) = (
+                read.len() as u64,
+                self.index.offsets()[h.rid as usize] as u64 + DIAG0,
+            );
+            let (qa, qb) = if h.reverse {
+                (len - h.qe as u64, len - h.qs as u64)
+            } else {
+                (h.qs as u64, h.qe as u64)
+            };
+            let (a, b) = (at + h.ts as u64 - qa, at + h.te as u64 - qb);
+            let bin = |d: u64| (d / BIN as u64) as u32;
+            (h.reverse as u32, bin(a.min(b)), bin(a.max(b)))
+        });
         let again = self.map_once(read, sc);
         sc.again = false;
+        sc.first = None;
         // (the read bases in any record)
         let cover = |hits: &[DnaHit]| {
             let mut spans: Vec<(u32, u32)> = hits.iter().map(|h| (h.qs, h.qe)).collect();

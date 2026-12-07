@@ -101,6 +101,7 @@ fn main() -> anyhow::Result<()> {
     }
     opt.retry_by_cover = std::env::var("DNA_NO_COVER").is_err();
     opt.through = std::env::var("DNA_NO_THROUGH").is_err();
+    opt.first_place = std::env::var("DNA_NO_FIRST").is_err();
     opt.twin_places = std::env::var("DNA_NO_TWIN").is_err();
     if let Some(v) = std::env::var("DNA_DIVERGENCE")
         .ok()
