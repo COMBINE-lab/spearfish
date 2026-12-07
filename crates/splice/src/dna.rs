@@ -173,13 +173,14 @@ pub struct DnaOptions {
     /// The second try of a read as a noisy one also looks where the first try put it (see
     /// `place`).
     pub first_place: bool,
-    /// The two hand-set terms of the mapping quality (see `quality_with`): excess divergence
-    /// in sequence with copies, and untried places with the votes of the chosen one.
+    /// Two hand-set terms of the mapping quality (see `quality_with`): excess divergence
+    /// in sequence with copies, and untried places with the votes of the chosen one. Both
+    /// off, the default: they also take reads whose place is well supported.
     pub copy_excess: bool,
     pub peers_doubt: bool,
     /// The lead over a rival is measured against the alignment's edits with a long gap as
-    /// one event (off, the default: with all of its bases). On keeps more reads that hold
-    /// a structural variant and lie in a repeat, and a few more wrong ones.
+    /// one event (on, the default; off: with all of its bases). On keeps more reads that
+    /// hold a structural variant and lie in a repeat, and a few more wrong ones.
     pub gap_events: bool,
 }
 
@@ -235,9 +236,9 @@ impl Default for DnaOptions {
             regap: true,
             through: true,
             first_place: true,
-            copy_excess: true,
-            peers_doubt: true,
-            gap_events: false,
+            copy_excess: false,
+            peers_doubt: false,
+            gap_events: true,
             twin_places: true,
             retry_by_cover: true,
             short_record: 500,
@@ -4011,7 +4012,7 @@ fn quality_with(
     written
 }
 
-/// [`quality_with`] with both of its hand-set terms, as by default.
+/// [`quality_with`] with both of its hand-set terms and a long gap counted by its bases.
 #[cfg(test)]
 fn quality(h: &DnaHit, qlen: u32, sample: f32) -> u8 {
     quality_with(h, qlen, sample, (true, true, false))
