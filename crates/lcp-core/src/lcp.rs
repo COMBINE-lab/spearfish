@@ -33,10 +33,35 @@ fn fmix64(mut x: u64) -> u64 {
 /// last base lowest) appended to `bits` as one item.
 #[inline(always)]
 fn level1(c: &[u8], seed: u64, bits: &mut BitArena) -> u64 {
+    level1_in(c, 0, c.len(), seed, bits)
+}
+
+/// Eight 2-bit codes, a byte each with the first in the highest byte, as 16 bits with the
+/// first code highest.
+#[inline(always)]
+fn pack8(w: u64) -> u64 {
+    let w = w & 0x0303_0303_0303_0303;
+    let w = (w | (w >> 6)) & 0x000f_000f_000f_000f;
+    let w = (w | (w >> 12)) & 0x0000_00ff_0000_00ff;
+    (w | (w >> 24)) & 0xffff
+}
+
+/// [`level1`] of `codes[lo..hi]`. A core is a few bases long, so its codes are packed eight
+/// at a time from one word of the sequence where the sequence has that many bytes left
+/// (those past the core are read and dropped): a loop over a few bases ends at a different
+/// count for every core, which a processor cannot foresee.
+#[inline(always)]
+fn level1_in(codes: &[u8], lo: usize, hi: usize, seed: u64, bits: &mut BitArena) -> u64 {
+    let c = &codes[lo..hi];
     if c.len() < 32 {
         let mut x = 0u64;
-        for &b in c {
-            x = (x << 2) | b as u64;
+        if c.len() <= 8 && lo + 8 <= codes.len() {
+            let w = u64::from_be_bytes(codes[lo..lo + 8].try_into().unwrap());
+            x = pack8(w) >> (16 - 2 * c.len());
+        } else {
+            for &b in c {
+                x = (x << 2) | b as u64;
+            }
         }
         bits.push_item(x, 2 * c.len() as u32);
         // A leading 1 marks the length: injective, and fmix64 is a bijection.
@@ -371,12 +396,12 @@ impl LcpParser {
             cur.0.extend(
                 sc.spans
                     .iter()
-                    .map(|&(lo, hi)| level1(&codes[lo..hi], seed1, bits)),
+                    .map(|&(lo, hi)| level1_in(codes, lo, hi, seed1, bits)),
             );
         } else {
             let mut none = BitArena::default();
             cur.0.extend(sc.spans.iter().map(|&(lo, hi)| {
-                let l = level1(&codes[lo..hi], seed1, &mut none);
+                let l = level1_in(codes, lo, hi, seed1, &mut none);
                 none.clear();
                 l
             }));
@@ -972,6 +997,42 @@ fn spans_core<T: Sym, M: Masks>(s: &[T], add: usize, spans: &mut Vec<(usize, usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_level1_core_packed_by_the_word_is_the_one_packed_by_the_base() {
+        // (codes 4 beside the cores: what lies past a core in the word is dropped)
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let codes: Vec<u8> = (0..64)
+            .map(|k| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                if k % 11 == 10 { 4 } else { (x >> 40) as u8 & 3 }
+            })
+            .collect();
+        for lo in 0..codes.len() {
+            for hi in lo + 1..=codes.len().min(lo + 40) {
+                if codes[lo..hi].contains(&4) {
+                    continue;
+                }
+                let (mut a, mut b) = (BitArena::default(), BitArena::default());
+                let mut slow = 0u64;
+                for &c in &codes[lo..hi] {
+                    slow = (slow << 2) | c as u64;
+                }
+                let got = level1_in(&codes, lo, hi, 7, &mut a);
+                let own = level1(&codes[lo..hi], 7, &mut b);
+                assert_eq!(got, own, "{lo}..{hi}");
+                if hi - lo < 32 {
+                    assert_eq!(got, fmix64((slow | (1u64 << (2 * (hi - lo)))) ^ 7), "{lo}..{hi}");
+                }
+                // (the bit strings too: each against the same second item)
+                a.push_item(0x1b, 6);
+                b.push_item(0x1b, 6);
+                assert_eq!(a.dct(1), b.dct(1), "{lo}..{hi}");
+            }
+        }
+    }
 
     fn spans(s: &[u8]) -> Vec<(usize, usize)> {
         let codes: Vec<u8> = s.iter().map(|&b| crate::encode::CODE[b as usize]).collect();
