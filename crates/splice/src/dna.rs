@@ -160,6 +160,10 @@ pub struct DnaOptions {
     /// A part of the read with a record of its own is no rival of the read's other parts
     /// (see `finish`).
     pub own_parts: bool,
+    /// Of the places tried for other parts of the read, each is weighed on its own: one that
+    /// became a record is no rival, and the best of those that did not is (off: one place
+    /// that did not become a record keeps every other part as a rival).
+    pub part_rivals: bool,
     /// A record joined from pieces that were placed apart keeps a tie that one of them had
     /// (see `join`).
     pub keep_ties: bool,
@@ -233,6 +237,7 @@ impl Default for DnaOptions {
             divergence: 0.0,
             clip_ends: true,
             own_parts: true,
+            part_rivals: true,
             keep_ties: true,
             regap: true,
             through: true,
@@ -540,9 +545,22 @@ struct Piece {
     /// A piece joined into this one had a rival within an edit of it (`rival`, `rival_over`).
     tied: [bool; 2],
     /// The places tried that hold another part of the read and that `rival` or `second_far`
-    /// count and `rival_over` and `second_over` do not: orientation and span on the genome
-    /// (see `finish`).
-    apart: Vec<(usize, u32, u32)>,
+    /// count and `rival_over` and `second_over` do not (see `finish`).
+    apart: Vec<Apart>,
+}
+
+/// A place tried that holds another part of the read than the piece chosen: its orientation,
+/// its span on the genome and where it starts on the read, what it counts as a rival
+/// of the piece (as [`Piece::rival`]; 0: nothing beyond `rival_over`) and its votes as another
+/// place (0: none beyond `second_over`).
+#[derive(Clone, Copy)]
+struct Apart {
+    o: usize,
+    ts: u32,
+    te: u32,
+    qa: u32,
+    rival: i32,
+    votes: u32,
 }
 
 /// A seed match to extend from past a stop: (distance class, occurrences), then (read
@@ -2389,9 +2407,26 @@ impl DnaMapper {
         } else {
             None
         };
-        let apart_places: Vec<(usize, u32, u32)> = others()
+        // (a piece that holds another part of the read further along the same line, within
+        // the longest gap: the other side of a long gap, or of a stretch that both skip)
+        let max_gap = opt.max_gap;
+        let follows = move |p: &Piece, b: &Piece| {
+            let (x, y) = if p.qa < b.qa { (p, b) } else { (b, p) };
+            let apart = x.qb.min(y.qb).saturating_sub(y.qa) * 2 <= (x.qb - x.qa).min(y.qb - y.qa);
+            p.o == b.o && apart && y.ts >= x.te && y.ts - x.te <= max_gap
+        };
+        let entry = |p: &Piece, rival: i32, votes: u32| Apart {
+            o: p.o,
+            ts: p.ts,
+            te: p.te,
+            qa: p.qa,
+            rival,
+            votes,
+        };
+        // (the score of each for now; as it stands beside the piece once that is known)
+        let apart_places: Vec<Apart> = others()
             .filter(|p| apart(p) && p.score + p.more > rival_over)
-            .map(|p| (p.o, p.ts, p.te))
+            .map(|p| entry(p, p.score + p.more, 0))
             .collect();
         let tries = tried.len() as u32;
         let mut best = tried.swap_remove(bi);
@@ -2416,9 +2451,7 @@ impl DnaMapper {
             if p.ts < best.te && best.ts < p.te {
                 return true;
             }
-            let (x, y) = if p.qa < best.qa { (p, &best) } else { (&best, p) };
-            let apart = x.qb.min(y.qb).saturating_sub(y.qa) * 2 <= (x.qb - x.qa).min(y.qb - y.qa);
-            apart && y.ts >= x.te && y.ts - x.te <= opt.max_gap
+            follows(p, &best)
         };
         let beside = |key: u32| {
             let d = (key & 0xff_ffff) as i64 * BIN;
@@ -2477,12 +2510,21 @@ impl DnaMapper {
             .max()
             .unwrap_or(0)
             .max(untried_far);
-        let more: Vec<(usize, u32, u32)> = tried
+        let more: Vec<Apart> = tried
             .iter()
             .filter(|p| !same_place(p) && apart(p) && p.votes > second_over)
-            .map(|p| (p.o, p.ts, p.te))
+            .map(|p| entry(p, 0, p.votes))
             .collect();
-        best.apart.extend(more);
+        for m in more {
+            match best
+                .apart
+                .iter_mut()
+                .find(|e| (e.o, e.ts, e.te, e.qa) == (m.o, m.ts, m.te, m.qa))
+            {
+                Some(e) => e.votes = m.votes,
+                None => best.apart.push(m),
+            }
+        }
         // (the bins elsewhere that were passed over with at least four fifths of this one's
         // votes. Of the bins past those looked at, a place has two as a rule, since a seed
         // counts for its bin and the one before)
@@ -2521,14 +2563,18 @@ impl DnaMapper {
             .filter(|p| (p.score + p.more) * 20 >= whole * 19)
             .count() as u32;
         // (the rival's score as it stands beside this piece alone)
-        let beside = |rival: i32| {
+        let alone = best.score;
+        let beside = move |rival: i32| {
             if rival > 0 && rival * 4 >= whole {
-                (best.score - (whole - rival)).max(1)
+                (alone - (whole - rival)).max(1)
             } else {
                 0
             }
         };
         (best.rival, best.rival_over) = (beside(rival), beside(rival_over));
+        for e in best.apart.iter_mut() {
+            e.rival = beside(e.rival);
+        }
         (best.placed, best.credit) = (best.score, best.more);
         best.untried = untried;
         // The votes of a place found after the sample of cores was unsure are counted on the
@@ -2546,6 +2592,9 @@ impl DnaMapper {
                 best.untried_over = scale(best.untried_over);
                 best.untried_far = scale(best.untried_far);
                 best.cast = scale(best.cast);
+                for e in best.apart.iter_mut() {
+                    e.votes = scale(e.votes);
+                }
             }
         }
         // (a floor on what is reported: a hundred aligned bases, or most of a stretch shorter
@@ -3168,16 +3217,22 @@ impl DnaMapper {
                 ext.more = 0;
                 if off > 0 {
                     let came = (ext.score - ext.placed).max(0);
-                    let lead = [ext.rival, ext.rival_over].map(|rival| {
-                        if rival > 0 && off <= from.score {
-                            standing(ext.placed, rival, ext.credit, came).min(ext.score - off)
+                    let (whole, placed, credit, strong) = (ext.score, ext.placed, ext.credit, from.score);
+                    let after = move |rival: i32| {
+                        let lead = if rival > 0 && off <= strong {
+                            standing(placed, rival, credit, came).min(whole - off)
                         } else {
-                            ext.score - off
-                        }
-                    });
+                            whole - off
+                        };
+                        (whole - lead).max(1)
+                    };
+                    (ext.rival, ext.rival_over) = (after(ext.rival), after(ext.rival_over));
+                    // (a place for another part that counted for nothing still counts for
+                    // nothing: the record replaced is in `rival_over` now)
+                    for e in ext.apart.iter_mut().filter(|e| e.rival > 0) {
+                        e.rival = after(e.rival);
+                    }
                     (ext.placed, ext.credit) = (ext.score, 0);
-                    (ext.rival, ext.rival_over) =
-                        ((ext.score - lead[0]).max(1), (ext.score - lead[1]).max(1));
                 }
                 out[i] = ext;
                 // (the records replaced go, and `i` stays with the new one)
@@ -3678,9 +3733,15 @@ impl DnaMapper {
         // these lie. Once that part is a record of the read, it is known for what it is. A
         // place for another part of the read that did not become a record stays a rival:
         // there the read may lie at that place whole, and only a part of it was tried.
-        // (for each record, the records that are such parts of it; none: the rivals stand)
-        let mut parts: Vec<Vec<usize>> = vec![Vec::new(); out.len()];
-        if self.opt.own_parts && out.len() > 1 {
+        //
+        // Each such place is weighed on its own. A read of three parts, two of them
+        // recorded and the third tried somewhere it did not hold, has the second part as
+        // no rival of the first and the third as one: the rival of a record is then the
+        // best place for the same bases or for a part that is not on record.
+        // (for each record and each of its places for another part: the record that the
+        // place became)
+        let mut parts: Vec<Vec<Option<usize>>> = vec![Vec::new(); out.len()];
+        if self.opt.own_parts {
             let places: Vec<(usize, u32, u32)> = out.iter().map(|p| (p.o, p.ts, p.te)).collect();
             for (i, p) in out.iter().enumerate() {
                 // (a part on this record's own stretch of the genome, on its strand, is
@@ -3691,17 +3752,19 @@ impl DnaMapper {
                 let again = |o: usize, a: u32, b: u32| {
                     o == mo && b.min(mb).saturating_sub(a.max(ma)) * 2 >= (b - a).min(mb - ma)
                 };
-                let own = |&(o, ts, te): &(usize, u32, u32)| {
+                let own = |e: &Apart| {
                     places.iter().position(|&(po, pa, pb)| {
-                        po == o && pb.min(te).saturating_sub(pa.max(ts)) * 2 >= te - ts && !again(po, pa, pb)
+                        po == e.o
+                            && pb.min(e.te).saturating_sub(pa.max(e.ts)) * 2 >= e.te - e.ts
+                            && !again(po, pa, pb)
                     })
                 };
-                let found: Vec<Option<usize>> = p.apart.iter().map(own).collect();
-                if !found.is_empty() && found.iter().all(|j| j.is_some_and(|j| j != i)) {
-                    parts[i] = found.into_iter().flatten().collect();
-                }
+                parts[i] = p.apart.iter().map(own).collect();
             }
         }
+        // (what each of those places counts as a rival of the finished record, and its votes)
+        let mut standing_parts: Vec<Vec<(i32, u32)>> = vec![Vec::new(); out.len()];
+        let tied: Vec<bool> = out.iter().map(|p| self.opt.keep_ties && p.tied[0]).collect();
         // (for each record, the scores of the other records that lie along its line: the same
         // strand of the same sequence, before or after it on read and genome alike, within
         // the longest gap)
@@ -3810,6 +3873,18 @@ impl DnaMapper {
             if p.rival_over > 0 {
                 p.rival_over = (score - lead_over).max(1);
             }
+            standing_parts[hits.len()] = p
+                .apart
+                .iter()
+                .map(|e| {
+                    let rival = if e.rival > 0 {
+                        (score - standing(p.placed, e.rival, p.credit, came)).max(1)
+                    } else {
+                        0
+                    };
+                    (rival, e.votes)
+                })
+                .collect();
             let (rid, ts) = ix.locate(p.ts);
             let (qs, qe) = if p.o == 0 {
                 (p.qa, p.qb)
@@ -3856,9 +3931,26 @@ impl DnaMapper {
         // to it, and there each part diverges: such parts say nothing for one another)
         let fits = |h: &DnaHit| excess_of(gap_compressed(&h.ops), h.error) - divergence as f64 <= OWN_EXCESS;
         for i in 0..hits.len() {
-            if !parts[i].is_empty() && fits(&hits[i]) && parts[i].iter().all(|&j| fits(&hits[j])) {
+            if parts[i].is_empty() || !fits(&hits[i]) {
+                continue;
+            }
+            let on_record: Vec<bool> = parts[i]
+                .iter()
+                .map(|&part| part.is_some_and(|j| fits(&hits[j])))
+                .collect();
+            if on_record.iter().all(|&x| x) {
                 let h = &mut hits[i];
                 (h.rival, h.second) = (h.rival_over, h.second_over);
+            } else if self.opt.part_rivals && on_record.iter().any(|&x| x) && !tied[i] {
+                // (a tie that a joined piece brought along is with a place not known here)
+                let (mut rival, mut second) = (hits[i].rival_over, hits[i].second_over);
+                for (k, &(r, v)) in standing_parts[i].iter().enumerate() {
+                    if !on_record[k] {
+                        (rival, second) = (rival.max(r), second.max(v));
+                    }
+                }
+                let h = &mut hits[i];
+                (h.rival, h.second) = (rival.min(h.rival), second.min(h.second));
             }
         }
         hits.sort_by_key(|h| std::cmp::Reverse(h.score));
@@ -4942,6 +5034,57 @@ mod tests {
         plain.opt.own_parts = false;
         let hits = plain.map(&fold, &mut sc);
         assert!(hits[0].rival > 0 && hits[0].mapq < 60);
+    }
+
+    /// A piece of `len` matched bases at read position `q` and genome position `t`.
+    fn matched(q: u32, t: u32, len: u32) -> Piece {
+        Piece {
+            qa: q,
+            qb: q + len,
+            ts: t,
+            te: t + len,
+            ops: vec![len << 4 | M],
+            score: len as i32,
+            placed: len as i32,
+            votes: 12,
+            min_occ: 1,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_place_for_another_part_that_is_not_on_record_is_the_rival() {
+        let g = random(300_000, 14);
+        let mut m = mapper(&g);
+        let mut sc = DnaScratch::default();
+        // 3 kb at one place and 2 kb at another: when the first part was placed, the second
+        // was tried at its own place and, less well, at a third
+        let mut read = g[50_000..53_000].to_vec();
+        read.extend_from_slice(&g[200_000..202_000]);
+        let other = |ts: u32, te: u32, rival: i32, votes: u32| Apart {
+            o: 0,
+            ts,
+            te,
+            qa: 3000,
+            rival,
+            votes,
+        };
+        let pieces = || {
+            let mut first = matched(0, 50_000, 3000);
+            (first.rival, first.second_far) = (1500, 5);
+            first.apart = vec![other(200_000, 202_000, 1500, 5), other(120_000, 121_000, 900, 3)];
+            vec![first, matched(3000, 200_000, 2000)]
+        };
+        let mut records = |m: &DnaMapper| {
+            assert!(m.prepare(&read, &mut sc));
+            (sc.edit_cost, sc.error) = (4, 0.002);
+            let hits = m.finish(&mut sc, read.len() as u32, &mut pieces());
+            (hits[0].rival, hits[0].second)
+        };
+        // the part on record is no rival, the place that is not on record is
+        assert_eq!(records(&m), (900, 3));
+        m.opt.part_rivals = false;
+        assert_eq!(records(&m), (1500, 5));
     }
 
     #[test]
