@@ -2924,6 +2924,8 @@ impl DnaMapper {
         // (a run of this many matches ends a stretch; a stretch is looked at this far)
         const CLEAN: u32 = 64;
         const REACH: u32 = 4096;
+        // (the most cells of a table: a stretch that needs more stays as it is)
+        const CELLS: usize = 1 << 20;
         let long = |c: u32| matches!(c & 15, I | D) && c >> 4 >= LONG;
         if !p.ops.iter().any(|&c| long(c)) {
             return;
@@ -2944,9 +2946,8 @@ impl DnaMapper {
         };
         // (edits per base that are no read errors: four times what the read claims, and at
         // least one base in twenty-five)
-        let dense = |edits: u32, bases: u32| {
-            edits >= 12 && edits as f64 >= bases as f64 * (4.0 * sc.error as f64).max(0.04)
-        };
+        let rate = (4.0 * sc.error as f64).max(0.04);
+        let dense = |edits: u32, bases: u32| edits >= 12 && edits as f64 >= bases as f64 * rate;
         let mut x = 0;
         // (read and genome position of operation `x`)
         let (mut q, mut t) = (p.qa, p.ts);
@@ -2986,8 +2987,36 @@ impl DnaMapper {
             let gap = c >> 4;
             // (a stretch that read and genome both skip is no gap to move)
             let skip = p.ops[lo..hi].windows(2).any(|w| long(w[0]) && long(w[1]));
+            // A dense stretch beside the gap is aligned off its diagonal only if it fits the
+            // diagonal of the gap's other side: its hundred bases next to the gap are laid
+            // on that diagonal as they are, and most must match. (A stretch that is dense
+            // for another reason, such as a noisy part of the read or sequence that the
+            // genome has otherwise, fits neither, and is left alone at little cost.)
+            const LOOK: u32 = 96;
+            let (ins, del) = if c & 15 == I { (gap, 0) } else { (0, gap) };
+            let fits = |sc: &mut DnaScratch, left: bool| {
+                let k = LOOK.min(if left {
+                    lq.min(lt)
+                } else {
+                    (hq - ins).min(ht - del)
+                });
+                // (read and genome position of the stretch on the other diagonal)
+                let (rq, gt) = if left {
+                    (q - k, (t + del).checked_sub(ins + k))
+                } else {
+                    (q + ins, Some(t + ins))
+                };
+                let Some(gt) = gt else { return false };
+                if k < 32 || gt as u64 + k as u64 > ix.total_len() as u64 {
+                    return false;
+                }
+                ix.bases(gt, gt + k, &mut sc.gbuf);
+                let a = &sc.codes[p.o][rq as usize..(rq + k) as usize];
+                let same = a.iter().zip(&sc.gbuf).filter(|(x, y)| x == y).count() as u32;
+                same * 5 >= k * 3
+            };
             let beside =
-                !skip && (dense(le, lq) || dense(he, hq.saturating_sub(if c & 15 == I { gap } else { 0 })));
+                !skip && ((dense(le, lq) && fits(sc, true)) || (dense(he, hq - ins) && fits(sc, false)));
             // (how far the path leaves the diagonal of the stretch's start: the band)
             let (mut off, mut wide) = (0i64, 0i64);
             for &d in &p.ops[lo..hi] {
@@ -3001,7 +3030,7 @@ impl DnaMapper {
             let (m, n) = ((lq + hq) as usize, (lt + ht) as usize);
             let w = wide as usize + 64;
             let mut done = false;
-            if beside && m > 0 && n > 0 && m.max(n) * w <= 8 << 20 {
+            if beside && m > 0 && n > 0 && m.max(n) * w <= CELLS {
                 let (qa, ta) = (q - lq, t - lt);
                 ix.bases(ta, ta + n as u32, &mut sc.gbuf);
                 let a = &sc.codes[p.o][qa as usize..qa as usize + m];
