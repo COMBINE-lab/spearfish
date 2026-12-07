@@ -3219,11 +3219,23 @@ fn quality(h: &DnaHit, qlen: u32, sample: f32) -> u8 {
     let has = (rival > 0) as u8 as f64;
     let lead = (score - rival_score) / h.edit_cost.max(1) as f64;
     let aligned = (h.qe - h.qs).max(1) as f64;
-    // (a record beside the primary one is a part of the read by its nature)
+    // (a record beside the primary one is a part of the read by its nature. A record with
+    // more of its read bases in long insertions than beside them is two short stretches
+    // around a part of the read that is not at this place: it holds the stretches only, as
+    // if the rest were left out at an end. A read of an array of copies of which the genome
+    // has one aligns so, one copy's start and a far copy's end with the array between)
     let share = if h.supplementary {
         1.0
     } else {
-        (aligned / qlen.max(1) as f64).min(1.0)
+        let inserted: u32 = h
+            .ops
+            .iter()
+            .filter(|c| *c & 15 == I && *c >> 4 >= 50)
+            .map(|c| c >> 4)
+            .sum();
+        let around = aligned - inserted as f64;
+        let held = if inserted as f64 > around { around } else { aligned };
+        (held / qlen.max(1) as f64).min(1.0)
     };
     let votes = h.votes as f64;
     let over_second = (votes - second as f64).max(0.0);
@@ -4148,6 +4160,29 @@ mod tests {
         plain.opt.own_parts = false;
         let hits = plain.map(&fold, &mut sc);
         assert!(hits[0].rival > 0 && hits[0].mapq < 60);
+    }
+
+    #[test]
+    fn a_record_that_is_mostly_an_insertion_holds_little_of_the_read() {
+        let ops = |v: &[(u32, u32)]| v.iter().map(|&(l, op)| l << 4 | op).collect::<Vec<u32>>();
+        let hit = |ops: Vec<u32>| DnaHit {
+            te: spans(&ops).1,
+            qe: spans(&ops).0,
+            edits: edits_of(&ops),
+            score: 600,
+            ops,
+            votes: 12,
+            min_occ: 1,
+            error: 0.001,
+            edit_cost: 4,
+            ..Default::default()
+        };
+        // two stretches of 300 bases around 6 kb that are not there, the same stretches
+        // alone in a read as long, and a record with an insertion shorter than the rest
+        let around = quality(&hit(ops(&[(300, M), (6000, I), (300, M)])), 6600, 0.0);
+        let alone = quality(&hit(ops(&[(600, M)])), 6600, 0.0);
+        let inside = quality(&hit(ops(&[(3600, M), (2700, I), (300, M)])), 6600, 0.0);
+        assert!(around <= alone && around < inside, "{around} {alone} {inside}");
     }
 
     /// A record of `len` read bases with a mismatch every `every` bases and a rival `lead`
