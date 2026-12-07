@@ -294,6 +294,11 @@ pub struct DnaHit {
     /// beyond those). The mapping quality of a divergent sample calls a place a toss when
     /// this lead is one base or less.
     pub edit_lead: Option<i32>,
+    /// Places elsewhere that were not tried although their bins had at least four fifths of
+    /// the votes of this one, and the places that were tried for the stretch (this one
+    /// among them).
+    pub peers: u32,
+    pub tries: u32,
     /// The share of the read's bases expected to be wrong: what its qualities say, or
     /// [`DnaOptions::typical_error`] when they say nothing.
     pub error: f32,
@@ -503,6 +508,9 @@ struct Piece {
     untried_over: u32,
     /// See [`DnaHit::edit_lead`].
     edit_lead: Option<i32>,
+    /// See [`DnaHit::peers`] and [`DnaHit::tries`].
+    peers: u32,
+    tries: u32,
     /// What the same line is worth past a stretch that read and genome both skip (kept apart
     /// from the piece; see `walk`).
     more: i32,
@@ -1571,6 +1579,8 @@ impl DnaMapper {
             second_over: 0,
             untried_over: 0,
             edit_lead: None,
+            peers: 0,
+            tries: 0,
             more: 0,
             placed: 0,
             credit: 0,
@@ -2057,9 +2067,10 @@ impl DnaMapper {
         let order = |b: &Bin| (std::cmp::Reverse(b.n), b.place);
         if strong > 2 * MOST_BINS {
             sc.bins.select_nth_unstable_by_key(MOST_BINS + 8, order);
-            sc.bins.truncate(MOST_BINS + 8);
+            sc.bins[..MOST_BINS + 8].sort_unstable_by_key(order);
+        } else {
+            sc.bins.sort_unstable_by_key(order);
         }
-        sc.bins.sort_unstable_by_key(order);
         // A sample of the cores is trusted only when one place holds a good share of the seeds
         // that voted (see `sure` in `map_once`). When no bin does, every core will vote anyway,
         // and extensions from this vote would spend the read's allowance on places that the
@@ -2363,7 +2374,9 @@ impl DnaMapper {
             .filter(|p| apart(p) && p.score + p.more > rival_over)
             .map(|p| (p.o, p.ts, p.te))
             .collect();
+        let tries = tried.len() as u32;
         let mut best = tried.swap_remove(bi);
+        best.tries = tries;
         best.apart = apart_places;
         best.edit_lead = edit_lead;
         best.votes = best.votes.max(twin_votes);
@@ -2451,6 +2464,20 @@ impl DnaMapper {
             .map(|p| (p.o, p.ts, p.te))
             .collect();
         best.apart.extend(more);
+        // (the bins elsewhere that were passed over with at least four fifths of this one's
+        // votes. Of the bins past those looked at, a place has two as a rule, since a seed
+        // counts for its bin and the one before)
+        let peer = |n: u32| n * 5 >= best.votes * 4;
+        best.peers = skipped
+            .iter()
+            .filter(|&&(key, n, ..)| peer(n) && !beside(key))
+            .count() as u32
+            + sc.bins
+                .iter()
+                .skip(MOST_BINS)
+                .filter(|b| peer(b.n) && !beside(b.place))
+                .count()
+                .div_ceil(2) as u32;
         (best.untried_far, best.second_far) = (untried_far, second_far);
         (best.second_over, best.untried_over) = (second_over, untried_over);
         // What the vote alone says about other places: the strongest other bin, tried or
@@ -2907,6 +2934,8 @@ impl DnaMapper {
             } else {
                 y.edit_lead
             },
+            peers: if x.score >= y.score { x.peers } else { y.peers },
+            tries: if x.score >= y.score { x.tries } else { y.tries },
             more: x.more + y.more,
             placed: if x.score >= y.score { x.placed } else { y.placed },
             credit: if x.score >= y.score { x.credit } else { y.credit },
@@ -3741,6 +3770,8 @@ impl DnaMapper {
                 second_over: p.second_over,
                 untried_over: p.untried_over,
                 edit_lead: p.edit_lead,
+                peers: p.peers,
+                tries: p.tries,
                 error: sc.error,
                 edit_cost: sc.edit_cost,
             });
@@ -4022,8 +4053,8 @@ fn cigar_text(h: &DnaHit, qlen: u32, eqx_clip: (u8, u8), out: &mut Vec<u8>) {
 /// votes of the strongest untried place, `nr` close rivals, `sb` votes of the strongest other
 /// place, `u1` seeds that occur once, `mo` fewest occurrences of a seed, `ro`, `so` and `uo` as
 /// `rv`, `sb` and `nu` of places for the same read bases, `de` divergence with each gap counted once,
-/// `er` the error the read claims, `el` the lead in unmatched bases where there is one) and
-/// `cg:Z` (without clips).
+/// `er` the error the read claims, `el` the lead in unmatched bases where there is one, `np`
+/// untried places with about this one's votes, `nt` places tried) and `cg:Z` (without clips).
 pub fn paf_line(ix: &GenomeIndex, name: &str, qlen: u32, h: &DnaHit, out: &mut Vec<u8>) {
     use std::io::Write as _;
     let (qspan, tspan) = spans(&h.ops);
@@ -4068,6 +4099,7 @@ pub fn paf_line(ix: &GenomeIndex, name: &str, qlen: u32, h: &DnaHit, out: &mut V
     if let Some(lead) = h.edit_lead {
         let _ = write!(out, "\tel:i:{lead}");
     }
+    let _ = write!(out, "\tnp:i:{}\tnt:i:{}", h.peers, h.tries);
     out.extend_from_slice(b"\tcg:Z:");
     for (l, op) in merged(&h.ops) {
         cigar_op(l, b"MID"[op as usize], out);
