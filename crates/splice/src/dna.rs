@@ -173,6 +173,10 @@ pub struct DnaOptions {
     /// The second try of a read as a noisy one also looks where the first try put it (see
     /// `place`).
     pub first_place: bool,
+    /// The two hand-set terms of the mapping quality (see `quality_with`): excess divergence
+    /// in sequence with copies, and untried places with the votes of the chosen one.
+    pub copy_excess: bool,
+    pub peers_doubt: bool,
 }
 
 impl Default for DnaOptions {
@@ -221,6 +225,8 @@ impl Default for DnaOptions {
             regap: true,
             through: true,
             first_place: true,
+            copy_excess: true,
+            peers_doubt: true,
             twin_places: true,
             retry_by_cover: true,
             short_record: 500,
@@ -2541,7 +2547,7 @@ impl DnaMapper {
     /// [`DnaScratch::set_pending`]. `qlen`: the read's length.
     pub fn requalify(&self, hits: &mut Vec<DnaHit>, qlen: u32, sample: f32) {
         for h in hits.iter_mut() {
-            h.mapq = quality(h, qlen, sample);
+            h.mapq = quality_with(h, qlen, sample, self.opt.copy_excess, self.opt.peers_doubt);
         }
         prune(hits, self.opt.short_record, self.opt.max_gap);
     }
@@ -3794,7 +3800,7 @@ impl DnaMapper {
         hits.sort_by_key(|h| std::cmp::Reverse(h.score));
         hits[0].supplementary = false;
         for h in hits.iter_mut() {
-            h.mapq = quality(h, len, divergence);
+            h.mapq = quality_with(h, len, divergence, self.opt.copy_excess, self.opt.peers_doubt);
         }
         hits
     }
@@ -3853,7 +3859,7 @@ impl DnaMapper {
 /// few of the reads kept were wrong, or placed apart from a confident place of those
 /// mappers. Estimates under the second pair, where about one read in twenty is wrong, are
 /// written under 5, since variant callers take reads from 5 up.
-fn quality(h: &DnaHit, qlen: u32, sample: f32) -> u8 {
+fn quality_with(h: &DnaHit, qlen: u32, sample: f32, copy_excess: bool, peers_doubt: bool) -> u8 {
     const W: [f64; 12] = [
         -0.5039, -4.2138, 2.6049, -2.8589, 1.3322, -0.7746, -0.633, 3.1363, 1.8483, 1.164, 0.76, -2.5834,
     ];
@@ -3961,8 +3967,8 @@ fn quality(h: &DnaHit, qlen: u32, sample: f32) -> u8 {
         + W[9] * (excess - 0.01).clamp(0.0, 0.03) / 0.03
         + W[10] * (excess - 0.04).clamp(0.0, 0.16) / 0.16
         + W[11] * share
-        + COPY_EXCESS * (family as u8 as f64) * ((excess - beyond) / beyond).clamp(0.0, 1.0)
-        + PEERS * (many_peers as u8 as f64);
+        + COPY_EXCESS * ((family && copy_excess) as u8 as f64) * ((excess - beyond) / beyond).clamp(0.0, 1.0)
+        + PEERS * ((many_peers && peers_doubt) as u8 as f64);
     let wrong = 1.0 / (1.0 + (-x).exp());
     let q = (-10.0 * wrong.max(1e-7).log10()).max(0.0);
     let k = SCALE.partition_point(|s| s.0 <= q);
@@ -3975,6 +3981,12 @@ fn quality(h: &DnaHit, qlen: u32, sample: f32) -> u8 {
         return written.min(3);
     }
     written
+}
+
+/// [`quality_with`] with both of its hand-set terms, as by default.
+#[cfg(test)]
+fn quality(h: &DnaHit, qlen: u32, sample: f32) -> u8 {
+    quality_with(h, qlen, sample, true, true)
 }
 
 /// The divergence of an alignment beyond what the read's own errors explain: beyond twice
