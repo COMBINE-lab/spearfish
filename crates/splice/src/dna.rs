@@ -166,13 +166,10 @@ pub struct DnaOptions {
     /// Long gaps beside a stretch thick with edits are aligned again with the stretch (see
     /// `regap`).
     pub regap: bool,
-    /// An experiment, off: past a stop, a seed match with a short piece whose far side is
-    /// worth less than the gap to it is passed over like one that extends nowhere; matches
-    /// that extend for a few dozen bases count half against `anchor_retries`; and after a
-    /// match that led nowhere the rarest core is tried before the nearest (see `walk` and
-    /// `reanchor`). It carries some reads across a long insertion in a repeat that now
-    /// split there, and loses some inversions near the end of a read.
-    pub far_anchors: bool,
+    /// A read that fell into several records is looked at once more: each record is tried on
+    /// along its own line through the read bases that the records beside it hold, and stands
+    /// in for them where it explains those bases as well (see `through`).
+    pub through: bool,
 }
 
 impl Default for DnaOptions {
@@ -219,7 +216,7 @@ impl Default for DnaOptions {
             own_parts: true,
             keep_ties: true,
             regap: true,
-            far_anchors: false,
+            through: true,
             twin_places: true,
             retry_by_cover: true,
             short_record: 500,
@@ -954,6 +951,43 @@ fn score_of(ops: &[u32], cost: i32) -> i32 {
     paired as i32 - cost * edits as i32
 }
 
+/// What piece `p` makes of read bases `r` (as sequenced, in a read of `len` bases): the score
+/// of that part of its alignment, as [`score_of`] counts, and its differences from the
+/// genome with each gap counted once.
+fn within(p: &Piece, len: u32, r: (u32, u32), cost: i32) -> (i32, u32) {
+    let (a, b) = if p.o == 0 { r } else { (len - r.1, len - r.0) };
+    let mut q = p.qa;
+    let (mut paired, mut edits, mut events) = (0u32, 0u32, 0u32);
+    for &c in &p.ops {
+        let (l, op) = (c >> 4, c & 15);
+        match op {
+            M | X => {
+                let n = (q + l).min(b).saturating_sub(q.max(a));
+                paired += n;
+                if op == X {
+                    edits += n;
+                    events += n;
+                }
+                q += l;
+            }
+            I => {
+                if (q + l).min(b) > q.max(a) {
+                    edits += place_gap(l);
+                    events += 1;
+                }
+                q += l;
+            }
+            _ => {
+                if q > a && q < b {
+                    edits += place_gap(l);
+                    events += 1;
+                }
+            }
+        }
+    }
+    (paired as i32 - cost * edits as i32, events)
+}
+
 /// The lead of a piece over a rival of score `rival`, once the read's records are made.
 /// When the two were compared the piece stood at `placed` and `credit` besides, for what its
 /// line was thought to be worth past a stretch it skips; `came` is how much of that came
@@ -970,6 +1004,12 @@ fn standing(placed: i32, rival: i32, credit: i32, came: i32) -> i32 {
 fn place_gap(l: u32) -> u32 {
     if l <= 50 { l } else { 50 + 10 * (l / 50).ilog2() }
 }
+
+/// Seed matches past a stop that the longer search of `through` passes over, counted in
+/// halves: a match that extends for a few dozen bases is half, any other that adds nothing
+/// is one. Sequence that the genome lacks has several chance matches near the line, and the
+/// search of the first extension gives up on them.
+const FAR_TRIES: u32 = 12;
 
 /// What a base and a gap of `l` bases cost where an end of an alignment is weighed, beside a
 /// match that pays 2: a mismatch 4, and a gap the smaller of two affine costs (a short gap
@@ -1547,7 +1587,6 @@ impl DnaMapper {
         diag: i64,
         right: bool,
         stop: Option<u32>,
-        rare: bool,
     ) -> Option<(u32, u32, u32)> {
         let ix = &*self.index;
         let opt = &self.opt;
@@ -1619,13 +1658,8 @@ impl DnaMapper {
                     .min_by_key(|&&p| (p as i64 - want).abs())
                 {
                     let far = ((p as i64 - want).unsigned_abs() / 64 + 1).ilog2();
-                    // (`rare`: the rarest first, and among those the nearest. After matches
-                    // near the diagonal led nowhere, the line may go on past a long gap,
-                    // and a core with few places is less often a chance match than one
-                    // that happens to lie near)
-                    let key = if rare { (n.ilog2(), far) } else { (far, n) };
-                    if best.is_none_or(|b| key < b.0) {
-                        best = Some((key, (q, p, len)));
+                    if best.is_none_or(|b| (far, n) < b.0) {
+                        best = Some(((far, n), (q, p, len)));
                     }
                 }
             }
@@ -1652,10 +1686,36 @@ impl DnaMapper {
         floor: i32,
         nested: bool,
     ) -> Piece {
-        let mut p = self.walk1(sc, o, (ia, ib), q0, p0, len, floor);
+        let p = self.walk1(sc, o, (ia, ib), q0, p0, len, floor);
         if (ib - ia) as i32 - sc.edit_cost * p.edits as i32 <= floor {
             return p;
         }
+        self.reach(sc, o, (ia, ib), p, floor, nested, (true, true), false)
+    }
+
+    /// The part of [`Self::walk`] past the stops of piece `p`: to the right and to the left
+    /// (`sides`), a seed match beyond the stop is extended from and joined to the piece.
+    ///
+    /// `far` is the longer search of [`Self::through`], for a piece whose read has other
+    /// records beside it. It asks one thing, whether the line of the piece goes on by one
+    /// gap, and so it passes over more: [`FAR_TRIES`] matches that lead nowhere, and a far
+    /// side that lies past a stretch that read and genome both skip, which is no gap and
+    /// earns no credit here. If nothing goes on by one gap, the first such far side of 256
+    /// bases or more is taken after all, joined to the piece with the stretch between as
+    /// an insertion beside a deletion: what stands between is then for `through` to weigh
+    /// against the records that hold those bases now.
+    #[allow(clippy::too_many_arguments)]
+    fn reach(
+        &self,
+        sc: &mut DnaScratch,
+        o: usize,
+        (ia, ib): (u32, u32),
+        mut p: Piece,
+        floor: i32,
+        nested: bool,
+        sides: (bool, bool),
+        far: bool,
+    ) -> Piece {
         // A seed match past a stop is not always the continuation. Where the read has more or
         // fewer copies of a tandem repeat than the genome, the nearest match is often one of the
         // read's copies against a copy of the genome that the piece already holds: the
@@ -1668,9 +1728,21 @@ impl DnaMapper {
         // (what the place can still become, were every base outside the piece to match: a
         // place that cannot reach the floor is not worth looking further for)
         let hopeless = |p: &Piece| (p.score + p.more).saturating_add((p.qa - ia + ib - p.qb) as i32) < floor;
-        for _ in 0..16 {
+        // (matches that led nowhere are counted in halves: see `FAR_TRIES`)
+        let most = if far { FAR_TRIES } else { 2 * retries };
+        // (`spare`: the piece joined to the first far side past a stretch that both skip,
+        // while nothing has gone on by one gap since; taken once when the search ends)
+        let mut spare: Option<Piece> = None;
+        let mut spared = false;
+        let mut turns = if sides.0 { 16 } else { 0 };
+        while turns > 0 || spare.is_some() {
+            if turns == 0 {
+                (p, from, fails, turns, spared) = (spare.take().unwrap(), 0, 0, 16, true);
+            }
+            turns -= 1;
             if p.qb + 64 >= ib || hopeless(&p) {
-                break;
+                turns = 0;
+                continue;
             }
             let Some((q1, p1, l1)) = self.reanchor(
                 sc,
@@ -1680,9 +1752,9 @@ impl DnaMapper {
                 p.te as i64 - p.qb as i64,
                 true,
                 side.then_some(p.te),
-                self.opt.far_anchors && fails > 0,
             ) else {
-                break;
+                turns = 0;
+                continue;
             };
             let ry = (p.qb.saturating_sub(256).max(p.qa + 1).min(q1), ib);
             let y = self.walk1(sc, o, ry, q1, p1, l1, i32::MIN);
@@ -1702,8 +1774,8 @@ impl DnaMapper {
             let open = joined
                 .as_ref()
                 .is_none_or(|j| skips(&j.ops) > skips(&p.ops) + skips(&y.ops));
-            let mut nowhere = false;
-            if !thin && y.qa >= p.qb + 100 && y.ts >= p.te + 100 && open {
+            let skip = !thin && y.qa >= p.qb + 100 && y.ts >= p.te + 100 && open;
+            if skip && !far {
                 let pen = sc.edit_cost * (gap_cost(y.qa - p.qb) + gap_cost(y.ts - p.te)) as i32;
                 let beyond = if nested {
                     y.score
@@ -1711,31 +1783,38 @@ impl DnaMapper {
                     let c = self.walk(sc, o, (y.qa, ib), q1, p1, l1, i32::MIN, true);
                     c.score + c.more
                 };
-                // (a far side worth less than the gap to it is a copy of a repeat between,
-                // not where the line goes on: like a thin piece, it is passed over)
-                nowhere = self.opt.far_anchors && retries > 0 && beyond <= pen && y.qb - y.qa < 256;
-                if !nowhere {
-                    p.more += (beyond - pen).max(0);
-                    break;
-                }
+                p.more += (beyond - pen).max(0);
+                break;
+            }
+            if skip && !spared && spare.is_none() && y.qb - y.qa >= 256 {
+                spare = joined.clone();
             }
             match joined {
-                Some(j) if !nowhere && j.qb > p.qb => p = j,
+                Some(j) if !skip && j.qb > p.qb => {
+                    p = j;
+                    spare = None;
+                }
                 _ => {
-                    // (a match that extends for a few dozen bases is chance, and sequence that
-                    // the genome lacks has several: they count half)
-                    fails += if thin && self.opt.far_anchors { 1 } else { 2 };
-                    if fails > 2 * retries {
-                        break;
-                    }
+                    fails += if far && thin { 1 } else { 2 };
                     from = from.max(y.qb).max(q1 + l1);
+                    if fails > most {
+                        turns = 0;
+                    }
                 }
             }
         }
         let (mut from, mut fails) = (p.qa, 0u32);
-        for _ in 0..16 {
+        let mut spare: Option<Piece> = None;
+        let mut spared = false;
+        let mut turns = if sides.1 { 16 } else { 0 };
+        while turns > 0 || spare.is_some() {
+            if turns == 0 {
+                (p, from, fails, turns, spared) = (spare.take().unwrap(), u32::MAX, 0, 16, true);
+            }
+            turns -= 1;
             if p.qa < ia + 64 || hopeless(&p) {
-                break;
+                turns = 0;
+                continue;
             }
             let Some((q1, p1, l1)) = self.reanchor(
                 sc,
@@ -1745,9 +1824,9 @@ impl DnaMapper {
                 p.ts as i64 - p.qa as i64,
                 false,
                 side.then_some(p.ts),
-                self.opt.far_anchors && fails > 0,
             ) else {
-                break;
+                turns = 0;
+                continue;
             };
             let rx = (ia, (p.qa + 256).min(p.qb - 1).max(q1 + l1));
             let x = self.walk1(sc, o, rx, q1, p1, l1, i32::MIN);
@@ -1769,8 +1848,8 @@ impl DnaMapper {
             let open = joined
                 .as_ref()
                 .is_none_or(|j| skips(&j.ops) > skips(&p.ops) + skips(&x.ops));
-            let mut nowhere = false;
-            if !thin && p.qa >= x.qb + 100 && p.ts >= x.te + 100 && open {
+            let skip = !thin && p.qa >= x.qb + 100 && p.ts >= x.te + 100 && open;
+            if skip && !far {
                 let pen = sc.edit_cost * (gap_cost(p.qa - x.qb) + gap_cost(p.ts - x.te)) as i32;
                 let beyond = if nested {
                     x.score
@@ -1778,20 +1857,23 @@ impl DnaMapper {
                     let c = self.walk(sc, o, (ia, x.qb), q1, p1, l1, i32::MIN, true);
                     c.score + c.more
                 };
-                nowhere = self.opt.far_anchors && retries > 0 && beyond <= pen && x.qb - x.qa < 256;
-                if !nowhere {
-                    p.more += (beyond - pen).max(0);
-                    break;
-                }
+                p.more += (beyond - pen).max(0);
+                break;
+            }
+            if skip && !spared && spare.is_none() && x.qb - x.qa >= 256 {
+                spare = joined.clone();
             }
             match joined {
-                Some(j) if !nowhere && j.qa < p.qa => p = j,
+                Some(j) if !skip && j.qa < p.qa => {
+                    p = j;
+                    spare = None;
+                }
                 _ => {
-                    fails += if thin && self.opt.far_anchors { 1 } else { 2 };
-                    if fails > 2 * retries {
-                        break;
-                    }
+                    fails += if far && thin { 1 } else { 2 };
                     from = from.min(x.qa).min(q1);
+                    if fails > most {
+                        turns = 0;
+                    }
                 }
             }
         }
@@ -2796,6 +2878,178 @@ impl DnaMapper {
         })
     }
 
+    /// A second look at a read that fell into several records `out` (in the order of the
+    /// read): each is tried on along its own line through the read bases that the records
+    /// beside it hold, and stands in for them where it explains those bases as well.
+    ///
+    /// An extension stops where the read stops matching and looks a few times for a seed
+    /// match past the stop. Where the read has a long insertion in a repeat, or sequence
+    /// that the genome lacks with chance matches in it, that search gives up although the
+    /// line goes on. The rest of the read is then placed again, and a copy elsewhere that
+    /// happens to hold more of the read in one stretch than either side of the stop does
+    /// takes the read: it is reported split between two places, the larger part on the
+    /// copy. Once the records are made the question can be put again, with a longer search
+    /// (`far` in [`Self::reach`]), because now there is something to compare the answer
+    /// with: what the other records make of the same read bases.
+    ///
+    /// The record as extended replaces the records it runs into when three things hold. It
+    /// holds each of them whole (but for an end shorter than a stretch that is placed on
+    /// its own), and none is on the other strand within its own span on the genome: that
+    /// is an inversion in place, and stays. By score, it makes of the bases it gained at
+    /// least what those records made of them, less the cost of the longest gap for each
+    /// record replaced: a break in a read is no likelier than a long gap in a record. (So
+    /// two records along one line, with a stretch between them that read and genome both
+    /// skip, become one when what was placed of that stretch is worth less than the breaks
+    /// around it.) And
+    /// it differs from the genome there in no more places than they do, with a gap counted
+    /// once and each of those records once more for its break: this is what keeps a line
+    /// that crosses to a later stretch by one long insertion from taking the place of a
+    /// record that fits the bases between.
+    ///
+    /// What the mapping quality is made from comes from the strongest record that went
+    /// into the new one along its line. A record replaced that lay elsewhere is a rival:
+    /// it was a place for a part of the same bases. Where it was the stronger, the
+    /// comparison of the first placement is made again with the line now whole, and the
+    /// lead is the lead over it; where the piece was the stronger, its lead stands, up to
+    /// the lead over the record replaced.
+    fn through(&self, sc: &mut DnaScratch, len: u32, out: &mut Vec<Piece>) {
+        if out.len() < 2 {
+            return;
+        }
+        let ix = &*self.index;
+        let seq = |p: &Piece| {
+            if p.o == 0 {
+                (p.qa, p.qb)
+            } else {
+                (len - p.qb, len - p.qa)
+            }
+        };
+        let charge = sc.edit_cost * place_gap(self.opt.max_gap) as i32;
+        // (a read of many parts is tried a few times and no more)
+        let (mut i, mut tries) = (0, 0);
+        while i < out.len() && tries < 8 {
+            let mut taken = false;
+            // (toward the record after this one in the read, then toward the one before)
+            for fwd in [true, false] {
+                let (a, b) = seq(&out[i]);
+                let beside = if fwd { i + 1 < out.len() } else { i > 0 };
+                if !beside || (if fwd { len - b } else { a }) < self.opt.min_rest {
+                    continue;
+                }
+                tries += 1;
+                let right = fwd == (out[i].o == 0);
+                let mut ext = self.reach(
+                    sc,
+                    out[i].o,
+                    (0, len),
+                    out[i].clone(),
+                    i32::MIN,
+                    true,
+                    (right, !right),
+                    true,
+                );
+                let p = &out[i];
+                let (ea, eb) = seq(&ext);
+                // (the read bases gained, and what they are worth along this line)
+                let r = if fwd { (b, eb) } else { (ea, a) };
+                let gain = ext.score - p.score;
+                if self.opt.trace {
+                    eprintln!(
+                        "  through: record {i} o={} [{a},{b}) to [{ea},{eb}) gain={gain}",
+                        p.o
+                    );
+                }
+                if r.1 <= r.0 || gain <= 0 {
+                    continue;
+                }
+                let events = within(&ext, len, r, sc.edit_cost).1;
+                // What the other records make of those bases, how many they are, and their
+                // differences; the strongest of them on this line, and elsewhere.
+                let (mut now, mut records, mut differences) = (0i32, 0i32, 0u32);
+                let (mut on, mut off) = (i, 0i32);
+                let mut whole = true;
+                for (j, z) in out.iter().enumerate() {
+                    let (za, zb) = seq(z);
+                    let held = zb.min(r.1).saturating_sub(za.max(r.0));
+                    if j == i || held == 0 {
+                        continue;
+                    }
+                    let spans = z.ts < ext.te && ext.ts < z.te && ix.locate(z.ts).0 == ix.locate(ext.ts).0;
+                    if zb - za - held >= self.opt.min_rest || (z.o != ext.o && spans) {
+                        whole = false;
+                    }
+                    let (score, events) = within(z, len, r, sc.edit_cost);
+                    now += score;
+                    differences += events + 1;
+                    records += 1;
+                    if z.o != ext.o || !spans {
+                        off = off.max(z.score);
+                    } else if z.score > out[on].score {
+                        on = j;
+                    }
+                }
+                if self.opt.trace {
+                    eprintln!(
+                        "    now={now} records={records} whole={whole} events={events} differences={differences}"
+                    );
+                }
+                if !whole || gain < now - charge * records || (records > 0 && events > differences) {
+                    continue;
+                }
+                let from = &out[on];
+                ext.votes = from.votes;
+                ext.rival = from.rival;
+                ext.cast = from.cast;
+                ext.untried = from.untried;
+                ext.close = from.close;
+                ext.second = from.second;
+                ext.unique = from.unique;
+                ext.min_occ = from.min_occ;
+                ext.second_far = from.second_far;
+                ext.untried_far = from.untried_far;
+                ext.rival_over = from.rival_over;
+                ext.second_over = from.second_over;
+                ext.untried_over = from.untried_over;
+                ext.edit_lead = from.edit_lead;
+                ext.placed = from.placed;
+                ext.credit = from.credit;
+                ext.tied = from.tied;
+                ext.apart = from.apart.clone();
+                ext.more = 0;
+                if off > 0 {
+                    let came = (ext.score - ext.placed).max(0);
+                    let lead = [ext.rival, ext.rival_over].map(|rival| {
+                        if rival > 0 && off <= from.score {
+                            standing(ext.placed, rival, ext.credit, came).min(ext.score - off)
+                        } else {
+                            ext.score - off
+                        }
+                    });
+                    (ext.placed, ext.credit) = (ext.score, 0);
+                    (ext.rival, ext.rival_over) =
+                        ((ext.score - lead[0]).max(1), (ext.score - lead[1]).max(1));
+                }
+                out[i] = ext;
+                // (the records replaced go, and `i` stays with the new one)
+                let (at, mut j) = (i, 0);
+                out.retain(|z| {
+                    let (za, zb) = seq(z);
+                    let keep = j == at || zb.min(r.1).saturating_sub(za.max(r.0)) == 0;
+                    if !keep && j < at {
+                        i -= 1;
+                    }
+                    j += 1;
+                    keep
+                });
+                taken = true;
+                break;
+            }
+            if !taken {
+                i += 1;
+            }
+        }
+    }
+
     /// Gaps of one event that stand apart in a repeat, written as one. A gap may be moved right
     /// while the base after it is its first base; when it can be moved all the way to the next
     /// gap of its kind, the two are the same event (an insertion of three repeat units and a
@@ -3262,6 +3516,9 @@ impl DnaMapper {
                 Some(j) => *out.last_mut().unwrap() = j,
                 None => out.push(p),
             }
+        }
+        if self.opt.through {
+            self.through(sc, len, &mut out);
         }
         // A part of the read that has a record of its own is no rival of the other parts. The
         // first placement looks at the whole read, and for a read that covers one place and
@@ -4713,6 +4970,83 @@ mod tests {
         let mut one = vec![hit(0, 1000, 200, 0, false)];
         prune(&mut one, 500, 20_000);
         assert_eq!(one.len(), 1);
+    }
+
+    /// A genome with a stretch and, far away on the other strand, a poorer copy of most of
+    /// it that has an insertion the stretch lacks; and a read of the stretch with that
+    /// insertion.
+    fn copy_with_insertion() -> (Vec<u8>, Vec<u8>) {
+        let mut g = random(200_000, 5);
+        let mut read = g[30_000..34_000].to_vec();
+        // (the insertion: short runs of the sequence just past it on either side, a little
+        // off the line. Each is a seed match beyond the stop, from whichever side the
+        // extension comes, that extends for a few dozen bases and leads nowhere)
+        for (k, shift) in [100, 160, 60, 130, 90, 110, 70, 150, 80].into_iter().enumerate() {
+            let after = 34_000 + 180 * k + shift;
+            read.extend_from_slice(&g[after..after + 90]);
+            let before = 32_300 + 180 * k + 90 - shift;
+            read.extend_from_slice(&g[before..before + 90]);
+        }
+        read.extend_from_slice(&g[34_000..39_000]);
+        let mut copy = read[3000..].to_vec();
+        for i in (5..copy.len()).step_by(16) {
+            copy[i] = if copy[i] == b'A' { b'C' } else { b'A' };
+        }
+        let copy = revcomp(&copy);
+        g.splice(120_000..120_000 + copy.len(), copy);
+        (g, read)
+    }
+
+    #[test]
+    fn a_read_split_onto_a_copy_is_tried_through_on_its_own_line() {
+        let (g, read) = copy_with_insertion();
+        let mut m = mapper(&g);
+        let mut sc = DnaScratch::default();
+        let hits = m.map(&read, &mut sc);
+        for h in &hits {
+            check(h, &read, &g);
+        }
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        let h = &hits[0];
+        assert!(!h.reverse && h.qs == 0 && h.qe == read.len() as u32, "{h:?}");
+        assert!(h.ts == 30_000 && h.te == 39_000, "{h:?}");
+        assert!(
+            h.ops.iter().any(|c| c & 15 == I && (c >> 4).abs_diff(1620) <= 8),
+            "{h:?}"
+        );
+        // (the copy was a place for most of those bases, and is the rival)
+        assert!(h.rival > 0 && h.rival < h.score, "{h:?}");
+        // Without the second look the copy holds most of the read, and the read is split.
+        m.opt.through = false;
+        let hits = m.map(&read, &mut sc);
+        assert!(hits.len() > 1 && hits[0].reverse, "{hits:?}");
+    }
+
+    #[test]
+    fn a_poor_stretch_between_two_parts_of_one_line_is_no_break() {
+        let g = random(200_000, 11);
+        let m = mapper(&g);
+        let mut sc = DnaScratch::default();
+        // 4 kb, then 300 bases that fit another place less well where the genome has 300 others,
+        // then 4 kb more along the line
+        let mut between = g[150_000..150_300].to_vec();
+        for i in (3..between.len()).step_by(40) {
+            between[i] = if between[i] == b'A' { b'C' } else { b'A' };
+        }
+        let read = [&g[30_000..34_000], &between, &g[34_300..38_300]].concat();
+        let hits = m.map(&read, &mut sc);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        let h = &hits[0];
+        check(h, &read, &g);
+        assert!(
+            h.qs == 0 && h.qe == 8300 && h.ts == 30_000 && h.te == 38_300,
+            "{h:?}"
+        );
+        // (the same stretch on the other strand in place is an inversion, and keeps its
+        // record: `an_inversion_and_a_distant_part_get_records_of_their_own`)
+        let mut apart = mapper(&g);
+        apart.opt.through = false;
+        assert_eq!(apart.map(&read, &mut sc).len(), 3);
     }
 
     #[test]
