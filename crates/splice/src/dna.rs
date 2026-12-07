@@ -177,6 +177,16 @@ pub struct DnaOptions {
     /// in sequence with copies, and untried places with the votes of the chosen one.
     pub copy_excess: bool,
     pub peers_doubt: bool,
+    /// The lead over a rival is measured against the alignment's edits with a long gap as
+    /// one event (off, the default: with all of its bases). On keeps more reads that hold
+    /// a structural variant and lie in a repeat, and a few more wrong ones.
+    pub gap_events: bool,
+}
+
+impl DnaOptions {
+    fn doubts(&self) -> (bool, bool, bool) {
+        (self.copy_excess, self.peers_doubt, self.gap_events)
+    }
 }
 
 impl Default for DnaOptions {
@@ -227,6 +237,7 @@ impl Default for DnaOptions {
             first_place: true,
             copy_excess: true,
             peers_doubt: true,
+            gap_events: false,
             twin_places: true,
             retry_by_cover: true,
             short_record: 500,
@@ -2547,7 +2558,7 @@ impl DnaMapper {
     /// [`DnaScratch::set_pending`]. `qlen`: the read's length.
     pub fn requalify(&self, hits: &mut Vec<DnaHit>, qlen: u32, sample: f32) {
         for h in hits.iter_mut() {
-            h.mapq = quality_with(h, qlen, sample, self.opt.copy_excess, self.opt.peers_doubt);
+            h.mapq = quality_with(h, qlen, sample, self.opt.doubts());
         }
         prune(hits, self.opt.short_record, self.opt.max_gap);
     }
@@ -3800,7 +3811,7 @@ impl DnaMapper {
         hits.sort_by_key(|h| std::cmp::Reverse(h.score));
         hits[0].supplementary = false;
         for h in hits.iter_mut() {
-            h.mapq = quality_with(h, len, divergence, self.opt.copy_excess, self.opt.peers_doubt);
+            h.mapq = quality_with(h, len, divergence, self.opt.doubts());
         }
         hits
     }
@@ -3859,7 +3870,12 @@ impl DnaMapper {
 /// few of the reads kept were wrong, or placed apart from a confident place of those
 /// mappers. Estimates under the second pair, where about one read in twenty is wrong, are
 /// written under 5, since variant callers take reads from 5 up.
-fn quality_with(h: &DnaHit, qlen: u32, sample: f32, copy_excess: bool, peers_doubt: bool) -> u8 {
+fn quality_with(
+    h: &DnaHit,
+    qlen: u32,
+    sample: f32,
+    (copy_excess, peers_doubt, gap_events): (bool, bool, bool),
+) -> u8 {
     const W: [f64; 12] = [
         -0.5039, -4.2138, 2.6049, -2.8589, 1.3322, -0.7746, -0.633, 3.1363, 1.8483, 1.164, 0.76, -2.5834,
     ];
@@ -3915,6 +3931,18 @@ fn quality_with(h: &DnaHit, qlen: u32, sample: f32, copy_excess: bool, peers_dou
     let steady = aligned * 2.0 >= qlen as f64 && in_gaps <= 0.05;
     let noise = if sample > 0.0 && steady {
         ((divergence - sample as f64) * aligned).clamp(0.0, h.edits as f64)
+    } else if gap_events {
+        // (a long insertion or deletion of the sample is one event, and counts here what
+        // it costs in the score that the lead is a difference of: counted by its bases, one
+        // structural variant in the read would drown any lead)
+        h.ops
+            .iter()
+            .map(|c| match c & 15 {
+                X => c >> 4,
+                I | D => place_gap(c >> 4),
+                _ => 0,
+            })
+            .sum::<u32>() as f64
     } else {
         h.edits as f64
     };
@@ -3986,7 +4014,7 @@ fn quality_with(h: &DnaHit, qlen: u32, sample: f32, copy_excess: bool, peers_dou
 /// [`quality_with`] with both of its hand-set terms, as by default.
 #[cfg(test)]
 fn quality(h: &DnaHit, qlen: u32, sample: f32) -> u8 {
-    quality_with(h, qlen, sample, true, true)
+    quality_with(h, qlen, sample, (true, true, false))
 }
 
 /// The divergence of an alignment beyond what the read's own errors explain: beyond twice
@@ -5045,12 +5073,30 @@ mod tests {
         alone.rival = alone.score / 2;
         assert_eq!(
             quality(&alone, 12_000, 0.0),
-            quality_with(&alone, 12_000, 0.0, false, true)
+            quality_with(&alone, 12_000, 0.0, (false, true, false))
         );
-        assert!(quality_with(&far, 12_000, 0.0, false, true) > doubted);
+        assert!(quality_with(&far, 12_000, 0.0, (false, true, false)) > doubted);
         // In a sample that is 2% from the genome everywhere, 2% is what the right place
         // looks like.
         assert!(quality(&far, 12_000, 0.02) >= 30);
+    }
+
+    #[test]
+    fn a_long_gap_can_count_as_one_event_against_a_lead() {
+        // A rival 40 edits behind a clean place: clear. With a deletion of 3,000 bases in the
+        // read's alignment the lead is the same, and counted against 3,000 more edits it is
+        // nothing; counted against one more event it is worth more.
+        let mut h = rivalled(12_000, 500, 40);
+        let clear = quality(&h, 12_000, 0.0);
+        push(&mut h.ops, 3000, D);
+        h.edits += 3000;
+        h.te += 3000;
+        let by_bases = quality_with(&h, 12_000, 0.0, (true, true, false));
+        let by_events = quality_with(&h, 12_000, 0.0, (true, true, true));
+        assert!(
+            clear >= 30 && by_bases < by_events,
+            "{clear} {by_bases} {by_events}"
+        );
     }
 
     #[test]
