@@ -2682,6 +2682,9 @@ impl DnaMapper {
         // not a noisy read.
         let gain = again.first().map_or(0, |h| h.qe - h.qs).saturating_sub(placed) as u64;
         let loss = cover(&hits).saturating_sub(cover(&again));
+        if self.opt.trace {
+            eprintln!("  second try: gain={gain} loss={loss}");
+        }
         if gain > 0 && (!self.opt.retry_by_cover || gain >= loss) {
             again
         } else {
@@ -2694,6 +2697,12 @@ impl DnaMapper {
         let len = read.len() as u32;
         if len < 50 || !self.prepare(read, sc) {
             return Vec::new();
+        }
+        if opt.trace {
+            eprintln!(
+                " try again={} edit_cost={} drop_cost={}",
+                sc.again, sc.edit_cost, sc.drop_cost
+            );
         }
         let mut pieces = std::mem::take(&mut sc.pieces);
         pieces.clear();
@@ -2742,6 +2751,30 @@ impl DnaMapper {
                 sc.unsure = None;
                 if again.as_ref().map_or(0, |p| p.score) > got.as_ref().map_or(0, |p| p.score) {
                     got = again;
+                }
+            }
+            if opt.trace {
+                match &got {
+                    Some(p) => {
+                        let (rid, pos) = self.index.locate(p.ts);
+                        eprintln!(
+                            "  placed [{},{}): o={} {}:{}-{} q[{},{}) score={} more={} rival={} rival_over={} apart={}",
+                            r.0,
+                            r.1,
+                            p.o,
+                            self.index.names()[rid],
+                            pos,
+                            pos + (p.te - p.ts),
+                            p.qa,
+                            p.qb,
+                            p.score,
+                            p.more,
+                            p.rival,
+                            p.rival_over,
+                            p.apart.len()
+                        );
+                    }
+                    None => eprintln!("  placed [{},{}): nothing", r.0, r.1),
                 }
             }
             let Some(p) = got else { continue };
@@ -2812,6 +2845,24 @@ impl DnaMapper {
         }
         let hits = self.finish(sc, len, &mut pieces);
         sc.pieces = pieces;
+        if opt.trace {
+            for h in &hits {
+                eprintln!(
+                    "  record again={} {}:{}-{} {} q[{},{}) score={} rival={} rival_over={} mapq={}",
+                    sc.again,
+                    self.index.names()[h.rid as usize],
+                    h.ts,
+                    h.te,
+                    if h.reverse { '-' } else { '+' },
+                    h.qs,
+                    h.qe,
+                    h.score,
+                    h.rival,
+                    h.rival_over,
+                    h.mapq
+                );
+            }
+        }
         hits
     }
 
