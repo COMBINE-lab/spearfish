@@ -179,8 +179,9 @@ pub struct DnaOptions {
     pub copy_excess: bool,
     pub peers_doubt: bool,
     /// The lead over a rival is measured against the alignment's edits with a long gap as
-    /// one event (on, the default; off: with all of its bases). On keeps more reads that
-    /// hold a structural variant and lie in a repeat, and a few more wrong ones.
+    /// one event where the read fits its place otherwise (on, the default; off: always with
+    /// all of its bases). On keeps more reads that hold a structural variant and lie in a
+    /// repeat.
     pub gap_events: bool,
 }
 
@@ -3886,6 +3887,9 @@ fn quality_with(
     const COPY_EXCESS: f64 = 4.0;
     /// What untried places with the votes of this one add (see below), set by hand likewise.
     const PEERS: f64 = 3.0;
+    /// A long gap counts as one event against a lead where the excess divergence of the
+    /// alignment, its gaps counted once, is under this.
+    const GAP_EVENTS_FIT: f64 = 0.01;
     const SCALE: [(f64, f64); 5] = [(0.0, 0.0), (12.0, 4.0), (13.0, 10.0), (17.0, 30.0), (24.0, 60.0)];
     if h.score <= 0 {
         return 0;
@@ -3932,10 +3936,13 @@ fn quality_with(
     let steady = aligned * 2.0 >= qlen as f64 && in_gaps <= 0.05;
     let noise = if sample > 0.0 && steady {
         ((divergence - sample as f64) * aligned).clamp(0.0, h.edits as f64)
-    } else if gap_events {
+    } else if gap_events && excess < GAP_EVENTS_FIT {
         // (a long insertion or deletion of the sample is one event, and counts here what
         // it costs in the score that the lead is a difference of: counted by its bases, one
-        // structural variant in the read would drown any lead)
+        // structural variant in the read would drown any lead. This holds for a read that
+        // fits its place apart from the gap; in one that fits badly throughout, long gaps
+        // are more often the steps of an alignment through copies of a repeat, and each
+        // of their bases counts)
         h.ops
             .iter()
             .map(|c| match c & 15 {
@@ -5097,6 +5104,16 @@ mod tests {
         assert!(
             clear >= 30 && by_bases < by_events,
             "{clear} {by_bases} {by_events}"
+        );
+        // In a read that fits its place badly throughout, the gap counts by its bases
+        // either way.
+        let mut poor = rivalled(12_000, 50, 400);
+        push(&mut poor.ops, 3000, D);
+        poor.edits += 3000;
+        poor.te += 3000;
+        assert_eq!(
+            quality_with(&poor, 12_000, 0.0, (true, true, true)),
+            quality_with(&poor, 12_000, 0.0, (true, true, false))
         );
     }
 
