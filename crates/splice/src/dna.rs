@@ -160,6 +160,9 @@ pub struct DnaOptions {
     /// A part of the read with a record of its own is no rival of the read's other parts
     /// (see `finish`).
     pub own_parts: bool,
+    /// A record joined from pieces that were placed apart keeps a tie that one of them had
+    /// (see `join`).
+    pub keep_ties: bool,
 }
 
 impl Default for DnaOptions {
@@ -204,6 +207,7 @@ impl Default for DnaOptions {
             divergence: 0.0,
             clip_ends: true,
             own_parts: true,
+            keep_ties: true,
             twin_places: true,
             retry_by_cover: true,
             short_record: 500,
@@ -493,6 +497,8 @@ struct Piece {
     /// against them was `more`: see `finish`.
     placed: i32,
     credit: i32,
+    /// A piece joined into this one had a rival within an edit of it (`rival`, `rival_over`).
+    tied: [bool; 2],
     /// The places tried that hold another part of the read and that `rival` or `second_far`
     /// count and `rival_over` and `second_over` do not: orientation and span on the genome
     /// (see `finish`).
@@ -1509,6 +1515,7 @@ impl DnaMapper {
             more: 0,
             placed: 0,
             credit: 0,
+            tied: [false; 2],
             apart: Vec::new(),
         }
     }
@@ -2738,6 +2745,17 @@ impl DnaMapper {
             more: x.more + y.more,
             placed: if x.score >= y.score { x.placed } else { y.placed },
             credit: if x.score >= y.score { x.credit } else { y.credit },
+            // (the rival of the stronger piece stands for both. A tie of the weaker piece is
+            // kept beside it: its stretch has a copy as good elsewhere, and the stronger
+            // piece may have one that was not tried)
+            tied: {
+                let tie = |p: &Piece, rival: i32| rival > 0 && p.placed - rival <= sc.edit_cost;
+                let other = if x.score >= y.score { y } else { x };
+                [
+                    x.tied[0] || y.tied[0] || tie(other, other.rival),
+                    x.tied[1] || y.tied[1] || tie(other, other.rival_over),
+                ]
+            },
             apart: if x.score >= y.score {
                 x.apart.clone()
             } else {
@@ -3076,10 +3094,17 @@ impl DnaMapper {
             // past a stretch it skips (`more`). That counts only as far as it came true: in
             // what was joined to the piece since, or in other records along the same line.
             let came = (p.score - p.placed).max(0) + mates[hits.len()];
-            let (lead, lead_over) = (
+            let (mut lead, mut lead_over) = (
                 standing(p.placed, p.rival, p.credit, came),
                 standing(p.placed, p.rival_over, p.credit, came),
             );
+            // (a tie of a piece joined into this record is a tie of the record)
+            if self.opt.keep_ties && p.tied[0] {
+                (lead, p.rival) = (0, 1);
+            }
+            if self.opt.keep_ties && p.tied[1] {
+                (lead_over, p.rival_over) = (0, 1);
+            }
             self.polish(sc, &mut p);
             // Where the reference has another symbol than a base (the index holds some base
             // there), nothing matches: such positions of a match run are mismatches.
@@ -4243,6 +4268,37 @@ mod tests {
         assert_eq!(standing(7800, 7300, 700, 400), 200);
         // (no credit, nothing to come true)
         assert_eq!(standing(7800, 7300, 0, 0), 500);
+    }
+
+    #[test]
+    fn a_tie_of_a_piece_joined_into_a_record_is_kept() {
+        let g = random(20_000, 5);
+        let m = mapper(&g);
+        let mut sc = DnaScratch {
+            edit_cost: 4,
+            ..Default::default()
+        };
+        let piece = |q: u32, t: u32, len: u32, rival: i32| Piece {
+            qa: q,
+            qb: q + len,
+            ts: t,
+            te: t + len,
+            ops: vec![len << 4 | M],
+            score: len as i32,
+            placed: len as i32,
+            rival,
+            ..Default::default()
+        };
+        // 3 kb with no rival, then 1 kb with a rival as good; and the same with the rival
+        // well behind
+        let j = m
+            .join(&mut sc, &piece(0, 1000, 3000, 0), &piece(3000, 4000, 1000, 1000))
+            .unwrap();
+        assert_eq!((j.qa, j.qb, j.rival, j.tied[0]), (0, 4000, 0, true));
+        let j = m
+            .join(&mut sc, &piece(0, 1000, 3000, 0), &piece(3000, 4000, 1000, 600))
+            .unwrap();
+        assert!(!j.tied[0]);
     }
 
     /// A record of `len` read bases with a mismatch every `every` bases and a rival `lead`
