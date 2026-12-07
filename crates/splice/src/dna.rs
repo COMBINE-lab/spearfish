@@ -1534,12 +1534,24 @@ impl DnaMapper {
         let cap = |m: usize| m / per + 16;
         let mut edits = 0u32;
         let mut part = std::mem::take(&mut sc.tmp);
+        // The genome around the seed is asked for before it is read. The comparison reads it
+        // a word after the other, each known only once the one before agreed, so without
+        // the hint every stretch of memory is waited for in turn; and the place is a new
+        // one, which nothing has read before. (256 bases to a stretch.)
+        const AHEAD: u32 = 256;
+        for k in 0..4 {
+            ix.prefetch_seq(p0.saturating_sub(k * AHEAD));
+            ix.prefetch_seq(p0.saturating_add(len + k * AHEAD));
+        }
         // to the left, both sequences read backward from the seed
         let mut left: Vec<u32> = Vec::new();
         let (mut q, mut t) = (q0, p0);
         while q > ia && t > c0 && sc.cells < sc.budget {
             let m = ((q - ia) as usize).min(PIECE);
             let n = ((t - c0) as usize).min(m + m / 4 + 32);
+            // (the stretches that the next piece will read)
+            ix.prefetch_seq(t.saturating_sub(4 * AHEAD));
+            ix.prefetch_seq(t.saturating_sub(5 * AHEAD));
             part.clear();
             let (qu, gu, e, complete) = self
                 .align(sc, o, (q, m), (t, n), true, end, cap(m), &mut part)
@@ -1574,6 +1586,8 @@ impl DnaMapper {
         while q < ib && t < c1 && !hopeless(edits) && sc.cells < sc.budget {
             let m = ((ib - q) as usize).min(PIECE);
             let n = ((c1 - t) as usize).min(m + m / 4 + 32);
+            ix.prefetch_seq(t.saturating_add(4 * AHEAD));
+            ix.prefetch_seq(t.saturating_add(5 * AHEAD));
             part.clear();
             let (qu, gu, e, complete) = self
                 .align(sc, o, (q, m), (t, n), false, end, cap(m), &mut part)
@@ -3353,14 +3367,22 @@ impl DnaMapper {
                     t -= moved;
                     // The run of matches before the gap may be used up: the gap then stands
                     // beside what was before the run. If that is a gap of its kind the two
-                    // are one event, written as one, and it is moved again from the start.
+                    // are one event, written as one, and it is moved again as one. (Only
+                    // it: the gaps before it lie as far left as they go, and nothing to
+                    // their left has changed.)
                     if p.ops[x - 1] >> 4 == 0 {
                         p.ops.remove(x - 1);
                         x -= 1;
                         if x > 0 && p.ops[x - 1] & 15 == op {
+                            let before = p.ops[x - 1] >> 4;
                             p.ops[x - 1] += len << 4;
                             p.ops.remove(x);
-                            (q, t, x) = (p.qa, p.ts, 0);
+                            x -= 1;
+                            if op == D {
+                                t -= before;
+                            } else {
+                                q -= before;
+                            }
                             continue;
                         }
                     }
