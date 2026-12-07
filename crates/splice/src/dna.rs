@@ -3934,21 +3934,21 @@ fn quality_with(h: &DnaHit, qlen: u32, sample: f32, copy_excess: bool, peers_dou
     // In a divergent sample, so is a rival within one unmatched base.
     let tie = rival > 0 && (lead <= 1.0 || (sample > 0.0 && h.edit_lead.is_some_and(|l| l <= 1)));
     // Two things the weights above do not hold. One is about reads of sequence that the
-    // genome has several copies of. Such a read is known by another place that came within
-    // three tenths of this one's score, or by a bin elsewhere that was not tried with a
-    // fifth of this one's votes.
+    // genome has several copies of, known by another place that was tried and came within
+    // three tenths of this one's score.
     //
     // The read of a copy that the reference lacks goes to the nearest copy the reference
     // has, and leads the others there by as much as a read at its own place would: the lead
     // says which copy is nearest, not that the read is from it. What tells the two apart is
     // how the read fits. One that fits its place a hundredth worse than its errors explain,
-    // in sequence with copies, is more likely from a copy that is not there than a diverged
+    // with a copy that near, is more likely from a copy that is not there than a diverged
     // read of this one (the doubt grows from one hundredth to two). A sample that diverges
     // from the reference does so unevenly, more in some places than its measure says: there
-    // the doubt starts as much further out as the sample diverges.
+    // the doubt starts as much further out as the sample diverges. (A strong bin that was
+    // not tried is no such sign: reads of variant-rich sequence with votes elsewhere were
+    // mostly at their own place.)
     let beyond = 0.01 + sample as f64;
-    let family =
-        (rival > 0 && (score - rival_score) * 10.0 < score * 3.0) || (untried > 0 && untried * 5 >= h.votes);
+    let family = rival > 0 && (score - rival_score) * 10.0 < score * 3.0;
     // Another is about places that were never compared. Where several bins elsewhere had
     // about the votes of this one and were not tried, while another place had more votes
     // still, the vote cannot tell the candidates apart and only a few of them were
@@ -5040,12 +5040,14 @@ mod tests {
         let far = rivalled(12_000, 50, 300);
         let doubted = quality(&far, 12_000, 0.0);
         assert!(clean >= 30 && doubted < 10, "{clean} {doubted}");
-        // Without a copy in sight the same divergence is doubted as it always was, and less.
+        // Without a copy near in score the same divergence is doubted as it always was.
         let mut alone = far.clone();
-        (alone.rival, alone.second, alone.votes) = (0, 0, 40);
-        let mut copies = alone.clone();
-        copies.untried = 20;
-        assert!(quality(&alone, 12_000, 0.0) > quality(&copies, 12_000, 0.0));
+        alone.rival = alone.score / 2;
+        assert_eq!(
+            quality(&alone, 12_000, 0.0),
+            quality_with(&alone, 12_000, 0.0, false, true)
+        );
+        assert!(quality_with(&far, 12_000, 0.0, false, true) > doubted);
         // In a sample that is 2% from the genome everywhere, 2% is what the right place
         // looks like.
         assert!(quality(&far, 12_000, 0.02) >= 30);
