@@ -100,7 +100,6 @@ fn main() -> anyhow::Result<()> {
         opt.per_place = v as u32;
     }
     opt.retry_by_cover = std::env::var("DNA_NO_COVER").is_err();
-    opt.far_anchors = std::env::var("DNA_FAR_ANCHORS").is_ok();
     opt.twin_places = std::env::var("DNA_NO_TWIN").is_err();
     if let Some(v) = std::env::var("DNA_DIVERGENCE")
         .ok()

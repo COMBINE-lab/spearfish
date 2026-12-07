@@ -166,13 +166,6 @@ pub struct DnaOptions {
     /// Long gaps beside a stretch thick with edits are aligned again with the stretch (see
     /// `regap`).
     pub regap: bool,
-    /// An experiment, off: past a stop, a seed match with a short piece whose far side is
-    /// worth less than the gap to it is passed over like one that extends nowhere; matches
-    /// that extend for a few dozen bases count half against `anchor_retries`; and after a
-    /// match that led nowhere the rarest core is tried before the nearest (see `walk` and
-    /// `reanchor`). It carries some reads across a long insertion in a repeat that now
-    /// split there, and loses some inversions near the end of a read.
-    pub far_anchors: bool,
 }
 
 impl Default for DnaOptions {
@@ -219,7 +212,6 @@ impl Default for DnaOptions {
             own_parts: true,
             keep_ties: true,
             regap: true,
-            far_anchors: false,
             twin_places: true,
             retry_by_cover: true,
             short_record: 500,
@@ -1547,7 +1539,6 @@ impl DnaMapper {
         diag: i64,
         right: bool,
         stop: Option<u32>,
-        rare: bool,
     ) -> Option<(u32, u32, u32)> {
         let ix = &*self.index;
         let opt = &self.opt;
@@ -1619,13 +1610,8 @@ impl DnaMapper {
                     .min_by_key(|&&p| (p as i64 - want).abs())
                 {
                     let far = ((p as i64 - want).unsigned_abs() / 64 + 1).ilog2();
-                    // (`rare`: the rarest first, and among those the nearest. After matches
-                    // near the diagonal led nowhere, the line may go on past a long gap,
-                    // and a core with few places is less often a chance match than one
-                    // that happens to lie near)
-                    let key = if rare { (n.ilog2(), far) } else { (far, n) };
-                    if best.is_none_or(|b| key < b.0) {
-                        best = Some((key, (q, p, len)));
+                    if best.is_none_or(|b| (far, n) < b.0) {
+                        best = Some(((far, n), (q, p, len)));
                     }
                 }
             }
@@ -1652,10 +1638,24 @@ impl DnaMapper {
         floor: i32,
         nested: bool,
     ) -> Piece {
-        let mut p = self.walk1(sc, o, (ia, ib), q0, p0, len, floor);
+        let p = self.walk1(sc, o, (ia, ib), q0, p0, len, floor);
         if (ib - ia) as i32 - sc.edit_cost * p.edits as i32 <= floor {
             return p;
         }
+        self.reach(sc, o, (ia, ib), p, floor, nested)
+    }
+
+    /// The part of [`Self::walk`] past the stops of piece `p`: on either side, a seed match
+    /// beyond the stop is extended from and joined to the piece.
+    fn reach(
+        &self,
+        sc: &mut DnaScratch,
+        o: usize,
+        (ia, ib): (u32, u32),
+        mut p: Piece,
+        floor: i32,
+        nested: bool,
+    ) -> Piece {
         // A seed match past a stop is not always the continuation. Where the read has more or
         // fewer copies of a tandem repeat than the genome, the nearest match is often one of the
         // read's copies against a copy of the genome that the piece already holds: the
@@ -1680,7 +1680,6 @@ impl DnaMapper {
                 p.te as i64 - p.qb as i64,
                 true,
                 side.then_some(p.te),
-                self.opt.far_anchors && fails > 0,
             ) else {
                 break;
             };
@@ -1702,7 +1701,6 @@ impl DnaMapper {
             let open = joined
                 .as_ref()
                 .is_none_or(|j| skips(&j.ops) > skips(&p.ops) + skips(&y.ops));
-            let mut nowhere = false;
             if !thin && y.qa >= p.qb + 100 && y.ts >= p.te + 100 && open {
                 let pen = sc.edit_cost * (gap_cost(y.qa - p.qb) + gap_cost(y.ts - p.te)) as i32;
                 let beyond = if nested {
@@ -1711,21 +1709,14 @@ impl DnaMapper {
                     let c = self.walk(sc, o, (y.qa, ib), q1, p1, l1, i32::MIN, true);
                     c.score + c.more
                 };
-                // (a far side worth less than the gap to it is a copy of a repeat between,
-                // not where the line goes on: like a thin piece, it is passed over)
-                nowhere = self.opt.far_anchors && retries > 0 && beyond <= pen && y.qb - y.qa < 256;
-                if !nowhere {
-                    p.more += (beyond - pen).max(0);
-                    break;
-                }
+                p.more += (beyond - pen).max(0);
+                break;
             }
             match joined {
-                Some(j) if !nowhere && j.qb > p.qb => p = j,
+                Some(j) if j.qb > p.qb => p = j,
                 _ => {
-                    // (a match that extends for a few dozen bases is chance, and sequence that
-                    // the genome lacks has several: they count half)
-                    fails += if thin && self.opt.far_anchors { 1 } else { 2 };
-                    if fails > 2 * retries {
+                    fails += 1;
+                    if fails > retries {
                         break;
                     }
                     from = from.max(y.qb).max(q1 + l1);
@@ -1745,7 +1736,6 @@ impl DnaMapper {
                 p.ts as i64 - p.qa as i64,
                 false,
                 side.then_some(p.ts),
-                self.opt.far_anchors && fails > 0,
             ) else {
                 break;
             };
@@ -1769,7 +1759,6 @@ impl DnaMapper {
             let open = joined
                 .as_ref()
                 .is_none_or(|j| skips(&j.ops) > skips(&p.ops) + skips(&x.ops));
-            let mut nowhere = false;
             if !thin && p.qa >= x.qb + 100 && p.ts >= x.te + 100 && open {
                 let pen = sc.edit_cost * (gap_cost(p.qa - x.qb) + gap_cost(p.ts - x.te)) as i32;
                 let beyond = if nested {
@@ -1778,17 +1767,14 @@ impl DnaMapper {
                     let c = self.walk(sc, o, (ia, x.qb), q1, p1, l1, i32::MIN, true);
                     c.score + c.more
                 };
-                nowhere = self.opt.far_anchors && retries > 0 && beyond <= pen && x.qb - x.qa < 256;
-                if !nowhere {
-                    p.more += (beyond - pen).max(0);
-                    break;
-                }
+                p.more += (beyond - pen).max(0);
+                break;
             }
             match joined {
-                Some(j) if !nowhere && j.qa < p.qa => p = j,
+                Some(j) if j.qa < p.qa => p = j,
                 _ => {
-                    fails += if thin && self.opt.far_anchors { 1 } else { 2 };
-                    if fails > 2 * retries {
+                    fails += 1;
+                    if fails > retries {
                         break;
                     }
                     from = from.min(x.qa).min(q1);
