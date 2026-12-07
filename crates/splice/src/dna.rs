@@ -1534,12 +1534,24 @@ impl DnaMapper {
         let cap = |m: usize| m / per + 16;
         let mut edits = 0u32;
         let mut part = std::mem::take(&mut sc.tmp);
+        // The genome around the seed is asked for before it is read. The comparison reads it
+        // a word after the other, each known only once the one before agreed, so without
+        // the hint every stretch of memory is waited for in turn; and the place is a new
+        // one, which nothing has read before. (256 bases to a stretch.)
+        const AHEAD: u32 = 256;
+        for k in 0..4 {
+            ix.prefetch_seq(p0.saturating_sub(k * AHEAD));
+            ix.prefetch_seq(p0.saturating_add(len + k * AHEAD));
+        }
         // to the left, both sequences read backward from the seed
         let mut left: Vec<u32> = Vec::new();
         let (mut q, mut t) = (q0, p0);
         while q > ia && t > c0 && sc.cells < sc.budget {
             let m = ((q - ia) as usize).min(PIECE);
             let n = ((t - c0) as usize).min(m + m / 4 + 32);
+            // (the stretches that the next piece will read)
+            ix.prefetch_seq(t.saturating_sub(4 * AHEAD));
+            ix.prefetch_seq(t.saturating_sub(5 * AHEAD));
             part.clear();
             let (qu, gu, e, complete) = self
                 .align(sc, o, (q, m), (t, n), true, end, cap(m), &mut part)
@@ -1574,6 +1586,8 @@ impl DnaMapper {
         while q < ib && t < c1 && !hopeless(edits) && sc.cells < sc.budget {
             let m = ((ib - q) as usize).min(PIECE);
             let n = ((c1 - t) as usize).min(m + m / 4 + 32);
+            ix.prefetch_seq(t.saturating_add(4 * AHEAD));
+            ix.prefetch_seq(t.saturating_add(5 * AHEAD));
             part.clear();
             let (qu, gu, e, complete) = self
                 .align(sc, o, (q, m), (t, n), false, end, cap(m), &mut part)
