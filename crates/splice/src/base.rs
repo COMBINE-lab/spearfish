@@ -389,7 +389,10 @@ pub(crate) fn affine_scored(
         w,
         zdrop: -1,
         end_bonus: 0,
-        flag: 0,
+        // (the alignment is traced back from the two ends whatever the best score along the
+        // way was: the kernel need not follow that score exactly, which costs it a pass over
+        // every anti-diagonal)
+        flag: ksw2rs::KSW_EZ_APPROX_MAX,
     });
     let (mut i, mut j) = (0usize, 0usize);
     for &o in &ez.cigar {
