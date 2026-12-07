@@ -988,11 +988,11 @@ const OWN_EXCESS: f64 = 0.01;
 /// barcode or a noisy tail is shorter, and a longer stretch that fits badly was a stop of
 /// the extension already.
 const END_REACH: u32 = PIECE as u32;
-/// How far below nothing the score of an end must lie for the end to be clipped, in
-/// mismatches. One mismatch or one short gap a few bases from the end of a read is as often a
-/// variant as an error, and is worth keeping in the alignment; an end that costs more than
-/// two mismatches beyond what its matches pay for is not the genome's sequence.
-const END_SLACK: i32 = 2;
+/// How far below nothing the score of an end must lie for the end to be clipped: more than
+/// one mismatch costs. A mismatch a few bases from the end of a read is as often a variant as
+/// an error, and is worth keeping in the alignment; an end that costs more than that beyond
+/// what its matches pay for is not the genome's sequence.
+const END_SLACK: i32 = END_MISMATCH;
 
 /// The ends of an alignment that do not pay: the operations to take from the start of `ops`
 /// with the read and genome bases they hold, and the same from its end.
@@ -1002,12 +1002,12 @@ const END_SLACK: i32 = 2;
 /// noisy tail, is then written into the genome as a run of mismatches and gaps. Seen from
 /// the end of the read inward, the score of such a stretch falls and never recovers what it
 /// lost, whereas an end at its place gains with every base. So an end is cut where that
-/// score is lowest, if it lies below nothing by more than [`END_SLACK`] mismatches: the end
+/// score is lowest, if it lies below nothing by more than [`END_SLACK`]: the end
 /// that a local alignment would report. Only cuts within [`END_REACH`] read bases of the
 /// end are looked at.
 fn clip(ops: &[u32]) -> [(usize, u32, u32); 2] {
     fn cut(ops: impl Iterator<Item = u32>) -> (usize, u32, u32) {
-        let (mut score, mut low) = (0i32, -END_MISMATCH * END_SLACK - 1);
+        let (mut score, mut low) = (0i32, -END_SLACK - 1);
         let (mut q, mut t) = (0u32, 0u32);
         let mut best = (0usize, 0u32, 0u32);
         for (k, c) in ops.enumerate() {
