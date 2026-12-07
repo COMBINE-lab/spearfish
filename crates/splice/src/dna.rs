@@ -157,6 +157,9 @@ pub struct DnaOptions {
     /// An end of a record that does not pay for itself is clipped (see `clip`): an adapter
     /// left on the read, or a noisy tail.
     pub clip_ends: bool,
+    /// A part of the read with a record of its own is no rival of the read's other parts
+    /// (see `finish`).
+    pub own_parts: bool,
 }
 
 impl Default for DnaOptions {
@@ -200,6 +203,7 @@ impl Default for DnaOptions {
             sample_scale: true,
             divergence: 0.0,
             clip_ends: true,
+            own_parts: true,
             twin_places: true,
             retry_by_cover: true,
             short_record: 500,
@@ -485,6 +489,10 @@ struct Piece {
     /// What the same line is worth past a stretch that read and genome both skip (kept apart
     /// from the piece; see `walk`).
     more: i32,
+    /// The places tried that hold another part of the read and that `rival` or `second_far`
+    /// count and `rival_over` and `second_over` do not: orientation and span on the genome
+    /// (see `finish`).
+    apart: Vec<(usize, u32, u32)>,
 }
 
 /// A seed match to extend from past a stop: (distance class, occurrences), then (read
@@ -940,6 +948,10 @@ const END_MISMATCH: i32 = 4;
 fn end_gap(l: u32) -> i32 {
     (4 + 2 * l).min(24 + l) as i32
 }
+
+/// The divergence beyond the read's errors and the sample's up to which a part of a read
+/// counts as fitting its place (see `finish`).
+const OWN_EXCESS: f64 = 0.01;
 
 /// Read bases at an end of an alignment within which a clip is looked for: an adapter, a
 /// barcode or a noisy tail is shorter, and a longer stretch that fits badly was a stop of
@@ -1482,6 +1494,7 @@ impl DnaMapper {
             untried_over: 0,
             edit_lead: None,
             more: 0,
+            apart: Vec::new(),
         }
     }
 
@@ -2175,7 +2188,12 @@ impl DnaMapper {
         } else {
             None
         };
+        let apart_places: Vec<(usize, u32, u32)> = others()
+            .filter(|p| apart(p) && p.score + p.more > rival_over)
+            .map(|p| (p.o, p.ts, p.te))
+            .collect();
         let mut best = tried.swap_remove(bi);
+        best.apart = apart_places;
         best.edit_lead = edit_lead;
         best.votes = best.votes.max(twin_votes);
         let (lo, hi) = spans.swap_remove(bi);
@@ -2256,6 +2274,12 @@ impl DnaMapper {
             .max()
             .unwrap_or(0)
             .max(untried_far);
+        let more: Vec<(usize, u32, u32)> = tried
+            .iter()
+            .filter(|p| !same_place(p) && apart(p) && p.votes > second_over)
+            .map(|p| (p.o, p.ts, p.te))
+            .collect();
+        best.apart.extend(more);
         (best.untried_far, best.second_far) = (untried_far, second_far);
         (best.second_over, best.untried_over) = (second_over, untried_over);
         // What the vote alone says about other places: the strongest other bin, tried or
@@ -2696,6 +2720,11 @@ impl DnaMapper {
                 y.edit_lead
             },
             more: x.more + y.more,
+            apart: if x.score >= y.score {
+                x.apart.clone()
+            } else {
+                y.apart.clone()
+            },
         })
     }
 
@@ -2964,6 +2993,38 @@ impl DnaMapper {
                 None => out.push(p),
             }
         }
+        // A part of the read that has a record of its own is no rival of the other parts. The
+        // first placement looks at the whole read, and for a read that covers one place and
+        // then another (or the same place again on the other strand) it finds both: the
+        // weaker one then stands as the rival of the stronger, and its votes as the votes of
+        // another place, although it holds other read bases and says nothing about where
+        // these lie. Once that part is a record of the read, it is known for what it is. A
+        // place for another part of the read that did not become a record stays a rival:
+        // there the read may lie at that place whole, and only a part of it was tried.
+        // (for each record, the records that are such parts of it; none: the rivals stand)
+        let mut parts: Vec<Vec<usize>> = vec![Vec::new(); out.len()];
+        if self.opt.own_parts && out.len() > 1 {
+            let places: Vec<(usize, u32, u32)> = out.iter().map(|p| (p.o, p.ts, p.te)).collect();
+            for (i, p) in out.iter().enumerate() {
+                // (a part on this record's own stretch of the genome, on its strand, is
+                // another matter: the read holds that stretch several times over, as a read
+                // of an array of copies does of which the genome has one, and such a read
+                // is from the array, wherever that is)
+                let (mo, ma, mb) = places[i];
+                let again = |o: usize, a: u32, b: u32| {
+                    o == mo && b.min(mb).saturating_sub(a.max(ma)) * 2 >= (b - a).min(mb - ma)
+                };
+                let own = |&(o, ts, te): &(usize, u32, u32)| {
+                    places.iter().position(|&(po, pa, pb)| {
+                        po == o && pb.min(te).saturating_sub(pa.max(ts)) * 2 >= te - ts && !again(po, pa, pb)
+                    })
+                };
+                let found: Vec<Option<usize>> = p.apart.iter().map(own).collect();
+                if !found.is_empty() && found.iter().all(|j| j.is_some_and(|j| j != i)) {
+                    parts[i] = found.into_iter().flatten().collect();
+                }
+            }
+        }
         // Edits and score of each record, counted on its final operations.
         let mut hits: Vec<DnaHit> = Vec::new();
         // (the score of the best record so far, and the read bases it held before its ends
@@ -3074,9 +3135,19 @@ impl DnaMapper {
         if hits.is_empty() {
             return hits;
         }
+        let divergence = sc.divergence.unwrap_or(self.opt.divergence);
+        // (the parts must each fit their place as well as the read's errors explain. A read
+        // of sequence that the genome lacks also falls into parts, each at the copy nearest
+        // to it, and there each part diverges: such parts say nothing for one another)
+        let fits = |h: &DnaHit| excess_of(gap_compressed(&h.ops), h.error) - divergence as f64 <= OWN_EXCESS;
+        for i in 0..hits.len() {
+            if !parts[i].is_empty() && fits(&hits[i]) && parts[i].iter().all(|&j| fits(&hits[j])) {
+                let h = &mut hits[i];
+                (h.rival, h.second) = (h.rival_over, h.second_over);
+            }
+        }
         hits.sort_by_key(|h| std::cmp::Reverse(h.score));
         hits[0].supplementary = false;
-        let divergence = sc.divergence.unwrap_or(self.opt.divergence);
         for h in hits.iter_mut() {
             h.mapq = quality(h, len, divergence);
         }
@@ -4050,6 +4121,33 @@ mod tests {
         // (whatever the other part counts as a rival of the whole stretch, it holds none of
         // the bases of this record)
         assert_eq!((h.rival_over, h.second_over, h.untried_over), (0, 0, 0), "{h:?}");
+    }
+
+    #[test]
+    fn a_part_of_the_read_with_a_record_of_its_own_is_no_rival() {
+        let g = random(300_000, 12);
+        let m = mapper(&g);
+        let mut sc = DnaScratch::default();
+        // a read that covers a place and then the same place on the other strand, and one
+        // that covers two places: two records each, both sure
+        let mut fold = g[50_000..53_000].to_vec();
+        fold.extend(revcomp(&g[50_200..53_000]));
+        let mut split = g[50_000..56_000].to_vec();
+        split.extend_from_slice(&g[200_000..204_000]);
+        for read in [&fold, &split] {
+            let hits = m.map(read, &mut sc);
+            assert_eq!(hits.len(), 2);
+            for h in &hits {
+                assert_eq!((h.rival, h.second), (0, 0), "{h:?}");
+                assert_eq!(h.mapq, 60, "{h:?}");
+                check(h, read, &g);
+            }
+        }
+        // without the rule, the first record of the fold has the second as its rival
+        let mut plain = mapper(&g);
+        plain.opt.own_parts = false;
+        let hits = plain.map(&fold, &mut sc);
+        assert!(hits[0].rival > 0 && hits[0].mapq < 60);
     }
 
     /// A record of `len` read bases with a mismatch every `every` bases and a rival `lead`
