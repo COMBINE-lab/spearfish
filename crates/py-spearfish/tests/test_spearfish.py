@@ -771,6 +771,19 @@ def test_dna_map_file(genome, tmp_path):
     counts = mapper.map_file(fq, paf=paf, sam=sam, bam=bam, md=True, cs="long", read_group="@RG\\tID:g\\tSM:s", copy_tags=True)
     assert (counts["reads"], counts["mapped"], counts["unmapped"], counts["split"], counts["alignments"]) == (4, 3, 1, 1, 4)
     assert counts["noise"]["reads"] == 4
+    # Too few reads to measure the sample's divergence: the value in use is 0.
+    d = counts["divergence"]
+    assert d["value"] == 0 and d["measured"] and d["reads"] == 4
+    # A given value is used as it is; the reads' places do not depend on it.
+    given = spearfish.DnaMapper(genome, "hifi", threads=2, divergence=0.02)
+    assert "divergence" in spearfish.DNA_SETTINGS and abs(given.options["divergence"] - 0.02) < 1e-6
+    p2 = tmp_path / "given.paf"
+    d = given.map_file(fq, paf=p2)["divergence"]
+    assert abs(d["value"] - 0.02) < 1e-6 and not d["measured"]
+    cols = lambda path: sorted(l.split("\t")[:9] for l in open(path))
+    assert cols(p2) == cols(paf)
+    with pytest.raises(ValueError, match="invalid setting"):
+        spearfish.DnaMapper(genome, divergence="far")
     # The same lines as the reads mapped one by one (the copied tags and MD, cs after them).
     lines = sorted(paf.read_text().splitlines())
     one = sorted(

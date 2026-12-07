@@ -29,6 +29,9 @@ seeds with up to 5,000 occurrences for `map-dna` (`map-spliced` uses those up to
 1,000 by default). `index --genome --dna-max-occ N` changes that limit: a lower one makes a
 smaller index and places fewer reads in repeats.
 
+An index built by spearfish 0.4 holds only the seeds of `map-spliced`. `map-dna` reads it, warns,
+and places reads in repeats less well: build the index again with this version.
+
 ## Presets
 
 | Preset | Reads |

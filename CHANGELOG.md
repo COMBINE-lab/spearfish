@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.5.0 (unreleased)
+
+- **Mapping long genomic DNA reads.** The new command `spearfish map-dna` maps PacBio HiFi and
+  Oxford Nanopore (R10.4.1 or later) reads of genomic DNA to a genome index, base by base, for
+  variant callers and other tools that read alignments. It uses the index that
+  `spearfish index --genome` builds. The index now also keeps seeds with up to 5,000
+  occurrences for it (`--dna-max-occ`); `map-dna` warns about an index built by an earlier
+  version, which lacks them and should be built again.
+  - `--preset hifi|ont|ont-noisy`. Reads that look noisier than the preset expects (older
+    chemistries) get a warning during the run and in the run record.
+  - Output: PAF with CIGAR (`--paf`, the default), SAM (`--sam`) and/or unsorted BAM (`--bam`),
+    with a mapping quality, `NM`, `AS`, `de`, `SA` for reads split over several records, and
+    optionally `--md` and `--cs[=short|long]`. Supplementary records are soft-clipped unless
+    `--hard-clip` is given. `-R`/`--rg` sets a read group.
+  - Input: FASTA/FASTQ (plain or compressed) or BAM, aligned or not. `-y`/`--copy-tags` copies
+    the reads' tags (base modifications, for example) to the records.
+  - `--divergence auto|<share>`: the mapping qualities allow for a sample that differs from the
+    reference throughout (another strain or species). By default the first reads of a run
+    measure it; the value is logged and kept in the run record.
+- **Library:** `spearfish::dna` (`DnaOptions`, `DnaMapper`, `DnaHit`, `map_file`, and the PAF,
+  SAM and BAM records); `GenomeIndex::stored_occ`.
+- **Python:** `DnaMapper` (`map`, `map_batch`, `map_file`) with alignments that give CIGAR,
+  operations, `md()`, `cs()`, and PAF and SAM records.
+- The transcriptome and spliced modes (`map`, `map-spliced`) are unchanged.
+
 ## 0.4.1 (2026-12-06)
 
 - **Fix: `map-spliced` alignments stay on one reference sequence** (#49). A read that

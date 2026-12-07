@@ -282,6 +282,18 @@ pub fn run(args: Args) -> Result<()> {
     }
     let t0 = Instant::now();
     let idx = GenomeIndex::open(&args.index).with_context(|| format!("index {}", args.index.display()))?;
+    // An index written before this mode (or with a low `--dna-max-occ`) lacks the repeated
+    // seeds that place reads in repeats.
+    let default_occ = spearfish::genome::GenomeIndexOptions::default().dna_max_occ;
+    if idx.stored_occ() < default_occ {
+        log::warn!(
+            "map: this index keeps seeds with up to {} occurrences, fewer than the {} that \
+             `index --genome` keeps for map-dna by default; reads in repeats are placed less well \
+             (rebuild the index with this version for the default)",
+            idx.stored_occ(),
+            default_occ
+        );
+    }
     let index_info = IndexInfo {
         path: spearfish::provenance::absolute(&args.index),
         kind: "genome",

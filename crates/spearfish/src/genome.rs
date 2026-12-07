@@ -338,6 +338,12 @@ impl GenomeIndex {
         self.inner.hpc()
     }
 
+    /// Seeds with up to this many occurrences in the genome are in the index (`map-dna` uses
+    /// them all; an index written before the DNA mode holds fewer than one built now).
+    pub fn stored_occ(&self) -> u32 {
+        self.inner.stored_occ()
+    }
+
     /// The index's sections and their sizes in bytes.
     pub fn sizes(&self) -> Vec<(String, usize)> {
         self.inner.sizes()
