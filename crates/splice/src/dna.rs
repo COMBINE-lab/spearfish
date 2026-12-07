@@ -190,6 +190,17 @@ pub struct DnaOptions {
     /// all of its bases). On keeps more reads that hold a structural variant and lie in a
     /// repeat.
     pub gap_events: bool,
+    /// A piece that goes on along the line of another but begins on genome that the other
+    /// holds already is joined to it, with the copies that the read has more of as an
+    /// insertion (see `join`). Off, the default: the two stay two records, which by the
+    /// score hold more of the read.
+    pub more_copies: bool,
+    /// The second look at a read in several records also tries each record on with the
+    /// records further along its line (see `through`).
+    pub through_records: bool,
+    /// The second look is also taken by a record toward read bases that no record holds,
+    /// with cells of its own to spend (see `through`).
+    pub through_ends: bool,
 }
 
 impl DnaOptions {
@@ -249,6 +260,9 @@ impl Default for DnaOptions {
             copy_excess: false,
             peers_doubt: false,
             gap_events: true,
+            more_copies: false,
+            through_records: true,
+            through_ends: true,
             twin_places: true,
             retry_by_cover: true,
             short_record: 500,
@@ -548,6 +562,13 @@ struct Piece {
     credit: i32,
     /// A piece joined into this one had a rival within an edit of it (`rival`, `rival_over`).
     tied: [bool; 2],
+    /// Read bases gained in the second look toward bases that no record holds (see
+    /// `through`), and read bases that the piece holds beyond what the longer of two
+    /// records held that the second look made one of (with the former). Neither counts
+    /// when a read is asked whether it placed for half its length: the second try of a
+    /// read is made, and weighed, as it was before that look.
+    alone: u32,
+    late: u32,
     /// The places tried that hold another part of the read and that `rival` or `second_far`
     /// count and `rival_over` and `second_over` do not (see `finish`).
     apart: Vec<Apart>,
@@ -659,6 +680,9 @@ pub struct DnaScratch {
     /// The read bases that the first record of the last try held before its ends were
     /// clipped (0: no record).
     held: u32,
+    /// Read bases of the try's records that were gained toward bases no record held (see
+    /// `through`).
+    alone: u32,
     /// Where the first try put its best record, while the read is tried again as a noisy
     /// one: the orientation and the diagonal bins of the record's two ends (see `place`).
     first: Option<(u32, u32, u32)>,
@@ -1642,6 +1666,8 @@ impl DnaMapper {
             placed: 0,
             credit: 0,
             tied: [false; 2],
+            alone: 0,
+            late: 0,
             apart: Vec::new(),
         }
     }
@@ -1764,7 +1790,7 @@ impl DnaMapper {
         if (ib - ia) as i32 - sc.edit_cost * p.edits as i32 <= floor {
             return p;
         }
-        self.reach(sc, o, (ia, ib), p, floor, nested, (true, true), false)
+        self.reach(sc, o, (ia, ib), p, floor, nested, (true, true), false, false)
     }
 
     /// The part of [`Self::walk`] past the stops of piece `p`: to the right and to the left
@@ -1777,7 +1803,10 @@ impl DnaMapper {
     /// earns no credit here. If nothing goes on by one gap, the first such far side of 256
     /// bases or more is taken after all, joined to the piece with the stretch between as
     /// an insertion beside a deletion: what stands between is then for `through` to weigh
-    /// against the records that hold those bases now.
+    /// against the records that hold those bases now. That is done only where there are
+    /// such records (`weighed`): toward read bases that no record holds nothing was placed
+    /// to weigh against, and the stretch may be an inversion in place that would be lost
+    /// in the gap.
     #[allow(clippy::too_many_arguments)]
     fn reach(
         &self,
@@ -1789,6 +1818,7 @@ impl DnaMapper {
         nested: bool,
         sides: (bool, bool),
         far: bool,
+        weighed: bool,
     ) -> Piece {
         // A seed match past a stop is not always the continuation. Where the read has more or
         // fewer copies of a tandem repeat than the genome, the nearest match is often one of the
@@ -1832,12 +1862,6 @@ impl DnaMapper {
             };
             let ry = (p.qb.saturating_sub(256).max(p.qa + 1).min(q1), ib);
             let y = self.walk1(sc, o, ry, q1, p1, l1, i32::MIN);
-            if self.opt.trace {
-                eprintln!(
-                    "      right of q={} t={}: anchor q={q1} t={p1} len={l1}; piece q[{},{}) t[{},{}) edits={}",
-                    p.qb, p.te, y.qa, y.qb, y.ts, y.te, y.edits
-                );
-            }
             let thin = retries > 0 && y.qb - y.qa < 100 && y.qb < ib;
             // Read and genome both skip a stretch: what the read has there may lie elsewhere or on
             // the other strand, so the two sides stay apart and the stretch is placed on its
@@ -1845,6 +1869,19 @@ impl DnaMapper {
             // places are compared.
             // (a noisy stretch that can be aligned across is joined below like any gap)
             let joined = if thin { None } else { self.join(sc, &p, &y) };
+            if self.opt.trace {
+                eprintln!(
+                    "      right of q={} t={}: anchor q={q1} t={p1} len={l1}; piece q[{},{}) t[{},{}) edits={}; joined={:?}",
+                    p.qb,
+                    p.te,
+                    y.qa,
+                    y.qb,
+                    y.ts,
+                    y.te,
+                    y.edits,
+                    joined.as_ref().map(|j| (j.qa, j.qb, j.edits, j.score))
+                );
+            }
             let open = joined
                 .as_ref()
                 .is_none_or(|j| skips(&j.ops) > skips(&p.ops) + skips(&y.ops));
@@ -1860,7 +1897,7 @@ impl DnaMapper {
                 p.more += (beyond - pen).max(0);
                 break;
             }
-            if skip && !spared && spare.is_none() && y.qb - y.qa >= 256 {
+            if skip && weighed && !spared && spare.is_none() && y.qb - y.qa >= 256 {
                 spare = joined.clone();
             }
             match joined {
@@ -1934,7 +1971,7 @@ impl DnaMapper {
                 p.more += (beyond - pen).max(0);
                 break;
             }
-            if skip && !spared && spare.is_none() && x.qb - x.qa >= 256 {
+            if skip && weighed && !spared && spare.is_none() && x.qb - x.qa >= 256 {
                 spare = joined.clone();
             }
             match joined {
@@ -2709,8 +2746,12 @@ impl DnaMapper {
         sc.windows.clear();
         sc.window_cores.clear();
         sc.held = 0;
+        sc.alone = 0;
         let hits = self.map_once(read, sc);
-        let placed = hits.first().map_or(0, |h| h.qe - h.qs);
+        // (without what the first record gained in the second look toward bases that no
+        // record held: the second try is made, and weighed, as it was before that look)
+        let placed = hits.first().map_or(0, |h| (h.qe - h.qs).min(sc.held));
+        let alone = sc.alone as u64;
         // (a read that places for under half its length may be noisier than its qualities say;
         // an end that was aligned and then clipped is an adapter, not noise)
         if sc.held as usize * 2 >= read.len() || sc.drop_cost <= 3 || !self.opt.retry_noisy {
@@ -2752,7 +2793,7 @@ impl DnaMapper {
         // second try looks at few places, and a read of several parts that each align well is
         // not a noisy read.
         let gain = again.first().map_or(0, |h| h.qe - h.qs).saturating_sub(placed) as u64;
-        let loss = cover(&hits).saturating_sub(cover(&again));
+        let loss = cover(&hits).saturating_sub(alone + cover(&again));
         if self.opt.trace {
             eprintln!("  second try: gain={gain} loss={loss}");
         }
@@ -2946,11 +2987,22 @@ impl DnaMapper {
         let slack = 2 * PIECE as i64;
         let gq = y.qa as i64 - x.qb as i64;
         let gt = y.ts as i64 - x.te as i64;
+        // Where the read has more copies of a tandem repeat than the genome, the piece past
+        // them was extended back through the read's further copies along the genome's own:
+        // it begins on genome that `x` holds, by more than the slack that two extensions
+        // meeting are given. As one record the further copies are an insertion: `y` loses
+        // the genome that `x` holds, and the read bases it had there. That is one record
+        // for one event, as a read through a long insertion of any other sequence gets;
+        // but by the score the two records hold more of the read than the one, so this is
+        // a convention and is off unless asked for. The far side must be worth more than
+        // the gap, and one that lies whole on genome that `x` holds is the same stretch
+        // of the genome once more and no continuation.
+        let copies = opt.more_copies && gt < -slack;
         if !(same
             && y.ts > x.ts
             && y.qa > x.qa
             && gq >= -slack
-            && gt >= -slack
+            && (gt >= -slack || copies)
             && gq <= opt.max_gap as i64
             && gt <= opt.max_gap as i64)
         {
@@ -2978,10 +3030,16 @@ impl DnaMapper {
         }
         if yq < x.qb || yt < x.te {
             // nothing of `y` is left
-            return Some(x.clone());
+            if copies && opt.trace {
+                eprintln!("      more copies: nothing left of the far side");
+            }
+            return (!copies).then(|| x.clone());
         }
         rest.extend_from_slice(&y.ops[k..]);
         let (gq, gt) = (yq - x.qb, yt - x.te);
+        if copies && gq > opt.max_gap {
+            return None;
+        }
         let mut ops = x.ops.clone();
         // What lies between: aligned when both sides are short, else an insertion and a deletion.
         let mut closed = false;
@@ -3036,13 +3094,29 @@ impl DnaMapper {
             push(&mut ops, c >> 4, c & 15);
         }
         let edits = edits_of(&ops);
+        let score = score_of(&ops, sc.edit_cost);
+        if copies && score <= x.score.max(y.score) {
+            if opt.trace {
+                eprintln!(
+                    "      more copies: insertion={gq} score={score} of {} and {}: not joined",
+                    x.score, y.score
+                );
+            }
+            return None;
+        }
+        if copies && opt.trace {
+            eprintln!(
+                "      more copies: insertion={gq} score={score} of {} and {}: joined",
+                x.score, y.score
+            );
+        }
         Some(Piece {
             o: x.o,
             qa: x.qa,
             qb: y.qb,
             ts: x.ts,
             te: y.te,
-            score: score_of(&ops, sc.edit_cost),
+            score,
             ops,
             edits,
             votes: x.votes.max(y.votes),
@@ -3091,6 +3165,8 @@ impl DnaMapper {
                     x.tied[1] || y.tied[1] || tie(other, other.rival_over),
                 ]
             },
+            alone: x.alone + y.alone,
+            late: x.late + y.late,
             apart: if x.score >= y.score {
                 x.apart.clone()
             } else {
@@ -3127,6 +3203,14 @@ impl DnaMapper {
     /// that crosses to a later stretch by one long insertion from taking the place of a
     /// record that fits the bases between.
     ///
+    /// Two more things are tried the same way and weighed by the same rule. A record
+    /// further along the line, with another record between, is the far side found
+    /// already: it was placed on its own, and the join of neighbours passed it over
+    /// because of the record between. And toward read bases that no record holds (an end
+    /// of the read long enough to be placed on its own) the search is made as well, in the
+    /// first try of a read: the rest of a read can go unplaced because the placements
+    /// spent all the read had on other places, although its line goes on by one gap.
+    ///
     /// What the mapping quality is made from comes from the strongest record that went
     /// into the new one along its line. A record replaced that lay elsewhere is a rival:
     /// it was a place for a part of the same bases. Where it was the stronger, the
@@ -3134,8 +3218,17 @@ impl DnaMapper {
     /// lead is the lead over it; where the piece was the stronger, its lead stands, up to
     /// the lead over the record replaced.
     fn through(&self, sc: &mut DnaScratch, len: u32, out: &mut Vec<Piece>) {
-        if out.len() < 2 {
+        // (not in the second try of a read as a noisy one: at its costs any stretch of
+        // the read gains along any line)
+        let ends = self.opt.through_ends && !sc.again;
+        if out.len() < 2 && !ends {
             return;
+        }
+        if ends {
+            // (cells of its own, a quarter of what the placements may spend: they search
+            // for places, and a read with many spends all it has on them; this search goes
+            // only along a line that is the read's already)
+            sc.budget = sc.budget.max(sc.cells + self.opt.cells_per_base / 4 * len as u64);
         }
         let ix = &*self.index;
         let seq = |p: &Piece| {
@@ -3154,108 +3247,151 @@ impl DnaMapper {
             for fwd in [true, false] {
                 let (a, b) = seq(&out[i]);
                 let beside = if fwd { i + 1 < out.len() } else { i > 0 };
-                if !beside || (if fwd { len - b } else { a }) < self.opt.min_rest {
+                let rest = if fwd { len - b } else { a };
+                // (toward an end of the read that no record holds: only one long enough to
+                // have been placed on its own)
+                if rest < self.opt.min_rest || (!beside && !(ends && rest >= self.opt.min_end_rest)) {
                     continue;
                 }
                 tries += 1;
                 let right = fwd == (out[i].o == 0);
-                let mut ext = self.reach(
-                    sc,
-                    out[i].o,
-                    (0, len),
-                    out[i].clone(),
-                    i32::MIN,
-                    true,
-                    (right, !right),
-                    true,
-                );
-                let p = &out[i];
-                let (ea, eb) = seq(&ext);
-                // (the read bases gained, and what they are worth along this line)
-                let r = if fwd { (b, eb) } else { (ea, a) };
-                let gain = ext.score - p.score;
-                if self.opt.trace {
-                    eprintln!(
-                        "  through: record {i} o={} [{a},{b}) to [{ea},{eb}) gain={gain}",
-                        p.o
-                    );
+                // The record as the longer search extends it; and the record joined to each
+                // record further along its line that has another between them, the nearest
+                // first. Such a record is the far side already found: placed on its own, it
+                // was not joined because another record holds read bases between the two.
+                let mut exts = vec![(
+                    self.reach(
+                        sc,
+                        out[i].o,
+                        (0, len),
+                        out[i].clone(),
+                        i32::MIN,
+                        true,
+                        (right, !right),
+                        true,
+                        beside,
+                    ),
+                    None,
+                )];
+                if self.opt.through_records {
+                    let mut j = i;
+                    for step in 1.. {
+                        j = if fwd { j + 1 } else { j.wrapping_sub(1) };
+                        if j >= out.len() {
+                            break;
+                        }
+                        if step < 2 {
+                            continue;
+                        }
+                        let joined = if right {
+                            self.join(sc, &out[i], &out[j])
+                        } else {
+                            self.join(sc, &out[j], &out[i])
+                        };
+                        exts.extend(joined.map(|x| (x, Some(j))));
+                    }
                 }
-                if r.1 <= r.0 || gain <= 0 {
-                    continue;
-                }
-                let events = within(&ext, len, r, sc.edit_cost).1;
-                // What the other records make of those bases, how many they are, and their
-                // differences; the strongest of them on this line, and elsewhere.
-                let (mut now, mut records, mut differences) = (0i32, 0i32, 0u32);
-                let (mut on, mut off) = (i, 0i32);
-                let mut whole = true;
-                for (j, z) in out.iter().enumerate() {
-                    let (za, zb) = seq(z);
-                    let held = zb.min(r.1).saturating_sub(za.max(r.0));
-                    if j == i || held == 0 {
+                let mut chosen = None;
+                for (mut ext, far) in exts {
+                    let p = &out[i];
+                    let (ea, eb) = seq(&ext);
+                    // (the read bases gained, and what they are worth along this line)
+                    let r = if fwd { (b, eb) } else { (ea, a) };
+                    let gain = ext.score - p.score;
+                    if self.opt.trace {
+                        eprintln!(
+                            "  through: record {i} o={} [{a},{b}) to [{ea},{eb}) gain={gain}",
+                            p.o
+                        );
+                    }
+                    if r.1 <= r.0 || gain <= 0 {
                         continue;
                     }
-                    let spans = z.ts < ext.te && ext.ts < z.te && ix.locate(z.ts).0 == ix.locate(ext.ts).0;
-                    if zb - za - held >= self.opt.min_rest || (z.o != ext.o && spans) {
-                        whole = false;
+                    let events = within(&ext, len, r, sc.edit_cost).1;
+                    // What the other records make of those bases, how many they are, and their
+                    // differences; the strongest of them on this line, and elsewhere.
+                    let (mut now, mut records, mut differences) = (0i32, 0i32, 0u32);
+                    let (mut on, mut off) = (i, 0i32);
+                    let mut whole = true;
+                    for (j, z) in out.iter().enumerate() {
+                        let (za, zb) = seq(z);
+                        let held = zb.min(r.1).saturating_sub(za.max(r.0));
+                        if j == i || held == 0 {
+                            continue;
+                        }
+                        let spans =
+                            z.ts < ext.te && ext.ts < z.te && ix.locate(z.ts).0 == ix.locate(ext.ts).0;
+                        if zb - za - held >= self.opt.min_rest || (z.o != ext.o && spans) {
+                            whole = false;
+                        }
+                        let (score, events) = within(z, len, r, sc.edit_cost);
+                        now += score;
+                        differences += events + 1;
+                        records += 1;
+                        if z.o != ext.o || !spans {
+                            off = off.max(z.score);
+                        } else if z.score > out[on].score {
+                            on = j;
+                        }
                     }
-                    let (score, events) = within(z, len, r, sc.edit_cost);
-                    now += score;
-                    differences += events + 1;
-                    records += 1;
-                    if z.o != ext.o || !spans {
-                        off = off.max(z.score);
-                    } else if z.score > out[on].score {
-                        on = j;
+                    if self.opt.trace {
+                        eprintln!(
+                            "    now={now} records={records} whole={whole} events={events} differences={differences}"
+                        );
                     }
-                }
-                if self.opt.trace {
-                    eprintln!(
-                        "    now={now} records={records} whole={whole} events={events} differences={differences}"
-                    );
-                }
-                if !whole || gain < now - charge * records || (records > 0 && events > differences) {
-                    continue;
-                }
-                let from = &out[on];
-                ext.votes = from.votes;
-                ext.rival = from.rival;
-                ext.cast = from.cast;
-                ext.untried = from.untried;
-                ext.close = from.close;
-                ext.second = from.second;
-                ext.unique = from.unique;
-                ext.min_occ = from.min_occ;
-                ext.second_far = from.second_far;
-                ext.untried_far = from.untried_far;
-                ext.rival_over = from.rival_over;
-                ext.second_over = from.second_over;
-                ext.untried_over = from.untried_over;
-                ext.edit_lead = from.edit_lead;
-                ext.placed = from.placed;
-                ext.credit = from.credit;
-                ext.tied = from.tied;
-                ext.apart = from.apart.clone();
-                ext.more = 0;
-                if off > 0 {
-                    let came = (ext.score - ext.placed).max(0);
-                    let (whole, placed, credit, strong) = (ext.score, ext.placed, ext.credit, from.score);
-                    let after = move |rival: i32| {
-                        let lead = if rival > 0 && off <= strong {
-                            standing(placed, rival, credit, came).min(whole - off)
-                        } else {
-                            whole - off
+                    if !whole || gain < now - charge * records || (records > 0 && events > differences) {
+                        continue;
+                    }
+                    let from = &out[on];
+                    ext.votes = from.votes;
+                    ext.rival = from.rival;
+                    ext.cast = from.cast;
+                    ext.untried = from.untried;
+                    ext.close = from.close;
+                    ext.second = from.second;
+                    ext.unique = from.unique;
+                    ext.min_occ = from.min_occ;
+                    ext.second_far = from.second_far;
+                    ext.untried_far = from.untried_far;
+                    ext.rival_over = from.rival_over;
+                    ext.second_over = from.second_over;
+                    ext.untried_over = from.untried_over;
+                    ext.edit_lead = from.edit_lead;
+                    ext.placed = from.placed;
+                    ext.credit = from.credit;
+                    ext.tied = from.tied;
+                    ext.apart = from.apart.clone();
+                    ext.more = 0;
+                    if records == 0 {
+                        ext.alone = out[i].alone + (r.1 - r.0);
+                        ext.late = out[i].late + (r.1 - r.0);
+                    } else if let Some(j) = far {
+                        let before = |z: &Piece| (z.qb - z.qa).saturating_sub(z.late);
+                        ext.late = (ext.qb - ext.qa).saturating_sub(before(&out[i]).max(before(&out[j])));
+                    }
+                    if off > 0 {
+                        let came = (ext.score - ext.placed).max(0);
+                        let (whole, placed, credit, strong) = (ext.score, ext.placed, ext.credit, from.score);
+                        let after = move |rival: i32| {
+                            let lead = if rival > 0 && off <= strong {
+                                standing(placed, rival, credit, came).min(whole - off)
+                            } else {
+                                whole - off
+                            };
+                            (whole - lead).max(1)
                         };
-                        (whole - lead).max(1)
-                    };
-                    (ext.rival, ext.rival_over) = (after(ext.rival), after(ext.rival_over));
-                    // (a place for another part that counted for nothing still counts for
-                    // nothing: the record replaced is in `rival_over` now)
-                    for e in ext.apart.iter_mut().filter(|e| e.rival > 0) {
-                        e.rival = after(e.rival);
+                        (ext.rival, ext.rival_over) = (after(ext.rival), after(ext.rival_over));
+                        // (a place for another part that counted for nothing still counts for
+                        // nothing: the record replaced is in `rival_over` now)
+                        for e in ext.apart.iter_mut().filter(|e| e.rival > 0) {
+                            e.rival = after(e.rival);
+                        }
+                        (ext.placed, ext.credit) = (ext.score, 0);
                     }
-                    (ext.placed, ext.credit) = (ext.score, 0);
+                    chosen = Some((ext, r));
+                    break;
                 }
+                let Some((ext, r)) = chosen else { continue };
                 out[i] = ext;
                 // (the records replaced go, and `i` stays with the new one)
                 let (at, mut j) = (i, 0);
@@ -3855,6 +3991,7 @@ impl DnaMapper {
         // (the score of the best record so far, and the read bases it held before its ends
         // were clipped)
         let mut held = (i32::MIN, 0u32);
+        sc.alone = out.iter().map(|p| p.alone).sum();
         for mut p in out {
             // The lead over the rival is that of the alignments as they were compared. What
             // stood against the rival then included what the line was thought to be worth
@@ -3928,7 +4065,7 @@ impl DnaMapper {
             let (qspan, _) = spans(&p.ops);
             let score = qspan as i32 - sc.edit_cost * (mism + gaps) as i32;
             if score > held.0 {
-                held = (score, whole);
+                held = (score, whole.saturating_sub(p.late));
             }
             if p.rival > 0 {
                 p.rival = (score - lead).max(1);
@@ -5565,6 +5702,101 @@ mod tests {
         m.opt.through = false;
         let hits = m.map(&read, &mut sc);
         assert!(hits.len() > 1 && hits[0].reverse, "{hits:?}");
+    }
+
+    #[test]
+    fn a_record_is_tried_on_with_the_records_further_along_its_line() {
+        let g = random(200_000, 31);
+        let mut m = mapper(&g);
+        m.opt.through_ends = false;
+        // 2 kb, 600 bases that lie elsewhere, 2 kb more along the line
+        let read = [&g[30_000..32_000], &g[150_000..150_600], &g[32_000..34_000]].concat();
+        let mut sc = DnaScratch::default();
+        assert!(m.prepare(&read, &mut sc));
+        m.tune(&mut sc, 0.0);
+        // (nothing is left to spend, so no seed match past a stop extends: the far side
+        // is known only as a record)
+        (sc.cells, sc.budget) = (0, 0);
+        let parts = || {
+            vec![
+                matched(0, 30_000, 2000),
+                matched(2000, 150_000, 600),
+                matched(2600, 32_000, 2000),
+            ]
+        };
+        let mut out = parts();
+        m.through(&mut sc, read.len() as u32, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].ops, vec![2000 << 4 | M, 600 << 4 | I, 2000 << 4 | M]);
+        // (the place of the bases between was a place for a part of the read: the rival)
+        assert!(out[0].rival_over > 0 && out[0].rival_over < out[0].score);
+        m.opt.through_records = false;
+        let mut out = parts();
+        m.through(&mut sc, read.len() as u32, &mut out);
+        assert_eq!(out.len(), 3);
+    }
+
+    #[test]
+    fn a_record_is_tried_on_toward_read_bases_that_no_record_holds() {
+        let g = random(200_000, 37);
+        let mut m = mapper(&g);
+        // 3 kb, 1.5 kb that the genome lacks, 3 kb more along the line
+        let read = [&g[30_000..33_000], &random(1500, 38)[..], &g[33_000..36_000]].concat();
+        let mut sc = DnaScratch::default();
+        assert!(m.prepare(&read, &mut sc));
+        m.tune(&mut sc, 0.0);
+        // the placements spent what the read had, and only its first part is on record
+        (sc.cells, sc.budget) = (1000, 1000);
+        let mut out = vec![matched(0, 30_000, 3000)];
+        m.through(&mut sc, read.len() as u32, &mut out);
+        assert_eq!(out.len(), 1);
+        let p = &out[0];
+        assert_eq!((p.qa, p.qb, p.ts, p.te), (0, 7500, 30_000, 36_000));
+        assert_eq!(p.ops, vec![3000 << 4 | M, 1500 << 4 | I, 3000 << 4 | M]);
+        // without it, and in the second try of a read as a noisy one, the record stays
+        m.opt.through_ends = false;
+        let mut out = vec![matched(0, 30_000, 3000)];
+        m.through(&mut sc, read.len() as u32, &mut out);
+        assert_eq!(out[0].qb, 3000);
+        m.opt.through_ends = true;
+        sc.again = true;
+        m.through(&mut sc, read.len() as u32, &mut out);
+        assert_eq!(out[0].qb, 3000);
+        // a far side past a stretch that read and genome both skip is not taken where no
+        // record holds the stretch: here it is an inversion in place, not yet placed
+        let read = [
+            &g[30_000..33_000],
+            &revcomp(&g[33_000..35_000])[..],
+            &g[35_000..38_000],
+        ]
+        .concat();
+        let mut sc = DnaScratch::default();
+        assert!(m.prepare(&read, &mut sc));
+        m.tune(&mut sc, 0.0);
+        let mut out = vec![matched(0, 30_000, 3000)];
+        m.through(&mut sc, read.len() as u32, &mut out);
+        assert_eq!((out.len(), out[0].qb), (1, 3000));
+    }
+
+    #[test]
+    fn copies_that_the_read_has_more_of_can_be_an_insertion() {
+        let g = random(20_000, 41);
+        let mut m = mapper(&g);
+        let mut sc = DnaScratch {
+            edit_cost: 4,
+            ..Default::default()
+        };
+        // the read holds 1.5 kb of the genome twice in a row: its first part ends with
+        // them and its second begins with them
+        let (x, y) = (matched(0, 1000, 3500), matched(3500, 3000, 3500));
+        m.opt.more_copies = false;
+        assert!(m.join(&mut sc, &x, &y).is_none());
+        m.opt.more_copies = true;
+        let j = m.join(&mut sc, &x, &y).unwrap();
+        assert_eq!(j.ops, vec![3500 << 4 | M, 1500 << 4 | I, 2000 << 4 | M]);
+        assert_eq!((j.qa, j.qb, j.ts, j.te), (0, 7000, 1000, 6500));
+        // a second part that lies whole on genome the first holds is no continuation
+        assert!(m.join(&mut sc, &x, &matched(3500, 2000, 1500)).is_none());
     }
 
     #[test]
