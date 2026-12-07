@@ -107,6 +107,7 @@ fn main() -> anyhow::Result<()> {
     opt.gap_events = std::env::var("DNA_NO_GAP_EVENTS").is_err();
     opt.twin_places = std::env::var("DNA_NO_TWIN").is_err();
     opt.part_rivals = std::env::var("DNA_NO_PART_RIVALS").is_err();
+    opt.joined_parts = std::env::var("DNA_NO_JOINED_PARTS").is_err();
     if let Some(v) = std::env::var("DNA_DIVERGENCE")
         .ok()
         .and_then(|v| v.parse::<f32>().ok())
