@@ -16,6 +16,11 @@
     `--hard-clip` is given. `-R`/`--rg` sets a read group.
   - An end of a read that does not align (an adapter that was not trimmed, a noisy tail) is
     soft-clipped, as a local alignment would leave it.
+  - A read that came out in several records is looked at once more: a record that goes on
+    along its own line through the bases of the records beside it, past a long insertion
+    for example, takes their place when it explains those bases as well. A read with a long
+    insertion in a repeat then stays in one record where a copy of the repeat elsewhere
+    took the larger part of it.
   - Input: FASTA/FASTQ (plain or compressed) or BAM, aligned or not. `-y`/`--copy-tags` copies
     the reads' tags (base modifications, for example) to the records.
   - `--divergence auto|<share>`: the mapping qualities allow for a sample that differs from the
