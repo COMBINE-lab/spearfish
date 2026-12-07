@@ -170,6 +170,23 @@ pub struct DnaOptions {
     /// along its own line through the read bases that the records beside it hold, and stands
     /// in for them where it explains those bases as well (see `through`).
     pub through: bool,
+    /// The second try of a read as a noisy one also looks where the first try put it (see
+    /// `place`).
+    pub first_place: bool,
+    /// The two hand-set terms of the mapping quality (see `quality_with`): excess divergence
+    /// in sequence with copies, and untried places with the votes of the chosen one.
+    pub copy_excess: bool,
+    pub peers_doubt: bool,
+    /// The lead over a rival is measured against the alignment's edits with a long gap as
+    /// one event (off, the default: with all of its bases). On keeps more reads that hold
+    /// a structural variant and lie in a repeat, and a few more wrong ones.
+    pub gap_events: bool,
+}
+
+impl DnaOptions {
+    fn doubts(&self) -> (bool, bool, bool) {
+        (self.copy_excess, self.peers_doubt, self.gap_events)
+    }
 }
 
 impl Default for DnaOptions {
@@ -217,6 +234,10 @@ impl Default for DnaOptions {
             keep_ties: true,
             regap: true,
             through: true,
+            first_place: true,
+            copy_excess: true,
+            peers_doubt: true,
+            gap_events: false,
             twin_places: true,
             retry_by_cover: true,
             short_record: 500,
@@ -290,6 +311,11 @@ pub struct DnaHit {
     /// beyond those). The mapping quality of a divergent sample calls a place a toss when
     /// this lead is one base or less.
     pub edit_lead: Option<i32>,
+    /// Places elsewhere that were not tried although their bins had at least four fifths of
+    /// the votes of this one, and the places that were tried for the stretch (this one
+    /// among them).
+    pub peers: u32,
+    pub tries: u32,
     /// The share of the read's bases expected to be wrong: what its qualities say, or
     /// [`DnaOptions::typical_error`] when they say nothing.
     pub error: f32,
@@ -499,6 +525,9 @@ struct Piece {
     untried_over: u32,
     /// See [`DnaHit::edit_lead`].
     edit_lead: Option<i32>,
+    /// See [`DnaHit::peers`] and [`DnaHit::tries`].
+    peers: u32,
+    tries: u32,
     /// What the same line is worth past a stretch that read and genome both skip (kept apart
     /// from the piece; see `walk`).
     more: i32,
@@ -604,6 +633,9 @@ pub struct DnaScratch {
     /// The read bases that the first record of the last try held before its ends were
     /// clipped (0: no record).
     held: u32,
+    /// Where the first try put its best record, while the read is tried again as a noisy
+    /// one: the orientation and the diagonal bins of the record's two ends (see `place`).
+    first: Option<(u32, u32, u32)>,
 }
 
 impl DnaScratch {
@@ -1564,6 +1596,8 @@ impl DnaMapper {
             second_over: 0,
             untried_over: 0,
             edit_lead: None,
+            peers: 0,
+            tries: 0,
             more: 0,
             placed: 0,
             credit: 0,
@@ -2026,14 +2060,34 @@ impl DnaMapper {
         }
         sc.bins.retain(|b| b.n * 8 >= top);
         let strong = sc.bins.len();
+        // A read that is tried again as a noisy one is compared at its two strongest bins
+        // only. Where the first try put it is a place that try preferred to those, after
+        // looking at more: unless the second try looks there too, it can only confirm
+        // itself. A read of a repeat with a partial copy elsewhere shows why: the rare cores
+        // of the partial copy make its bin the strongest, the first try finds a full copy
+        // among the many bins of equal votes, in parts that it has no allowance left to put
+        // together, and the second try, with room for more edits, carries the partial copy
+        // through most of the read and never meets the full one. So the bin of the first
+        // try's best record is tried as well (the strongest bin along that record's line).
+        let wanted = sc
+            .first
+            .filter(|_| sc.again && opt.first_place)
+            .and_then(|(o, lo, hi)| {
+                sc.bins
+                    .iter()
+                    .filter(|b| b.place >> 24 == o && (lo..=hi + 1).contains(&((b.place & 0xff_ffff) + 1)))
+                    .max_by_key(|b| (b.n, std::cmp::Reverse(b.place)))
+                    .copied()
+            });
         // (only the first `MOST_BINS` are looked at, and what follows moves at most two of
         // them: the rest need not be sorted)
         let order = |b: &Bin| (std::cmp::Reverse(b.n), b.place);
         if strong > 2 * MOST_BINS {
             sc.bins.select_nth_unstable_by_key(MOST_BINS + 8, order);
-            sc.bins.truncate(MOST_BINS + 8);
+            sc.bins[..MOST_BINS + 8].sort_unstable_by_key(order);
+        } else {
+            sc.bins.sort_unstable_by_key(order);
         }
-        sc.bins.sort_unstable_by_key(order);
         // A sample of the cores is trusted only when one place holds a good share of the seeds
         // that voted (see `sure` in `map_once`). When no bin does, every core will vote anyway,
         // and extensions from this vote would spend the read's allowance on places that the
@@ -2062,6 +2116,14 @@ impl DnaMapper {
                 }
             }
         }
+        // (the first try's place comes right after the bins that are tried anyway)
+        if let Some(b) = wanted
+            && !sc.bins.iter().take(most).any(|x| x.place == b.place)
+        {
+            sc.bins.retain(|x| x.place != b.place);
+            sc.bins.insert(most.min(sc.bins.len()), b);
+        }
+        let wanted = wanted.map(|b| b.place);
         // (bins past those looked at are untried as well; the strongest of them is the first)
         let mut untried = sc.bins.get(MOST_BINS).map_or(0, |b| b.n);
         let past = untried;
@@ -2115,7 +2177,7 @@ impl DnaMapper {
             // that voted. A long read from sequence the genome lacks has many bins of two or
             // three chance votes, and extending from each finds nothing; a short read has few
             // seeds, and each of its bins counts)
-            if tried.len() >= 2 && n * 20 < cast[o] {
+            if tried.len() >= 2 && n * 20 < cast[o] && wanted != Some(key) {
                 untried = untried.max(n);
                 skipped.push((key, n, lo, hi));
                 note(&this, "weak");
@@ -2146,6 +2208,7 @@ impl DnaMapper {
                 && !(poor && !sc.again && tried.len() < 2 * opt.dense_candidates)
                 && !twin
                 && !contest
+                && wanted != Some(key)
             {
                 untried = untried.max(n);
                 skipped.push((key, n, lo, hi));
@@ -2328,7 +2391,9 @@ impl DnaMapper {
             .filter(|p| apart(p) && p.score + p.more > rival_over)
             .map(|p| (p.o, p.ts, p.te))
             .collect();
+        let tries = tried.len() as u32;
         let mut best = tried.swap_remove(bi);
+        best.tries = tries;
         best.apart = apart_places;
         best.edit_lead = edit_lead;
         best.votes = best.votes.max(twin_votes);
@@ -2416,6 +2481,20 @@ impl DnaMapper {
             .map(|p| (p.o, p.ts, p.te))
             .collect();
         best.apart.extend(more);
+        // (the bins elsewhere that were passed over with at least four fifths of this one's
+        // votes. Of the bins past those looked at, a place has two as a rule, since a seed
+        // counts for its bin and the one before)
+        let peer = |n: u32| n * 5 >= best.votes * 4;
+        best.peers = skipped
+            .iter()
+            .filter(|&&(key, n, ..)| peer(n) && !beside(key))
+            .count() as u32
+            + sc.bins
+                .iter()
+                .skip(MOST_BINS)
+                .filter(|b| peer(b.n) && !beside(b.place))
+                .count()
+                .div_ceil(2) as u32;
         (best.untried_far, best.second_far) = (untried_far, second_far);
         (best.second_over, best.untried_over) = (second_over, untried_over);
         // What the vote alone says about other places: the strongest other bin, tried or
@@ -2479,7 +2558,7 @@ impl DnaMapper {
     /// [`DnaScratch::set_pending`]. `qlen`: the read's length.
     pub fn requalify(&self, hits: &mut Vec<DnaHit>, qlen: u32, sample: f32) {
         for h in hits.iter_mut() {
-            h.mapq = quality(h, qlen, sample);
+            h.mapq = quality_with(h, qlen, sample, self.opt.doubts());
         }
         prune(hits, self.opt.short_record, self.opt.max_gap);
     }
@@ -2566,8 +2645,24 @@ impl DnaMapper {
         }
         self.tune(sc, 0.2);
         sc.again = true;
+        // (the diagonals of the first try's best record at its two ends, as the vote bins them)
+        sc.first = hits.first().map(|h| {
+            let (len, at) = (
+                read.len() as u64,
+                self.index.offsets()[h.rid as usize] as u64 + DIAG0,
+            );
+            let (qa, qb) = if h.reverse {
+                (len - h.qe as u64, len - h.qs as u64)
+            } else {
+                (h.qs as u64, h.qe as u64)
+            };
+            let (a, b) = (at + h.ts as u64 - qa, at + h.te as u64 - qb);
+            let bin = |d: u64| (d / BIN as u64) as u32;
+            (h.reverse as u32, bin(a.min(b)), bin(a.max(b)))
+        });
         let again = self.map_once(read, sc);
         sc.again = false;
+        sc.first = None;
         // (the read bases in any record)
         let cover = |hits: &[DnaHit]| {
             let mut spans: Vec<(u32, u32)> = hits.iter().map(|h| (h.qs, h.qe)).collect();
@@ -2856,6 +2951,8 @@ impl DnaMapper {
             } else {
                 y.edit_lead
             },
+            peers: if x.score >= y.score { x.peers } else { y.peers },
+            tries: if x.score >= y.score { x.tries } else { y.tries },
             more: x.more + y.more,
             placed: if x.score >= y.score { x.placed } else { y.placed },
             credit: if x.score >= y.score { x.credit } else { y.credit },
@@ -3690,6 +3787,8 @@ impl DnaMapper {
                 second_over: p.second_over,
                 untried_over: p.untried_over,
                 edit_lead: p.edit_lead,
+                peers: p.peers,
+                tries: p.tries,
                 error: sc.error,
                 edit_cost: sc.edit_cost,
             });
@@ -3712,7 +3811,7 @@ impl DnaMapper {
         hits.sort_by_key(|h| std::cmp::Reverse(h.score));
         hits[0].supplementary = false;
         for h in hits.iter_mut() {
-            h.mapq = quality(h, len, divergence);
+            h.mapq = quality_with(h, len, divergence, self.opt.doubts());
         }
         hits
     }
@@ -3739,6 +3838,13 @@ impl DnaMapper {
 /// left out (of a primary record: the rest may fit another place whole). A place with a
 /// rival within one edit is written as a toss whatever the model says.
 ///
+/// One term is set by hand and not fitted: in sequence with copies, a read that fits its
+/// place a hundredth worse than its errors explain is doubted much more than elsewhere,
+/// because the reference may lack the read's own copy (see the comment in the function).
+/// So is another: a place is doubted when several places elsewhere had about its votes and
+/// were not tried while a place with more votes was, as for reads of long arrays of units
+/// that are nearly the same.
+///
 /// In a sample that diverges from the reference (`sample` above 0, see
 /// [`DnaOptions::divergence`]) divergence counts only beyond that of the sample, rivals and
 /// votes are those of places for the same read bases ([`DnaHit::rival_over`]), long gaps
@@ -3764,10 +3870,21 @@ impl DnaMapper {
 /// few of the reads kept were wrong, or placed apart from a confident place of those
 /// mappers. Estimates under the second pair, where about one read in twenty is wrong, are
 /// written under 5, since variant callers take reads from 5 up.
-fn quality(h: &DnaHit, qlen: u32, sample: f32) -> u8 {
+fn quality_with(
+    h: &DnaHit,
+    qlen: u32,
+    sample: f32,
+    (copy_excess, peers_doubt, gap_events): (bool, bool, bool),
+) -> u8 {
     const W: [f64; 12] = [
         -0.5039, -4.2138, 2.6049, -2.8589, 1.3322, -0.7746, -0.633, 3.1363, 1.8483, 1.164, 0.76, -2.5834,
     ];
+    /// What excess divergence adds in sequence with copies (see below): set by hand on real
+    /// reads with a known origin, since simulated reads are copies of the reference and do
+    /// not show it.
+    const COPY_EXCESS: f64 = 4.0;
+    /// What untried places with the votes of this one add (see below), set by hand likewise.
+    const PEERS: f64 = 3.0;
     const SCALE: [(f64, f64); 5] = [(0.0, 0.0), (12.0, 4.0), (13.0, 10.0), (17.0, 30.0), (24.0, 60.0)];
     if h.score <= 0 {
         return 0;
@@ -3814,6 +3931,18 @@ fn quality(h: &DnaHit, qlen: u32, sample: f32) -> u8 {
     let steady = aligned * 2.0 >= qlen as f64 && in_gaps <= 0.05;
     let noise = if sample > 0.0 && steady {
         ((divergence - sample as f64) * aligned).clamp(0.0, h.edits as f64)
+    } else if gap_events {
+        // (a long insertion or deletion of the sample is one event, and counts here what
+        // it costs in the score that the lead is a difference of: counted by its bases, one
+        // structural variant in the read would drown any lead)
+        h.ops
+            .iter()
+            .map(|c| match c & 15 {
+                X => c >> 4,
+                I | D => place_gap(c >> 4),
+                _ => 0,
+            })
+            .sum::<u32>() as f64
     } else {
         h.edits as f64
     };
@@ -3832,6 +3961,28 @@ fn quality(h: &DnaHit, qlen: u32, sample: f32) -> u8 {
     // scores mean equal alignments; among reads with such a rival, half and more were wrong.)
     // In a divergent sample, so is a rival within one unmatched base.
     let tie = rival > 0 && (lead <= 1.0 || (sample > 0.0 && h.edit_lead.is_some_and(|l| l <= 1)));
+    // Two things the weights above do not hold. One is about reads of sequence that the
+    // genome has several copies of, known by another place that was tried and came within
+    // three tenths of this one's score.
+    //
+    // The read of a copy that the reference lacks goes to the nearest copy the reference
+    // has, and leads the others there by as much as a read at its own place would: the lead
+    // says which copy is nearest, not that the read is from it. What tells the two apart is
+    // how the read fits. One that fits its place a hundredth worse than its errors explain,
+    // with a copy that near, is more likely from a copy that is not there than a diverged
+    // read of this one (the doubt grows from one hundredth to two). A sample that diverges
+    // from the reference does so unevenly, more in some places than its measure says: there
+    // the doubt starts as much further out as the sample diverges. (A strong bin that was
+    // not tried is no such sign: reads of variant-rich sequence with votes elsewhere were
+    // mostly at their own place.)
+    let beyond = 0.01 + sample as f64;
+    let family = rival > 0 && (score - rival_score) * 10.0 < score * 3.0;
+    // Another is about places that were never compared. Where several bins elsewhere had
+    // about the votes of this one and were not tried, while another place had more votes
+    // still, the vote cannot tell the candidates apart and only a few of them were
+    // compared: a lead over those few says little about the rest. Reads of long arrays of
+    // near-identical units are the case.
+    let many_peers = h.peers >= 4 && h.votes < second;
     let x = W[0]
         + W[1] * over_second.min(4.0) / 4.0
         + W[2] * (h.min_occ.clamp(1, 256) as f64).log2() / 8.0
@@ -3843,7 +3994,9 @@ fn quality(h: &DnaHit, qlen: u32, sample: f32) -> u8 {
         + W[8] * excess.min(0.01) / 0.01
         + W[9] * (excess - 0.01).clamp(0.0, 0.03) / 0.03
         + W[10] * (excess - 0.04).clamp(0.0, 0.16) / 0.16
-        + W[11] * share;
+        + W[11] * share
+        + COPY_EXCESS * ((family && copy_excess) as u8 as f64) * ((excess - beyond) / beyond).clamp(0.0, 1.0)
+        + PEERS * ((many_peers && peers_doubt) as u8 as f64);
     let wrong = 1.0 / (1.0 + (-x).exp());
     let q = (-10.0 * wrong.max(1e-7).log10()).max(0.0);
     let k = SCALE.partition_point(|s| s.0 <= q);
@@ -3856,6 +4009,12 @@ fn quality(h: &DnaHit, qlen: u32, sample: f32) -> u8 {
         return written.min(3);
     }
     written
+}
+
+/// [`quality_with`] with both of its hand-set terms, as by default.
+#[cfg(test)]
+fn quality(h: &DnaHit, qlen: u32, sample: f32) -> u8 {
+    quality_with(h, qlen, sample, (true, true, false))
 }
 
 /// The divergence of an alignment beyond what the read's own errors explain: beyond twice
@@ -3971,8 +4130,8 @@ fn cigar_text(h: &DnaHit, qlen: u32, eqx_clip: (u8, u8), out: &mut Vec<u8>) {
 /// votes of the strongest untried place, `nr` close rivals, `sb` votes of the strongest other
 /// place, `u1` seeds that occur once, `mo` fewest occurrences of a seed, `ro`, `so` and `uo` as
 /// `rv`, `sb` and `nu` of places for the same read bases, `de` divergence with each gap counted once,
-/// `er` the error the read claims, `el` the lead in unmatched bases where there is one) and
-/// `cg:Z` (without clips).
+/// `er` the error the read claims, `el` the lead in unmatched bases where there is one, `np`
+/// untried places with about this one's votes, `nt` places tried) and `cg:Z` (without clips).
 pub fn paf_line(ix: &GenomeIndex, name: &str, qlen: u32, h: &DnaHit, out: &mut Vec<u8>) {
     use std::io::Write as _;
     let (qspan, tspan) = spans(&h.ops);
@@ -4017,6 +4176,7 @@ pub fn paf_line(ix: &GenomeIndex, name: &str, qlen: u32, h: &DnaHit, out: &mut V
     if let Some(lead) = h.edit_lead {
         let _ = write!(out, "\tel:i:{lead}");
     }
+    let _ = write!(out, "\tnp:i:{}\tnt:i:{}", h.peers, h.tries);
     out.extend_from_slice(b"\tcg:Z:");
     for (l, op) in merged(&h.ops) {
         cigar_op(l, b"MID"[op as usize], out);
@@ -4897,6 +5057,64 @@ mod tests {
         let mut plain = h.clone();
         plain.edit_lead = None;
         assert_eq!(quality(&h, 12_000, 0.0), quality(&plain, 12_000, 0.0));
+    }
+
+    #[test]
+    fn a_read_that_fits_a_copy_badly_may_be_from_a_copy_that_is_not_there() {
+        // 12 kb with a rival 300 edits behind: a clear lead. At 0.2% from the genome the
+        // place is sure. At 2% the lead is as clear, and the read is 2% from the nearest
+        // copy the genome has: its own copy may be missing.
+        let clean = quality(&rivalled(12_000, 500, 300), 12_000, 0.0);
+        let far = rivalled(12_000, 50, 300);
+        let doubted = quality(&far, 12_000, 0.0);
+        assert!(clean >= 30 && doubted < 10, "{clean} {doubted}");
+        // Without a copy near in score the same divergence is doubted as it always was.
+        let mut alone = far.clone();
+        alone.rival = alone.score / 2;
+        assert_eq!(
+            quality(&alone, 12_000, 0.0),
+            quality_with(&alone, 12_000, 0.0, (false, true, false))
+        );
+        assert!(quality_with(&far, 12_000, 0.0, (false, true, false)) > doubted);
+        // In a sample that is 2% from the genome everywhere, 2% is what the right place
+        // looks like.
+        assert!(quality(&far, 12_000, 0.02) >= 30);
+    }
+
+    #[test]
+    fn a_long_gap_can_count_as_one_event_against_a_lead() {
+        // A rival 40 edits behind a clean place: clear. With a deletion of 3,000 bases in the
+        // read's alignment the lead is the same, and counted against 3,000 more edits it is
+        // nothing; counted against one more event it is worth more.
+        let mut h = rivalled(12_000, 500, 40);
+        let clear = quality(&h, 12_000, 0.0);
+        push(&mut h.ops, 3000, D);
+        h.edits += 3000;
+        h.te += 3000;
+        let by_bases = quality_with(&h, 12_000, 0.0, (true, true, false));
+        let by_events = quality_with(&h, 12_000, 0.0, (true, true, true));
+        assert!(
+            clear >= 30 && by_bases < by_events,
+            "{clear} {by_bases} {by_events}"
+        );
+    }
+
+    #[test]
+    fn a_lead_over_a_few_of_many_equal_candidates_says_little() {
+        // A clear lead over the rival tried, in a place that another led in votes.
+        let mut h = rivalled(12_000, 500, 300);
+        h.second = 14;
+        let few = quality(&h, 12_000, 0.0);
+        // The same with six more places of equal votes that were never compared.
+        h.peers = 6;
+        let many = quality(&h, 12_000, 0.0);
+        assert!(few >= 10 && many < 10, "{few} {many}");
+        // Where this place has the most votes, the others are not its equals.
+        h.second = 12;
+        assert_eq!(
+            quality(&h, 12_000, 0.0),
+            quality(&rivalled(12_000, 500, 300), 12_000, 0.0)
+        );
     }
 
     #[test]
