@@ -966,8 +966,10 @@ fn run<const BACK: bool, const FAST: bool>(
     // The end of the alignment: edits, diagonal (genome position - read position), read position.
     let fin: (usize, i32, i32);
     let mut complete = true;
-    // (the best point so far, for an extension that is given up)
-    let mut best = (first, 0usize, 0i32, first);
+    // (the best point so far, for an extension that is given up: its score, wave and read
+    // position. Its diagonal is looked for only if the extension is given up: the waves
+    // are all kept, and most extensions reach the end of the read)
+    let mut best = (first, 0usize, first);
     // (the furthest read position of the wave at hand)
     let mut far = first;
     // (between two ends: the most edits the alignment may take; only diagonals that can
@@ -988,13 +990,14 @@ fn run<const BACK: bool, const FAST: bool>(
                 }
                 let sc_ = far - edit_cost * s as i32;
                 if sc_ > best.0 {
-                    // (the last diagonal that is that far)
-                    let w = &waves[off(s) + 2..off(s) + 2 * s + 3];
-                    let x = w.iter().rposition(|&v| v as i32 == far).unwrap();
-                    best = (sc_, s, x as i32 - s as i32, far);
+                    best = (sc_, s, far);
                 }
                 if sc_ < best.0 - drop || s >= cap {
-                    fin = (best.1, best.2, best.3);
+                    // (the last diagonal of the best wave that is that far)
+                    let (s, far) = (best.1, best.2);
+                    let w = &waves[off(s) + 2..off(s) + 2 * s + 3];
+                    let x = w.iter().rposition(|&v| v as i32 == far).unwrap();
+                    fin = (s, x as i32 - s as i32, far);
                     complete = false;
                     break;
                 }
