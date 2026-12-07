@@ -3552,6 +3552,14 @@ impl DnaMapper {
                     }
                 }
                 sc.tmp = part;
+                if self.opt.trace {
+                    eprintln!("  regap: gap={gap} read={m} genome={n} band={w} moved={done}");
+                }
+            } else if self.opt.trace {
+                eprintln!(
+                    "  regap: gap={gap} skip={skip} dense={} not aligned",
+                    dense(le, lq) || dense(he, hq - ins)
+                );
             }
             if done {
                 // (on from the start of the piece: the operations have new numbers; a stretch

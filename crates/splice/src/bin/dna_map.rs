@@ -101,6 +101,7 @@ fn main() -> anyhow::Result<()> {
     }
     opt.retry_by_cover = std::env::var("DNA_NO_COVER").is_err();
     opt.through = std::env::var("DNA_NO_THROUGH").is_err();
+    opt.regap = std::env::var("DNA_NO_REGAP").is_err();
     opt.first_place = std::env::var("DNA_NO_FIRST").is_err();
     opt.copy_excess = std::env::var("DNA_COPY_EXCESS").is_ok();
     opt.peers_doubt = std::env::var("DNA_PEERS").is_ok();
