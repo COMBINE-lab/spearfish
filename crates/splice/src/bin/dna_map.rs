@@ -106,6 +106,9 @@ fn main() -> anyhow::Result<()> {
     opt.copy_excess = std::env::var("DNA_COPY_EXCESS").is_ok();
     opt.peers_doubt = std::env::var("DNA_PEERS").is_ok();
     opt.gap_events = std::env::var("DNA_NO_GAP_EVENTS").is_err();
+    opt.more_copies = std::env::var("DNA_MORE_COPIES").is_ok();
+    opt.through_ends = std::env::var("DNA_NO_THROUGH_ENDS").is_err();
+    opt.through_records = std::env::var("DNA_NO_THROUGH_RECORDS").is_err();
     opt.twin_places = std::env::var("DNA_NO_TWIN").is_err();
     opt.part_rivals = std::env::var("DNA_NO_PART_RIVALS").is_err();
     opt.joined_parts = std::env::var("DNA_NO_JOINED_PARTS").is_err();
