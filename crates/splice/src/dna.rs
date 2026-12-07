@@ -3821,6 +3821,10 @@ impl DnaMapper {
 /// left out (of a primary record: the rest may fit another place whole). A place with a
 /// rival within one edit is written as a toss whatever the model says.
 ///
+/// One term is set by hand and not fitted: in sequence with copies, a read that fits its
+/// place a hundredth worse than its errors explain is doubted much more than elsewhere,
+/// because the reference may lack the read's own copy (see the comment in the function).
+///
 /// In a sample that diverges from the reference (`sample` above 0, see
 /// [`DnaOptions::divergence`]) divergence counts only beyond that of the sample, rivals and
 /// votes are those of places for the same read bases ([`DnaHit::rival_over`]), long gaps
@@ -3850,6 +3854,10 @@ fn quality(h: &DnaHit, qlen: u32, sample: f32) -> u8 {
     const W: [f64; 12] = [
         -0.5039, -4.2138, 2.6049, -2.8589, 1.3322, -0.7746, -0.633, 3.1363, 1.8483, 1.164, 0.76, -2.5834,
     ];
+    /// What excess divergence adds in sequence with copies (see below): set by hand on real
+    /// reads with a known origin, since simulated reads are copies of the reference and do
+    /// not show it.
+    const COPY_EXCESS: f64 = 4.0;
     const SCALE: [(f64, f64); 5] = [(0.0, 0.0), (12.0, 4.0), (13.0, 10.0), (17.0, 30.0), (24.0, 60.0)];
     if h.score <= 0 {
         return 0;
@@ -3914,6 +3922,22 @@ fn quality(h: &DnaHit, qlen: u32, sample: f32) -> u8 {
     // scores mean equal alignments; among reads with such a rival, half and more were wrong.)
     // In a divergent sample, so is a rival within one unmatched base.
     let tie = rival > 0 && (lead <= 1.0 || (sample > 0.0 && h.edit_lead.is_some_and(|l| l <= 1)));
+    // One thing the weights above do not hold is about reads of sequence that the genome has
+    // several copies of. Such a read is known by another place that came within three tenths
+    // of this one's score, or by a bin elsewhere that was not tried with a fifth of this
+    // one's votes.
+    //
+    // The read of a copy that the reference lacks goes to the nearest copy the reference
+    // has, and leads the others there by as much as a read at its own place would: the lead
+    // says which copy is nearest, not that the read is from it. What tells the two apart is
+    // how the read fits. One that fits its place a hundredth worse than its errors explain,
+    // in sequence with copies, is more likely from a copy that is not there than a diverged
+    // read of this one (the doubt grows from one hundredth to two). A sample that diverges
+    // from the reference does so unevenly, more in some places than its measure says: there
+    // the doubt starts as much further out as the sample diverges.
+    let beyond = 0.01 + sample as f64;
+    let family =
+        (rival > 0 && (score - rival_score) * 10.0 < score * 3.0) || (untried > 0 && untried * 5 >= h.votes);
     let x = W[0]
         + W[1] * over_second.min(4.0) / 4.0
         + W[2] * (h.min_occ.clamp(1, 256) as f64).log2() / 8.0
@@ -3925,7 +3949,8 @@ fn quality(h: &DnaHit, qlen: u32, sample: f32) -> u8 {
         + W[8] * excess.min(0.01) / 0.01
         + W[9] * (excess - 0.01).clamp(0.0, 0.03) / 0.03
         + W[10] * (excess - 0.04).clamp(0.0, 0.16) / 0.16
-        + W[11] * share;
+        + W[11] * share
+        + COPY_EXCESS * (family as u8 as f64) * ((excess - beyond) / beyond).clamp(0.0, 1.0);
     let wrong = 1.0 / (1.0 + (-x).exp());
     let q = (-10.0 * wrong.max(1e-7).log10()).max(0.0);
     let k = SCALE.partition_point(|s| s.0 <= q);
@@ -4980,6 +5005,26 @@ mod tests {
         let mut plain = h.clone();
         plain.edit_lead = None;
         assert_eq!(quality(&h, 12_000, 0.0), quality(&plain, 12_000, 0.0));
+    }
+
+    #[test]
+    fn a_read_that_fits_a_copy_badly_may_be_from_a_copy_that_is_not_there() {
+        // 12 kb with a rival 300 edits behind: a clear lead. At 0.2% from the genome the
+        // place is sure. At 2% the lead is as clear, and the read is 2% from the nearest
+        // copy the genome has: its own copy may be missing.
+        let clean = quality(&rivalled(12_000, 500, 300), 12_000, 0.0);
+        let far = rivalled(12_000, 50, 300);
+        let doubted = quality(&far, 12_000, 0.0);
+        assert!(clean >= 30 && doubted < 10, "{clean} {doubted}");
+        // Without a copy in sight the same divergence is doubted as it always was, and less.
+        let mut alone = far.clone();
+        (alone.rival, alone.second, alone.votes) = (0, 0, 40);
+        let mut copies = alone.clone();
+        copies.untried = 20;
+        assert!(quality(&alone, 12_000, 0.0) > quality(&copies, 12_000, 0.0));
+        // In a sample that is 2% from the genome everywhere, 2% is what the right place
+        // looks like.
+        assert!(quality(&far, 12_000, 0.02) >= 30);
     }
 
     #[test]
