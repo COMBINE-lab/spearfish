@@ -5762,6 +5762,20 @@ mod tests {
         sc.again = true;
         m.through(&mut sc, read.len() as u32, &mut out);
         assert_eq!(out[0].qb, 3000);
+        // a far side past a stretch that read and genome both skip is not taken where no
+        // record holds the stretch: here it is an inversion in place, not yet placed
+        let read = [
+            &g[30_000..33_000],
+            &revcomp(&g[33_000..35_000])[..],
+            &g[35_000..38_000],
+        ]
+        .concat();
+        let mut sc = DnaScratch::default();
+        assert!(m.prepare(&read, &mut sc));
+        m.tune(&mut sc, 0.0);
+        let mut out = vec![matched(0, 30_000, 3000)];
+        m.through(&mut sc, read.len() as u32, &mut out);
+        assert_eq!((out.len(), out[0].qb), (1, 3000));
     }
 
     #[test]
