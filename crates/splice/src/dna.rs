@@ -489,6 +489,10 @@ struct Piece {
     /// What the same line is worth past a stretch that read and genome both skip (kept apart
     /// from the piece; see `walk`).
     more: i32,
+    /// The score of the piece when its rivals were measured, and how much of what stood
+    /// against them was `more`: see `finish`.
+    placed: i32,
+    credit: i32,
     /// The places tried that hold another part of the read and that `rival` or `second_far`
     /// count and `rival_over` and `second_over` do not: orientation and span on the genome
     /// (see `finish`).
@@ -930,6 +934,15 @@ fn score_of(ops: &[u32], cost: i32) -> i32 {
         }
     }
     paired as i32 - cost * edits as i32
+}
+
+/// The lead of a piece over a rival of score `rival`, once the read's records are made.
+/// When the two were compared the piece stood at `placed` and `credit` besides, for what its
+/// line was thought to be worth past a stretch it skips; `came` is how much of that came
+/// true (in what was joined to the piece, or in other records along its line). Credit that
+/// did not come true is no lead: the rest of the read went elsewhere.
+fn standing(placed: i32, rival: i32, credit: i32, came: i32) -> i32 {
+    (placed - rival - (credit - came).max(0)).max(0)
 }
 
 /// What a gap of `l` bases costs when places are compared, in edits: [`gap_cost`] with the
@@ -1494,6 +1507,8 @@ impl DnaMapper {
             untried_over: 0,
             edit_lead: None,
             more: 0,
+            placed: 0,
+            credit: 0,
             apart: Vec::new(),
         }
     }
@@ -2312,6 +2327,7 @@ impl DnaMapper {
             }
         };
         (best.rival, best.rival_over) = (beside(rival), beside(rival_over));
+        (best.placed, best.credit) = (best.score, best.more);
         best.untried = untried;
         // The votes of a place found after the sample of cores was unsure are counted on the
         // sample's scale: with every core voting, a place leads another by a few seeds on
@@ -2720,6 +2736,8 @@ impl DnaMapper {
                 y.edit_lead
             },
             more: x.more + y.more,
+            placed: if x.score >= y.score { x.placed } else { y.placed },
+            credit: if x.score >= y.score { x.credit } else { y.credit },
             apart: if x.score >= y.score {
                 x.apart.clone()
             } else {
@@ -3025,14 +3043,43 @@ impl DnaMapper {
                 }
             }
         }
+        // (for each record, the scores of the other records that lie along its line: the same
+        // strand of the same sequence, before or after it on read and genome alike, within
+        // the longest gap)
+        let mates: Vec<i32> = (0..out.len())
+            .map(|i| {
+                let p = &out[i];
+                let near = |a: u32, b: u32| {
+                    (b as i64 - a as i64) >= -1024 && (b as i64 - a as i64) <= self.opt.max_gap as i64
+                };
+                out.iter()
+                    .enumerate()
+                    .filter(|&(j, q)| {
+                        j != i
+                            && q.o == p.o
+                            && ix.locate(q.ts).0 == ix.locate(p.ts).0
+                            && ((near(p.qb, q.qa) && near(p.te, q.ts))
+                                || (near(q.qb, p.qa) && near(q.te, p.ts)))
+                    })
+                    .map(|(_, q)| q.score.max(0))
+                    .sum()
+            })
+            .collect();
         // Edits and score of each record, counted on its final operations.
         let mut hits: Vec<DnaHit> = Vec::new();
         // (the score of the best record so far, and the read bases it held before its ends
         // were clipped)
         let mut held = (i32::MIN, 0u32);
         for mut p in out {
-            // (the lead over the rival is that of the alignments as they were compared)
-            let (lead, lead_over) = (p.score - p.rival, p.score - p.rival_over);
+            // The lead over the rival is that of the alignments as they were compared. What
+            // stood against the rival then included what the line was thought to be worth
+            // past a stretch it skips (`more`). That counts only as far as it came true: in
+            // what was joined to the piece since, or in other records along the same line.
+            let came = (p.score - p.placed).max(0) + mates[hits.len()];
+            let (lead, lead_over) = (
+                standing(p.placed, p.rival, p.credit, came),
+                standing(p.placed, p.rival_over, p.credit, came),
+            );
             self.polish(sc, &mut p);
             // Where the reference has another symbol than a base (the index holds some base
             // there), nothing matches: such positions of a match run are mismatches.
@@ -4183,6 +4230,19 @@ mod tests {
         let alone = quality(&hit(ops(&[(600, M)])), 6600, 0.0);
         let inside = quality(&hit(ops(&[(3600, M), (2700, I), (300, M)])), 6600, 0.0);
         assert!(around <= alone && around < inside, "{around} {alone} {inside}");
+    }
+
+    #[test]
+    fn credit_for_a_line_past_a_skip_counts_only_if_it_came_true() {
+        // a piece of 7,800 with 700 more thought to lie past a skip, against a rival of 8,000
+        // (written, as `place` does, beside the piece alone: 7,800 - (8,500 - 8,000))
+        assert_eq!(standing(7800, 7300, 700, 700), 500);
+        assert_eq!(standing(7800, 7300, 700, 2000), 500);
+        // the rest of the read went elsewhere: the rival is the better place of the two
+        assert_eq!(standing(7800, 7300, 700, 0), 0);
+        assert_eq!(standing(7800, 7300, 700, 400), 200);
+        // (no credit, nothing to come true)
+        assert_eq!(standing(7800, 7300, 0, 0), 500);
     }
 
     /// A record of `len` read bases with a mismatch every `every` bases and a rival `lead`
