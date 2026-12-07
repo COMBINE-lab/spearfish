@@ -163,13 +163,10 @@ impl BitArena {
     fn dct_with(&self, i: usize, lh: u64, rh: u64, ll: u32, rl: u32) -> u64 {
         let m = ll.min(rl);
         let x = lh ^ rh;
-        let p = if x != 0 {
-            x.trailing_zeros().min(m)
-        } else if m <= 64 {
-            m
-        } else {
-            return self.dct_slow(i);
-        };
+        // (two equal words count 64 trailing zeros, so the shorter length stands for them;
+        // only strings that agree in a whole word need the further words. No branch on
+        // whether the words are equal: neighbours in a repeat are, now and then)
+        let p = x.trailing_zeros().min(m);
         if p >= 64 {
             return self.dct_slow(i);
         }
