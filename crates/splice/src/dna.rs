@@ -154,6 +154,9 @@ pub struct DnaOptions {
     /// Such a sample also has structure of its own (see [`DnaHit::rival_over`]). See
     /// [`sample_excess`] for how a run measures it.
     pub divergence: f32,
+    /// An end of a record that does not pay for itself is clipped (see `clip`): an adapter
+    /// left on the read, or a noisy tail.
+    pub clip_ends: bool,
 }
 
 impl Default for DnaOptions {
@@ -196,6 +199,7 @@ impl Default for DnaOptions {
             rival_lead: 1.5,
             sample_scale: true,
             divergence: 0.0,
+            clip_ends: true,
             twin_places: true,
             retry_by_cover: true,
             short_record: 500,
@@ -570,6 +574,9 @@ pub struct DnaScratch {
     divergence: Option<f32>,
     /// The sample's divergence is still being measured: see [`DnaScratch::set_pending`].
     pending: bool,
+    /// The read bases that the first record of the last try held before its ends were
+    /// clipped (0: no record).
+    held: u32,
 }
 
 impl DnaScratch {
@@ -923,6 +930,64 @@ fn score_of(ops: &[u32], cost: i32) -> i32 {
 /// other; a longer gap is one event of the sample.
 fn place_gap(l: u32) -> u32 {
     if l <= 50 { l } else { 50 + 10 * (l / 50).ilog2() }
+}
+
+/// What a base and a gap of `l` bases cost where an end of an alignment is weighed, beside a
+/// match that pays 2: a mismatch 4, and a gap the smaller of two affine costs (a short gap
+/// by its length, a long one mostly by its being there). These are the costs of the aligners
+/// whose clipped ends users know.
+const END_MISMATCH: i32 = 4;
+fn end_gap(l: u32) -> i32 {
+    (4 + 2 * l).min(24 + l) as i32
+}
+
+/// Read bases at an end of an alignment within which a clip is looked for: an adapter, a
+/// barcode or a noisy tail is shorter, and a longer stretch that fits badly was a stop of
+/// the extension already.
+const END_REACH: u32 = PIECE as u32;
+/// How far below nothing the score of an end must lie for the end to be clipped, in
+/// mismatches. One mismatch or one short gap a few bases from the end of a read is as often a
+/// variant as an error, and is worth keeping in the alignment; an end that costs more than
+/// two mismatches beyond what its matches pay for is not the genome's sequence.
+const END_SLACK: i32 = 2;
+
+/// The ends of an alignment that do not pay: the operations to take from the start of `ops`
+/// with the read and genome bases they hold, and the same from its end.
+///
+/// An extension that reaches the end of the read takes every base on the way, since it looks
+/// for the fewest edits and not for where to stop. An adapter that was not trimmed, or a
+/// noisy tail, is then written into the genome as a run of mismatches and gaps. Seen from
+/// the end of the read inward, the score of such a stretch falls and never recovers what it
+/// lost, whereas an end at its place gains with every base. So an end is cut where that
+/// score is lowest, if it lies below nothing by more than [`END_SLACK`] mismatches: the end
+/// that a local alignment would report. Only cuts within [`END_REACH`] read bases of the
+/// end are looked at.
+fn clip(ops: &[u32]) -> [(usize, u32, u32); 2] {
+    fn cut(ops: impl Iterator<Item = u32>) -> (usize, u32, u32) {
+        let (mut score, mut low) = (0i32, -END_MISMATCH * END_SLACK - 1);
+        let (mut q, mut t) = (0u32, 0u32);
+        let mut best = (0usize, 0u32, 0u32);
+        for (k, c) in ops.enumerate() {
+            let (l, op) = (c >> 4, c & 15);
+            score += match op {
+                M => 2 * l as i32,
+                X => -END_MISMATCH * l as i32,
+                _ => -end_gap(l),
+            };
+            q += if op == D { 0 } else { l };
+            t += if op == I { 0 } else { l };
+            if q > END_REACH || t > 2 * END_REACH {
+                break;
+            }
+            if score <= low {
+                (low, best) = (score, (k + 1, q, t));
+            }
+        }
+        best
+    }
+    let head = cut(ops.iter().copied());
+    let tail = cut(ops[head.0..].iter().rev().copied());
+    [head, tail]
 }
 
 /// Read and genome bases an operation list covers.
@@ -2330,10 +2395,12 @@ impl DnaMapper {
         sc.kept.clear();
         sc.windows.clear();
         sc.window_cores.clear();
+        sc.held = 0;
         let hits = self.map_once(read, sc);
         let placed = hits.first().map_or(0, |h| h.qe - h.qs);
-        // (a read that places for under half its length may be noisier than its qualities say)
-        if placed as usize * 2 >= read.len() || sc.drop_cost <= 3 || !self.opt.retry_noisy {
+        // (a read that places for under half its length may be noisier than its qualities say;
+        // an end that was aligned and then clipped is an adapter, not noise)
+        if sc.held as usize * 2 >= read.len() || sc.drop_cost <= 3 || !self.opt.retry_noisy {
             return hits;
         }
         self.tune(sc, 0.2);
@@ -2899,6 +2966,9 @@ impl DnaMapper {
         }
         // Edits and score of each record, counted on its final operations.
         let mut hits: Vec<DnaHit> = Vec::new();
+        // (the score of the best record so far, and the read bases it held before its ends
+        // were clipped)
+        let mut held = (i32::MIN, 0u32);
         for mut p in out {
             // (the lead over the rival is that of the alignments as they were compared)
             let (lead, lead_over) = (p.score - p.rival, p.score - p.rival_over);
@@ -2932,6 +3002,21 @@ impl DnaMapper {
                 }
                 p.edits = edits_of(&p.ops);
             }
+            // (ends that do not pay are clipped, and what follows is counted on what is left)
+            let whole = p.qb - p.qa;
+            if self.opt.clip_ends {
+                // A record that would lose half of its bases, or fall under what is reported
+                // at all, is no alignment with an adapter beside it: the read fits the place
+                // badly throughout, and the record stays whole for the mapping quality to
+                // say so.
+                let [(n0, q0, t0), (n1, q1, t1)] = clip(&p.ops);
+                let left = whole.saturating_sub(q0 + q1);
+                if n0 + n1 > 0 && left * 2 >= whole && left >= 100.min(len * 4 / 5) {
+                    p.ops.truncate(p.ops.len() - n1);
+                    p.ops.drain(..n0);
+                    (p.qa, p.ts, p.qb, p.te) = (p.qa + q0, p.ts + t0, p.qb - q1, p.te - t1);
+                }
+            }
             let edits = edits_of(&p.ops);
             let mism: u32 = p.ops.iter().filter(|c| *c & 15 == X).map(|c| c >> 4).sum();
             let gaps: u32 = p
@@ -2942,6 +3027,9 @@ impl DnaMapper {
                 .sum();
             let (qspan, _) = spans(&p.ops);
             let score = qspan as i32 - sc.edit_cost * (mism + gaps) as i32;
+            if score > held.0 {
+                held = (score, whole);
+            }
             if p.rival > 0 {
                 p.rival = (score - lead).max(1);
             }
@@ -2981,6 +3069,10 @@ impl DnaMapper {
                 error: sc.error,
                 edit_cost: sc.edit_cost,
             });
+        }
+        sc.held = held.1;
+        if hits.is_empty() {
+            return hits;
         }
         hits.sort_by_key(|h| std::cmp::Reverse(h.score));
         hits[0].supplementary = false;
@@ -3665,6 +3757,69 @@ mod tests {
             assert!(!h.supplementary && h.mapq >= 30);
             check(h, &rd, &g);
         }
+    }
+
+    #[test]
+    fn an_adapter_at_an_end_is_clipped_and_a_variant_near_an_end_is_not() {
+        let g = random(60_000, 1);
+        let m = mapper(&g);
+        let mut sc = DnaScratch::default();
+        // sequence of another kind at both ends of the read, as an adapter left on it
+        let mut read = random(30, 7);
+        read.extend_from_slice(&g[20_000..24_000]);
+        read.extend(random(40, 9));
+        for (rd, reverse) in [(read.clone(), false), (revcomp(&read), true)] {
+            let hits = m.map(&rd, &mut sc);
+            assert_eq!(hits.len(), 1);
+            let h = &hits[0];
+            let (qs, qe) = if reverse { (40, 4040) } else { (30, 4030) };
+            // (a few bases of the adapter may match by chance, at the price of a mismatch)
+            assert!(
+                h.qs.abs_diff(qs) <= 8 && h.qe.abs_diff(qe) <= 8,
+                "{} {}",
+                h.qs,
+                h.qe
+            );
+            assert!(h.ts.abs_diff(20_000) <= 8 && h.te.abs_diff(24_000) <= 8);
+            assert!(h.edits <= 2 && h.reverse == reverse);
+            assert!(matches!(h.ops[0] & 15, M) && matches!(h.ops[h.ops.len() - 1] & 15, M));
+            check(h, &rd, &g);
+        }
+        // one changed base three from an end, and a base missing five from the other: the
+        // read's own differences, which stay in the alignment
+        let mut read = g[30_000..30_005].to_vec();
+        read.extend_from_slice(&g[30_006..34_000]);
+        let n = read.len();
+        read[n - 4] = if read[n - 4] == b'G' { b'T' } else { b'G' };
+        let hits = m.map(&read, &mut sc);
+        let h = &hits[0];
+        assert_eq!(
+            (h.qs, h.qe, h.ts, h.te, h.edits),
+            (0, n as u32, 30_000, 34_000, 2)
+        );
+        check(h, &read, &g);
+        // the rule itself: an end is cut where its score is lowest, within the reach
+        let ops = |v: &[(u32, u32)]| v.iter().map(|&(l, op)| l << 4 | op).collect::<Vec<u32>>();
+        let x = ops(&[
+            (3, M),
+            (2, X),
+            (1, M),
+            (1, I),
+            (2, M),
+            (3, D),
+            (900, M),
+            (1, X),
+            (2, M),
+        ]);
+        assert_eq!(clip(&x), [(6, 9, 11), (0, 0, 0)]);
+        // (a bad stretch further in than the reach is not an end)
+        let x = ops(&[(600, M), (40, X), (600, M)]);
+        assert_eq!(clip(&x), [(0, 0, 0), (0, 0, 0)]);
+        // a read that fits badly throughout stays whole
+        let mut read = g[40_000..40_150].to_vec();
+        read.extend(random(140, 11));
+        let hits = m.map(&read, &mut sc);
+        assert!(hits.is_empty() || hits[0].qe - hits[0].qs >= 150);
     }
 
     #[test]
