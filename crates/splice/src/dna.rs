@@ -163,6 +163,9 @@ pub struct DnaOptions {
     /// A record joined from pieces that were placed apart keeps a tie that one of them had
     /// (see `join`).
     pub keep_ties: bool,
+    /// Long gaps beside a stretch thick with edits are aligned again with the stretch (see
+    /// `regap`).
+    pub regap: bool,
 }
 
 impl Default for DnaOptions {
@@ -208,6 +211,7 @@ impl Default for DnaOptions {
             clip_ends: true,
             own_parts: true,
             keep_ties: true,
+            regap: true,
             twin_places: true,
             retry_by_cover: true,
             short_record: 500,
@@ -2877,6 +2881,176 @@ impl DnaMapper {
         }
     }
 
+    /// Long gaps put where they belong. The extensions count a gap by its length, so in a
+    /// tandem repeat whose copies differ a little, a long insertion or deletion of whole
+    /// copies costs more than running on along the neighbouring copy with a mismatch every
+    /// dozen bases: the extension stays a copy off until the repeat ends, and takes the gap
+    /// there. The stretch between the true place of the gap and that place is then aligned
+    /// off its diagonal. Such a stretch shows: beside a long gap, edits far denser than the
+    /// read's errors, with no clean run among them. Each long gap with such a stretch
+    /// beside it is aligned again together with the stretch (and with further long gaps
+    /// met in it), with gap costs that grow slowly with the length, and the new alignment
+    /// stands if it scores better by those costs.
+    fn regap(&self, sc: &mut DnaScratch, p: &mut Piece) {
+        const LONG: u32 = 50;
+        // (a run of this many matches ends a stretch; a stretch is looked at this far)
+        const CLEAN: u32 = 64;
+        const REACH: u32 = 4096;
+        let long = |c: u32| matches!(c & 15, I | D) && c >> 4 >= LONG;
+        if !p.ops.iter().any(|&c| long(c)) {
+            return;
+        }
+        let ix = &*self.index;
+        let (mm, go, ge) = self.opt.polish_costs;
+        let score = |ops: &[u32]| -> i64 {
+            ops.iter()
+                .map(|&c| {
+                    let l = (c >> 4) as i64;
+                    match c & 15 {
+                        M => 2 * l,
+                        X => -(mm as i64) * l,
+                        _ => -(go as i64 + ge as i64 * l),
+                    }
+                })
+                .sum()
+        };
+        // (edits per base that are no read errors: four times what the read claims, and at
+        // least one base in twenty-five)
+        let dense = |edits: u32, bases: u32| {
+            edits >= 12 && edits as f64 >= bases as f64 * (4.0 * sc.error as f64).max(0.04)
+        };
+        let mut x = 0;
+        // (read and genome position of operation `x`)
+        let (mut q, mut t) = (p.qa, p.ts);
+        while x < p.ops.len() {
+            let c = p.ops[x];
+            if !long(c) {
+                q += if c & 15 == D { 0 } else { c >> 4 };
+                t += if c & 15 == I { 0 } else { c >> 4 };
+                x += 1;
+                continue;
+            }
+            // The stretch to each side: up to a clean run, with further long gaps taken in.
+            // (lo, hi: the operations of the stretch; the read and genome bases before the
+            // gap and from the gap on, and the edits outside long gaps on each side)
+            let (mut lo, mut lq, mut lt, mut le) = (x, 0u32, 0u32, 0u32);
+            while lo > 0 && lq < REACH {
+                let d = p.ops[lo - 1];
+                if d & 15 == M && d >> 4 >= CLEAN {
+                    break;
+                }
+                lq += if d & 15 == D { 0 } else { d >> 4 };
+                lt += if d & 15 == I { 0 } else { d >> 4 };
+                le += if d & 15 == M || long(d) { 0 } else { d >> 4 };
+                lo -= 1;
+            }
+            let (mut hi, mut hq, mut ht, mut he) = (x, 0u32, 0u32, 0u32);
+            while hi < p.ops.len() && hq < REACH + (c >> 4) {
+                let d = p.ops[hi];
+                if d & 15 == M && d >> 4 >= CLEAN {
+                    break;
+                }
+                hq += if d & 15 == D { 0 } else { d >> 4 };
+                ht += if d & 15 == I { 0 } else { d >> 4 };
+                he += if d & 15 == M || long(d) { 0 } else { d >> 4 };
+                hi += 1;
+            }
+            let gap = c >> 4;
+            // (a stretch that read and genome both skip is no gap to move)
+            let skip = p.ops[lo..hi].windows(2).any(|w| long(w[0]) && long(w[1]));
+            let beside =
+                !skip && (dense(le, lq) || dense(he, hq.saturating_sub(if c & 15 == I { gap } else { 0 })));
+            // (how far the path leaves the diagonal of the stretch's start: the band)
+            let (mut off, mut wide) = (0i64, 0i64);
+            for &d in &p.ops[lo..hi] {
+                match d & 15 {
+                    I => off -= (d >> 4) as i64,
+                    D => off += (d >> 4) as i64,
+                    _ => {}
+                }
+                wide = wide.max(off.abs());
+            }
+            let (m, n) = ((lq + hq) as usize, (lt + ht) as usize);
+            let w = wide as usize + 64;
+            let mut done = false;
+            if beside && m > 0 && n > 0 && m.max(n) * w <= 8 << 20 {
+                let (qa, ta) = (q - lq, t - lt);
+                ix.bases(ta, ta + n as u32, &mut sc.gbuf);
+                let a = &sc.codes[p.o][qa as usize..qa as usize + m];
+                let mut part = std::mem::take(&mut sc.tmp);
+                part.clear();
+                if crate::base::affine_scored(&mut sc.ksw, a, &sc.gbuf, w as i32, (mm, go, ge), &mut part) {
+                    // (the kernel writes matches and mismatches alike as M)
+                    let mut fresh: Vec<u32> = Vec::with_capacity(part.len() + 16);
+                    let (mut i, mut j) = (0usize, 0usize);
+                    for &d in &part {
+                        let l = (d >> 4) as usize;
+                        match d & 15 {
+                            M => {
+                                for k in 0..l {
+                                    push(&mut fresh, 1, if a[i + k] == sc.gbuf[j + k] { M } else { X });
+                                }
+                                i += l;
+                                j += l;
+                            }
+                            I => {
+                                push(&mut fresh, l as u32, I);
+                                i += l;
+                            }
+                            _ => {
+                                push(&mut fresh, l as u32, D);
+                                j += l;
+                            }
+                        }
+                    }
+                    // The new alignment must be the old one with its long gaps moved: as many
+                    // of each kind, and far fewer mismatches. Anything else is another reading
+                    // of the stretch (a part that read and genome both skip aligned base
+                    // against base, a long gap in pieces), which is not what is looked for.
+                    let gaps = |ops: &[u32], kind: u32| {
+                        ops.iter().filter(|&&d| d & 15 == kind && d >> 4 >= LONG).count()
+                    };
+                    let mism =
+                        |ops: &[u32]| ops.iter().filter(|&&d| d & 15 == X).map(|d| d >> 4).sum::<u32>();
+                    let old = &p.ops[lo..hi];
+                    if score(&fresh) > score(old)
+                        && gaps(&fresh, I) == gaps(old, I)
+                        && gaps(&fresh, D) == gaps(old, D)
+                        && mism(&fresh) * 2 <= mism(old)
+                    {
+                        // (the runs at the seams join the runs beside them)
+                        let mut ops: Vec<u32> = Vec::with_capacity(p.ops.len() + fresh.len());
+                        for &d in p.ops[..lo].iter().chain(&fresh).chain(&p.ops[hi..]) {
+                            push(&mut ops, d >> 4, d & 15);
+                        }
+                        p.ops = ops;
+                        done = true;
+                    }
+                }
+                sc.tmp = part;
+            }
+            if done {
+                // (on from the start of the piece: the operations have new numbers; a stretch
+                // aligned again has no dense stretch left beside its gaps, or none that the
+                // costs can better)
+                p.edits = edits_of(&p.ops);
+                let (mut k, mut qq, mut tt) = (0, p.qa, p.ts);
+                while qq < q + hq {
+                    let d = p.ops[k];
+                    qq += if d & 15 == D { 0 } else { d >> 4 };
+                    tt += if d & 15 == I { 0 } else { d >> 4 };
+                    k += 1;
+                }
+                (x, q, t) = (k, qq, tt);
+            } else {
+                // (past this gap alone: a later gap of the stretch is looked at in its turn)
+                q += if c & 15 == D { 0 } else { gap };
+                t += if c & 15 == I { 0 } else { gap };
+                x += 1;
+            }
+        }
+    }
+
     /// Indels as callers expect them. The alignment of fewest edits may write one event as
     /// several gaps with matches by chance between them, and puts a gap in a repeat wherever
     /// the search met it. With `polish` 2, each stretch with an indel and another edit within
@@ -2888,6 +3062,9 @@ impl DnaMapper {
             return;
         }
         const CUT: u32 = 8;
+        if self.opt.polish >= 2 && self.opt.regap {
+            self.regap(sc, p);
+        }
         // (first, so that gaps of one event that the search left apart, each at the right end
         // of the same repeat, come together and are aligned again as one)
         self.gather_gaps(sc, p);
@@ -4299,6 +4476,65 @@ mod tests {
             .join(&mut sc, &piece(0, 1000, 3000, 0), &piece(3000, 4000, 1000, 600))
             .unwrap();
         assert!(!j.tied[0]);
+    }
+
+    #[test]
+    fn a_long_gap_taken_late_in_a_repeat_is_put_where_it_belongs() {
+        // 2 kb, ten copies of a unit of 100 bases that differ in 8 bases each, 2 kb
+        let unit = random(100, 21);
+        let copy = |k: u64| {
+            let mut u = unit.clone();
+            let r = random(8, 100 + k);
+            for (j, &b) in r.iter().enumerate() {
+                let at = (j * 12 + (k as usize * 5) % 11) % 100;
+                u[at] = if u[at] == b {
+                    b"ACGT"[(b as usize + 1) & 3]
+                } else {
+                    b
+                };
+            }
+            u
+        };
+        let mut g = random(2000, 22);
+        for k in 0..10 {
+            g.extend(copy(k));
+        }
+        g.extend(random(2000, 23));
+        let m = mapper(&g);
+        // the read has two more copies after the second
+        let mut read = g[..2200].to_vec();
+        read.extend(copy(50));
+        read.extend(copy(51));
+        read.extend_from_slice(&g[2200..]);
+        let mut sc = DnaScratch::default();
+        assert!(m.prepare(&read, &mut sc));
+        sc.error = 0.01;
+        // as an extension leaves it: on along the array a copy off, the insertion at its end
+        let mut ops = vec![2200 << 4 | M];
+        for k in 0..800 {
+            push(&mut ops, 1, if read[2200 + k] == g[2200 + k] { M } else { X });
+        }
+        push(&mut ops, 200, I);
+        push(&mut ops, 2000, M);
+        let mut p = Piece {
+            qa: 0,
+            qb: read.len() as u32,
+            ts: 0,
+            te: g.len() as u32,
+            ops,
+            ..Default::default()
+        };
+        assert!(edits_of(&p.ops) > 250);
+        m.regap(&mut sc, &mut p);
+        // the two copies are the insertion, and nothing else differs
+        // (the gap may sit a few bases on, where the new copies start as the next one does)
+        assert_eq!(p.ops.len(), 3, "{:?}", p.ops);
+        assert_eq!((p.ops[1], p.ops[0] & 15, p.ops[2] & 15), (200 << 4 | I, M, M));
+        assert!((2200..2300).contains(&(p.ops[0] >> 4)));
+        // a gap with nothing wrong beside it stays as it is
+        let before = p.ops.clone();
+        m.regap(&mut sc, &mut p);
+        assert_eq!(p.ops, before);
     }
 
     /// A record of `len` read bases with a mismatch every `every` bases and a rival `lead`
