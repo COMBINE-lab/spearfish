@@ -258,6 +258,17 @@ pub struct DnaHit {
     pub rival_over: i32,
     pub second_over: u32,
     pub untried_over: u32,
+    /// By how many bases this place leads the closest such rival when the two are compared
+    /// by the read bases that each leaves without a match (none: no rival of about the
+    /// same length was tried). The score prices a long gap as one event, so where a long
+    /// insertion or deletion of the sample is aligned as one gap at one copy of a repeat
+    /// and in several pieces at another, or split differently in the two orientations,
+    /// two places that are equally good by their bases differ in score. This count has no
+    /// such steps: mismatches, inserted bases, read bases left out at the ends, and
+    /// deleted bases up to 50 a gap (a longer deletion leaves no read base unmatched
+    /// beyond those). The mapping quality of a divergent sample calls a place a toss when
+    /// this lead is one base or less.
+    pub edit_lead: Option<i32>,
     /// The share of the read's bases expected to be wrong: what its qualities say, or
     /// [`DnaOptions::typical_error`] when they say nothing.
     pub error: f32,
@@ -465,6 +476,8 @@ struct Piece {
     rival_over: i32,
     second_over: u32,
     untried_over: u32,
+    /// See [`DnaHit::edit_lead`].
+    edit_lead: Option<i32>,
     /// What the same line is worth past a stretch that read and genome both skip (kept apart
     /// from the piece; see `walk`).
     more: i32,
@@ -1402,6 +1415,7 @@ impl DnaMapper {
             rival_over: 0,
             second_over: 0,
             untried_over: 0,
+            edit_lead: None,
             more: 0,
         }
     }
@@ -2071,7 +2085,33 @@ impl DnaMapper {
             .map(|p| p.score + p.more)
             .max()
             .unwrap_or(0);
+        // The lead over the rivals counted in unmatched read bases (see `DnaHit::edit_lead`),
+        // against the rivals that hold about as much of the read as the best place does (within
+        // a tenth of its length): a shorter or longer alignment differs by the part it leaves
+        // out or takes in, which the score weighs and this count does not.
+        let unmatched = |p: &Piece| {
+            let long: u32 = p
+                .ops
+                .iter()
+                .filter(|c| *c & 15 == D)
+                .map(|c| (c >> 4).saturating_sub(50))
+                .sum();
+            (p.edits - long + (rb - ra) - (p.qb - p.qa)) as i32
+        };
+        let edit_lead = if tried.len() > 1 {
+            let b = &tried[bi];
+            let (whole, held) = (b.score + b.more, b.qb - b.qa);
+            let mine = unmatched(b);
+            others()
+                .filter(|p| !apart(p) && (p.score + p.more) * 4 >= whole)
+                .filter(|p| (p.qb - p.qa).abs_diff(held) * 10 <= held)
+                .map(|p| unmatched(p) - mine)
+                .min()
+        } else {
+            None
+        };
         let mut best = tried.swap_remove(bi);
+        best.edit_lead = edit_lead;
         best.votes = best.votes.max(twin_votes);
         let (lo, hi) = spans.swap_remove(bi);
         // Which of the other places are this one again, when votes are compared. An alignment
@@ -2583,6 +2623,11 @@ impl DnaMapper {
                 y.second_over
             },
             untried_over: x.untried_over.max(y.untried_over),
+            edit_lead: if x.score >= y.score {
+                x.edit_lead
+            } else {
+                y.edit_lead
+            },
             more: x.more + y.more,
         })
     }
@@ -2932,6 +2977,7 @@ impl DnaMapper {
                 rival_over: p.rival_over,
                 second_over: p.second_over,
                 untried_over: p.untried_over,
+                edit_lead: p.edit_lead,
                 error: sc.error,
                 edit_cost: sc.edit_cost,
             });
@@ -2971,8 +3017,15 @@ impl DnaMapper {
 /// [`DnaOptions::divergence`]) divergence counts only beyond that of the sample, rivals and
 /// votes are those of places for the same read bases ([`DnaHit::rival_over`]), long gaps
 /// count for nothing and a part of the read left out for half: all of these are what such
-/// a sample looks like at the right place. Reads of a donor genome with both divergence
-/// and structural variants, and reads of a sample far from its reference, were the check.
+/// a sample looks like at the right place. Two more things differ there, both about the
+/// lead over a rival. The differences that the sample has from the reference everywhere
+/// are the same at both copies of a repeat, so they are no noise in the lead between the
+/// two: the standard error counts only the events beyond the sample's (for an alignment
+/// that holds half the read or more with little of it in gaps; elsewhere the lead itself
+/// is less sure, and all edits count as before). And a lead in score that is no lead in
+/// unmatched bases ([`DnaHit::edit_lead`]) comes from how long gaps happened to be cut,
+/// and is a tie. Reads of a donor genome with both divergence and structural variants,
+/// and reads of a sample far from its reference, were the check.
 ///
 /// The weights were fitted on simulated HiFi and ONT reads of two human assemblies, half of
 /// them cut to 150 to 8,000 bases, together with real reads of both kinds labelled by two
@@ -3002,7 +3055,6 @@ fn quality(h: &DnaHit, qlen: u32, sample: f32) -> u8 {
     let (score, rival_score) = (h.score as f64, rival.clamp(0, h.score) as f64);
     let has = (rival > 0) as u8 as f64;
     let lead = (score - rival_score) / h.edit_cost.max(1) as f64;
-    let z = has * lead / (2.0 * h.edits as f64 + lead + 1.0).sqrt();
     let aligned = (h.qe - h.qs).max(1) as f64;
     // (a record beside the primary one is a part of the read by its nature)
     let share = if h.supplementary {
@@ -3017,6 +3069,17 @@ fn quality(h: &DnaHit, qlen: u32, sample: f32) -> u8 {
     let excess = (excess_of(divergence, h.error) - sample as f64).max(0.0);
     // (the bases of gaps past the first of each, over the aligned bases)
     let in_gaps = ((h.edits as f64 - divergence * aligned) / aligned).max(0.0);
+    // What the lead is measured against: the edits of the alignment, as many of which may
+    // fall otherwise at the rival. In a divergent sample the sample's own differences fall
+    // alike at both, and only the events beyond them count, where the alignment is one whose
+    // score can be trusted that far: half the read or more, and little of it in gaps.
+    let steady = aligned * 2.0 >= qlen as f64 && in_gaps <= 0.05;
+    let noise = if sample > 0.0 && steady {
+        ((divergence - sample as f64) * aligned).clamp(0.0, h.edits as f64)
+    } else {
+        h.edits as f64
+    };
+    let z = has * lead / (2.0 * noise + lead + 1.0).sqrt();
     // A sample that diverges from the reference differs from it in structure as well: long
     // insertions and deletions, and sequence the reference lacks, which leaves part of a
     // read out of its alignment. There, long gaps say nothing against a place, and a part
@@ -3026,6 +3089,11 @@ fn quality(h: &DnaHit, qlen: u32, sample: f32) -> u8 {
     } else {
         (in_gaps, share)
     };
+    // A rival within one edit is a tie, whatever else speaks for the place: which of the two
+    // is reported is a toss, and the quality says so. (Places are scored alike, so equal
+    // scores mean equal alignments; among reads with such a rival, half and more were wrong.)
+    // In a divergent sample, so is a rival within one unmatched base.
+    let tie = rival > 0 && (lead <= 1.0 || (sample > 0.0 && h.edit_lead.is_some_and(|l| l <= 1)));
     let x = W[0]
         + W[1] * over_second.min(4.0) / 4.0
         + W[2] * (h.min_occ.clamp(1, 256) as f64).log2() / 8.0
@@ -3042,14 +3110,11 @@ fn quality(h: &DnaHit, qlen: u32, sample: f32) -> u8 {
     let q = (-10.0 * wrong.max(1e-7).log10()).max(0.0);
     let k = SCALE.partition_point(|s| s.0 <= q);
     if k == SCALE.len() {
-        return if rival > 0 && lead <= 1.0 { 3 } else { 60 };
+        return if tie { 3 } else { 60 };
     }
     let ((q0, m0), (q1, m1)) = (SCALE[k - 1], SCALE[k]);
     let written = (m0 + (q - q0) * (m1 - m0) / (q1 - q0)) as u8;
-    // A rival within one edit is a tie, whatever else speaks for the place: which of the two
-    // is reported is a toss, and the quality says so. (Places are scored alike, so equal
-    // scores mean equal alignments; among reads with such a rival, half and more were wrong.)
-    if rival > 0 && lead <= 1.0 {
+    if tie {
         return written.min(3);
     }
     written
@@ -3168,7 +3233,8 @@ fn cigar_text(h: &DnaHit, qlen: u32, eqx_clip: (u8, u8), out: &mut Vec<u8>) {
 /// votes of the strongest untried place, `nr` close rivals, `sb` votes of the strongest other
 /// place, `u1` seeds that occur once, `mo` fewest occurrences of a seed, `ro`, `so` and `uo` as
 /// `rv`, `sb` and `nu` of places for the same read bases, `de` divergence with each gap counted once,
-/// `er` the error the read claims) and `cg:Z` (without clips).
+/// `er` the error the read claims, `el` the lead in unmatched bases where there is one) and
+/// `cg:Z` (without clips).
 pub fn paf_line(ix: &GenomeIndex, name: &str, qlen: u32, h: &DnaHit, out: &mut Vec<u8>) {
     use std::io::Write as _;
     let (qspan, tspan) = spans(&h.ops);
@@ -3183,7 +3249,7 @@ pub fn paf_line(ix: &GenomeIndex, name: &str, qlen: u32, h: &DnaHit, out: &mut V
     debug_assert!(qspan == h.qe - h.qs && tspan == h.te - h.ts);
     let _ = write!(
         out,
-        "{name}\t{qlen}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\ttp:A:P\tNM:i:{}\tAS:i:{}\tnv:i:{}\trv:i:{}\tnc:i:{}\tnu:i:{}\tnr:i:{}\tsb:i:{}\tu1:i:{}\tmo:i:{}\tro:i:{}\tso:i:{}\tuo:i:{}\tde:f:{:.5}\ter:f:{:.5}\tcg:Z:",
+        "{name}\t{qlen}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\ttp:A:P\tNM:i:{}\tAS:i:{}\tnv:i:{}\trv:i:{}\tnc:i:{}\tnu:i:{}\tnr:i:{}\tsb:i:{}\tu1:i:{}\tmo:i:{}\tro:i:{}\tso:i:{}\tuo:i:{}\tde:f:{:.5}\ter:f:{:.5}",
         h.qs,
         h.qe,
         if h.reverse { '-' } else { '+' },
@@ -3210,6 +3276,10 @@ pub fn paf_line(ix: &GenomeIndex, name: &str, qlen: u32, h: &DnaHit, out: &mut V
         gap_compressed(&h.ops),
         h.error,
     );
+    if let Some(lead) = h.edit_lead {
+        let _ = write!(out, "\tel:i:{lead}");
+    }
+    out.extend_from_slice(b"\tcg:Z:");
     for (l, op) in merged(&h.ops) {
         cigar_op(l, b"MID"[op as usize], out);
     }
@@ -3825,6 +3895,98 @@ mod tests {
         // (whatever the other part counts as a rival of the whole stretch, it holds none of
         // the bases of this record)
         assert_eq!((h.rival_over, h.second_over, h.untried_over), (0, 0, 0), "{h:?}");
+    }
+
+    /// A record of `len` read bases with a mismatch every `every` bases and a rival `lead`
+    /// edits behind, in a place with no lead in votes.
+    fn rivalled(len: u32, every: u32, lead: i32) -> DnaHit {
+        let mut ops = Vec::new();
+        for _ in 0..len / every {
+            push(&mut ops, every - 1, M);
+            push(&mut ops, 1, X);
+        }
+        let edits = edits_of(&ops);
+        let score = score_of(&ops, 4);
+        DnaHit {
+            te: len,
+            qe: len,
+            ops,
+            edits,
+            score,
+            votes: 12,
+            second: 12,
+            second_over: 12,
+            min_occ: 1,
+            rival: score - 4 * lead,
+            rival_over: score - 4 * lead,
+            error: 0.001,
+            edit_cost: 4,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_lead_in_score_alone_is_a_toss_in_a_divergent_sample() {
+        // 12 kb, 3% from the genome, and a rival 200 edits behind in score.
+        let mut h = rivalled(12_000, 33, 200);
+        let clear = quality(&h, 12_000, 0.03);
+        assert!(clear >= 30, "{clear}");
+        // The same lead with none in unmatched bases is what the cut of a long gap makes.
+        h.edit_lead = Some(0);
+        assert!(quality(&h, 12_000, 0.03) <= 3);
+        h.edit_lead = Some(-40);
+        assert!(quality(&h, 12_000, 0.03) <= 3);
+        // (a lead in both stands; and a sample of the genome's own kind goes by the score)
+        h.edit_lead = Some(150);
+        assert_eq!(quality(&h, 12_000, 0.03), clear);
+        h.edit_lead = Some(0);
+        let mut plain = h.clone();
+        plain.edit_lead = None;
+        assert_eq!(quality(&h, 12_000, 0.0), quality(&plain, 12_000, 0.0));
+    }
+
+    #[test]
+    fn the_differences_of_the_sample_are_no_noise_in_a_lead() {
+        // A rival 40 edits behind a place 3% away: among 360 edits that fall at random a
+        // lead of 40 is little, and in a sample known to be 3% away it is 40 differences
+        // between two copies that the read has all on one side.
+        let h = rivalled(12_000, 33, 40);
+        let unknown = quality(&h, 12_000, 0.001);
+        let known = quality(&h, 12_000, 0.03);
+        assert!(unknown < 10 && known >= 30, "{unknown} {known}");
+        // Not for a record of under half the read, nor for one with much of it in gaps.
+        assert!(quality(&h, 30_000, 0.03) < 10);
+        let mut gapped = h.clone();
+        push(&mut gapped.ops, 900, D);
+        gapped.edits += 900;
+        gapped.te += 900;
+        assert!(quality(&gapped, 12_000, 0.03) < 10);
+        // In a sample of the genome's own kind every edit counts.
+        assert!(quality(&h, 12_000, 0.0) < 10);
+    }
+
+    #[test]
+    fn the_lead_in_unmatched_bases_is_none_without_a_rival_of_the_same_length() {
+        let g = random(300_000, 12);
+        let m = mapper(&g);
+        let mut sc = DnaScratch::default();
+        let hits = m.map(&g[50_000..60_000], &mut sc);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].edit_lead, None);
+        // Two copies of 8 kb, the second with a base changed every 1000: a read of the first
+        // leads the second by those bases, in score and in unmatched bases alike.
+        let mut g2 = random(200_000, 5);
+        let mut copy = g2[40_000..48_000].to_vec();
+        for i in (100..8000).step_by(1000) {
+            copy[i] = if copy[i] == b'A' { b'C' } else { b'A' };
+        }
+        g2[140_000..148_000].copy_from_slice(&copy);
+        let m2 = mapper(&g2);
+        let hits = m2.map(&g2[40_500..47_500], &mut sc);
+        assert_eq!(hits[0].ts, 40_500);
+        let lead = hits[0].edit_lead.expect("the other copy was tried");
+        assert_eq!(lead, 7, "{:?}", hits[0]);
+        assert_eq!(hits[0].score - hits[0].rival_over, 4 * lead);
     }
 
     #[test]
