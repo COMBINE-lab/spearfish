@@ -14,6 +14,8 @@
     with a mapping quality, `NM`, `AS`, `de`, `SA` for reads split over several records, and
     optionally `--md` and `--cs[=short|long]`. Supplementary records are soft-clipped unless
     `--hard-clip` is given. `-R`/`--rg` sets a read group.
+  - An end of a read that does not align (an adapter that was not trimmed, a noisy tail) is
+    soft-clipped, as a local alignment would leave it.
   - Input: FASTA/FASTQ (plain or compressed) or BAM, aligned or not. `-y`/`--copy-tags` copies
     the reads' tags (base modifications, for example) to the records.
   - `--divergence auto|<share>`: the mapping qualities allow for a sample that differs from the
