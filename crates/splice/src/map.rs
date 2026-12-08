@@ -3549,8 +3549,30 @@ impl Mapper {
                     (0, true)
                 };
                 if ties {
-                    for group in sc.hit_keys.chunk_by_mut(|a, b| *a >> 32 == *b >> 32) {
-                        if group.len() > 1 {
+                    let keys = &mut sc.hit_keys[..];
+                    let same = |a: u64, b: u64| (a ^ b) >> 32 == 0;
+                    let mut i = 0;
+                    while i + 1 < keys.len() {
+                        // (hits at one position are few: a stretch of the keys without any
+                        // is found so many keys at a time, and passed over)
+                        let stretch = (i + 33).min(keys.len());
+                        let any = keys[i..stretch]
+                            .windows(2)
+                            .fold(false, |any, w| any | same(w[0], w[1]));
+                        if !any {
+                            i = stretch - 1;
+                            continue;
+                        }
+                        while i + 1 < stretch {
+                            if !same(keys[i], keys[i + 1]) {
+                                i += 1;
+                                continue;
+                            }
+                            let mut end = i + 2;
+                            while end < keys.len() && same(keys[i], keys[end]) {
+                                end += 1;
+                            }
+                            let group = &mut keys[i..end];
                             // Sort equal positions with the original Anchor sort, including its tie order.
                             sc.hits_sorted.clear();
                             sc.hits_sorted.extend(group.iter().map(|&k| Anchor {
@@ -3561,6 +3583,7 @@ impl Mapper {
                             for (k, a) in group.iter_mut().zip(&sc.hits_sorted) {
                                 *k = (*k & 0xffff_ffff_0000_0000) | a.t as u64;
                             }
+                            i = end;
                         }
                     }
                 }
