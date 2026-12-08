@@ -195,8 +195,11 @@ pub struct DnaOptions {
     /// insertion (see `join`). Off, the default: the two stay two records, which by the
     /// score hold more of the read.
     pub more_copies: bool,
-    /// A stretch of an alignment that holds an event is aligned again whole, with the costs
-    /// a gap has when indels are placed (see `stretches`).
+    /// The stretch of an alignment around a long insertion or deletion is aligned again
+    /// with the costs a gap has when indels are placed, so that one event is one gap at
+    /// the same place in every read through it (see `stretches`). Off, the default. Place,
+    /// score and mapping quality of a record are the same either way: only its
+    /// operations change.
     pub event_stretches: bool,
     /// The second look at a read in several records also tries each record on with the
     /// records further along its line (see `through`).
@@ -3616,10 +3619,15 @@ impl DnaMapper {
     /// diagonal before it; so the stretch reaches as far to each side as the bases, a
     /// window at a time, go on matching on the other side's diagonal. In sequence that is
     /// no repeat that is no further than a window; in a tandem repeat it is the repeat.
-    /// The table holds the diagonals that the old alignment runs along with some to each
+    /// From there the stretch goes on for as long as the old alignment is thick with
+    /// edits, which is how an alignment a copy off looks where the copies differ. The
+    /// table holds the diagonals that the old alignment runs along with some to each
     /// side, and all those that a gap of moderate length crosses, where the event may be
     /// two; a long gap may cross from any of them to any other. The new alignment stands
     /// when it scores higher by these costs.
+    ///
+    /// The pass is the last thing done to a record (see `finish`), and reports whether it
+    /// changed the operations.
     fn stretches(&self, sc: &mut DnaScratch, p: &mut Piece) -> bool {
         // (a run of this many matches parts two groups of gaps; a gap this long counts in a
         // group; a gap this long is an event by itself, and so is a group with this many
