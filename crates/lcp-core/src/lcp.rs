@@ -587,6 +587,8 @@ pub(crate) fn parse_rules<T: Ord>(s: &[T], mut emit: impl FnMut(usize, usize)) {
 /// Symbols [`parse_spans`] scans, with their vector mask kernels: a block of 64 interior
 /// positions' LMIN/LMAX and run masks in a few vector compares.
 pub(crate) trait Sym: Ord + Copy {
+    /// The greatest symbol.
+    const MAX: Self;
     /// (core, run, adjacent change) masks of positions `blk..blk + 64`, as the scalar pass computes them.
     ///
     /// # Safety
@@ -608,6 +610,7 @@ pub(crate) trait Sym: Ord + Copy {
 }
 
 impl Sym for u8 {
+    const MAX: u8 = u8::MAX;
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     unsafe fn masks_avx512(s: &[u8], blk: usize) -> (u64, u64, u64) {
@@ -629,6 +632,7 @@ impl Sym for u8 {
 }
 
 impl Sym for u64 {
+    const MAX: u64 = u64::MAX;
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     unsafe fn masks_avx512(s: &[u64], blk: usize) -> (u64, u64, u64) {
@@ -949,6 +953,53 @@ fn spans_avx2<T: Sym>(s: &[T], add: usize, spans: &mut Vec<(usize, usize)>) {
     spans_core::<T, Avx2Masks>(s, add, spans)
 }
 
+/// The scalar pass over positions `blk..end` (at most 64): their (core, run, adjacent change)
+/// masks.
+#[inline(never)]
+fn masks_edge<T: Sym>(s: &[T], blk: usize, end: usize) -> (u64, u64, u64) {
+    let n = s.len();
+    let (mut core, mut run, mut changes) = (0u64, 0u64, 0u64);
+    for i in blk..end {
+        let (a, b, c) = (s[i], s[i + 1], s[i + 2]);
+        let (l, r) = (s[i.saturating_sub(1)], s[(i + 3).min(n - 1)]);
+        // LMIN, or LMAX (needs a symbol on each side); exclusive with each other and RINT.
+        let lmin = (a > b) & (b < c);
+        let lmax = (i > 0) & (i + 3 < n) & (l <= a) & (a < b) & (b > c) & (c >= r);
+        core |= ((lmin | lmax) as u64) << (i - blk);
+        run |= (((a != b) & (b == c)) as u64) << (i - blk);
+        changes |= ((b != c) as u64) << (i - blk);
+    }
+    (core, run, changes)
+}
+
+/// The masks of the block at `blk` where the sequence does not reach one symbol before it and
+/// 67 from it (its first block and its last one, or all of a short sequence): the kernel runs
+/// on a copy of the block that is filled up on both sides with the greatest symbol, and the
+/// bits of positions past the last one that can start a core are dropped. The filling leaves
+/// the masks as the rules give them: an LMAX needs a rise from its first symbol and a fall to
+/// its third, and neither can be the greatest symbol if it is to have a neighbour that is not
+/// below it there, so no LMAX is found at the first position or at the last.
+///
+/// # Safety
+/// `M::simd::<T>()`, and the CPU has the level's features.
+#[inline(always)]
+unsafe fn masks_padded<T: Sym, M: Masks>(s: &[T], blk: usize) -> (u64, u64, u64) {
+    let n = s.len();
+    let mut buf = [T::MAX; 68];
+    let (lo, hi) = (blk.saturating_sub(1), (blk + 67).min(n));
+    let at = lo + 1 - blk;
+    buf[at..at + hi - lo].copy_from_slice(&s[lo..hi]);
+    // SAFETY: as the caller guarantees, and buf[0..68] is in bounds.
+    let (core, run, changes) = unsafe { M::masks(&buf, 1) };
+    let valid = n - 2 - blk;
+    let keep = if valid >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << valid) - 1
+    };
+    (core & keep, run & keep, changes & keep)
+}
+
 #[inline(always)]
 fn spans_core<T: Sym, M: Masks>(s: &[T], add: usize, spans: &mut Vec<(usize, usize)>) {
     let n = s.len();
@@ -958,82 +1009,78 @@ fn spans_core<T: Sym, M: Masks>(s: &[T], add: usize, spans: &mut Vec<(usize, usi
     let m = n - 2;
     // At most two spans per position.
     spans.reserve(2 * n);
-    let base = spans.len();
-    let out = &mut spans.spare_capacity_mut()[..2 * n];
-    let mut cnt = 0;
+    let first = spans.spare_capacity_mut().as_mut_ptr().cast::<(usize, usize)>();
+    // Where the next span goes. The end of the previous core and the positions written carry
+    // `add` already; `usize::MAX` is "no core yet" (it is below no position).
+    let mut out = first;
     let mut prev_end = usize::MAX;
+    // SAFETY (of both uses): each position of the sequence writes at most two of the `2 * n`
+    // reserved slots: the gap filler before its core, kept only if there is a gap, and the
+    // core.
+    macro_rules! emit {
+        ($i:expr, $hi:expr) => {
+            unsafe {
+                out.write((prev_end.wrapping_sub(1), $i + 1));
+                out = out.add((prev_end < $i) as usize);
+                out.write(($i, $hi));
+                out = out.add(1);
+            }
+            prev_end = $hi;
+        };
+    }
+    // The start of a run's core whose end the blocks so far have not shown (`usize::MAX`:
+    // none). No core starts inside a run, so it is still the next core to emit.
+    let mut open = usize::MAX;
     let mut blk = 0;
     while blk < m {
-        let mut end = (blk + 64).min(m);
-        let (mut core, mut run, mut changes) = (0u64, 0u64, 0u64);
-        // Whole interior blocks (every position has a symbol on each side) in SIMD. A short
-        // sequence is all edges if blocks start at multiples of 64, so the first position,
-        // which has no symbol before it, is scanned alone and the blocks start at the
-        // second; and the last block is laid to end three symbols before the end of the
-        // sequence, over positions already done, which are shifted out of its masks.
-        let mut simd = false;
-        if M::simd::<T>() && n >= 68 {
-            if blk == 0 {
-                end = 1;
-            } else if blk + 67 <= n {
-                // SAFETY: the CPU has the level's features (the caller's entry point is
-                // compiled for them), and s[blk - 1..blk + 67] is in bounds.
-                (core, run, changes) = unsafe { M::masks(s, blk) };
-                simd = true;
-            } else if blk + 3 < n {
-                let from = n - 67;
-                // SAFETY: as above; `from >= 1` and s[from - 1..n] is in bounds.
-                let (c, r, ch) = unsafe { M::masks(s, from) };
-                // (`from < blk < from + 64`: the shift is 1 to 63)
-                let done = blk - from;
-                (core, run, changes) = (c >> done, r >> done, ch >> done);
-                end = from + 64;
-                simd = true;
+        // Whole interior blocks (every position has a symbol before it and three after it
+        // in the sequence) straight from the sequence, the others from a copy.
+        let (core, run, changes) = if !M::simd::<T>() {
+            masks_edge(s, blk, (blk + 64).min(m))
+        } else if blk != 0 && blk + 67 <= n {
+            // SAFETY: the CPU has the level's features (the caller's entry point is
+            // compiled for them), and s[blk - 1..blk + 67] is in bounds.
+            unsafe { M::masks(s, blk) }
+        } else {
+            // SAFETY: as above.
+            unsafe { masks_padded::<T, M>(s, blk) }
+        };
+        let at = blk + add;
+        blk += 64;
+        if open != usize::MAX {
+            if changes == 0 {
+                // (the run goes on through this block)
+                continue;
             }
+            // The run ends at the first change: its core takes the symbol after it.
+            let hi = at + changes.trailing_zeros() as usize + 3;
+            emit!(open, hi);
+            open = usize::MAX;
         }
-        for i in (blk..end).filter(|_| !simd) {
-            let (a, b, c) = (s[i], s[i + 1], s[i + 2]);
-            let (l, r) = (s[i.saturating_sub(1)], s[(i + 3).min(n - 1)]);
-            // LMIN, or LMAX (needs a symbol on each side); exclusive with each other and RINT.
-            let lmin = (a > b) & (b < c);
-            let lmax = (i > 0) & (i + 3 < n) & (l <= a) & (a < b) & (b > c) & (c >= r);
-            core |= ((lmin | lmax) as u64) << (i - blk);
-            run |= (((a != b) & (b == c)) as u64) << (i - blk);
-        }
-        let mut bits = core | run;
+        // A core's bit is at or below a change (at a local extremum s[i+1] differs from
+        // s[i+2], so the first change is at the bit itself; for a run it is at the run's
+        // end), except for a run, the last of the block, that ends in a later block or
+        // reaches the end of the sequence (such a run has no right flank and is no core).
+        let shown = u64::MAX.checked_shr(changes.leading_zeros()).unwrap_or(0);
+        let late = (core | run) & !shown;
+        let mut bits = (core | run) & shown;
         while bits != 0 {
             let j = bits.trailing_zeros();
             bits &= bits - 1;
-            let i = blk + j as usize;
-            // At a local extremum s[i+1] differs from s[i+2], so the first
-            // change is at bit j itself. For a run it is at the run's end.
-            let after = changes >> j;
-            let hi = if after != 0 {
-                i + after.trailing_zeros() as usize + 3
-            } else if (run >> j) & 1 != 0 {
-                // Without a change in this block (or without a mask), scan
-                // across the boundary. A terminal run has no right flank.
-                let mut t = i + 2;
-                while t < n && s[t - 1] == s[t] {
-                    t += 1;
-                }
-                if t == n {
-                    continue;
-                }
-                t + 1
-            } else {
-                i + 3
-            };
-            out[cnt].write((prev_end.wrapping_sub(1).wrapping_add(add), i + 1 + add));
-            cnt += (prev_end < i) as usize;
-            out[cnt].write((i + add, hi + add));
-            cnt += 1;
-            prev_end = hi;
+            let i = at + j as usize;
+            let hi = i + (changes >> j).trailing_zeros() as usize + 3;
+            emit!(i, hi);
         }
-        blk = end;
+        if late != 0 {
+            debug_assert!(late & (late - 1) == 0 && late & !run == 0);
+            open = at + late.trailing_zeros() as usize;
+        }
     }
-    // SAFETY: the first `cnt` spare slots were written.
-    unsafe { spans.set_len(base + cnt) };
+    // SAFETY: the slots from `first` up to `out` were written, all within the reserve.
+    unsafe {
+        let cnt = out.offset_from(first) as usize;
+        spans.set_len(spans.len() + cnt);
+    }
 }
 
 #[cfg(test)]
