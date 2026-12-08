@@ -197,7 +197,7 @@ pub struct DnaOptions {
     pub more_copies: bool,
     /// The stretch of an alignment around a long insertion or deletion is aligned again
     /// with the costs a gap has when indels are placed, so that one event is one gap at
-    /// the same place in every read through it (see `stretches`). Off, the default. Place,
+    /// the same place in every read through it (see `stretches`). On, the default. Place,
     /// score and mapping quality of a record are the same either way: only its
     /// operations change.
     pub event_stretches: bool,
@@ -267,7 +267,7 @@ impl Default for DnaOptions {
             peers_doubt: false,
             gap_events: true,
             more_copies: false,
-            event_stretches: false,
+            event_stretches: true,
             through_records: true,
             through_ends: true,
             twin_places: true,

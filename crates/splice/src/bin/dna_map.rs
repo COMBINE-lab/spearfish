@@ -107,7 +107,7 @@ fn main() -> anyhow::Result<()> {
     opt.peers_doubt = std::env::var("DNA_PEERS").is_ok();
     opt.gap_events = std::env::var("DNA_NO_GAP_EVENTS").is_err();
     opt.more_copies = std::env::var("DNA_MORE_COPIES").is_ok();
-    opt.event_stretches = std::env::var("DNA_EVENT_STRETCHES").is_ok();
+    opt.event_stretches = std::env::var("DNA_NO_EVENT_STRETCHES").is_err();
     opt.through_ends = std::env::var("DNA_NO_THROUGH_ENDS").is_err();
     opt.through_records = std::env::var("DNA_NO_THROUGH_RECORDS").is_err();
     opt.twin_places = std::env::var("DNA_NO_TWIN").is_err();
