@@ -187,6 +187,8 @@ pub struct Scratch {
     pairs_done: [bool; 2],
     hits_sorted: Vec<Anchor>,
     templates: Vec<Anchor>,
+    /// Scratch of the listing of loci.
+    runs: Vec<(u64, u32)>,
     chaining: ChainBufs,
     chain: Vec<u32>,
     g1: Vec<u8>,
@@ -598,13 +600,155 @@ fn sort_positions(keys: &mut Vec<u64>) {
     }
 }
 
+/// Seed weights are also added up as whole numbers of this fraction of one, see
+/// [`loci_by_position`].
+const WEIGHT_UNIT: f32 = 65536.0;
+
+/// A seed weight in whole units, never under the weight: cut off below the unit, and one
+/// added. (A seed weighs 40 at most.)
+#[inline]
+fn weight_units(w: f32) -> u32 {
+    (w * WEIGHT_UNIT) as u32 + 1
+}
+
 /// The loci of a read's hits, which are in genome order (`position(i)` is where hit `i` lies,
 /// `seed(i)` its read position and weight): a locus is a run of hits with no step longer
 /// than `max_intron`, and it weighs what its hits weigh, each read position counted once
 /// (`single`: every hit counted). Returns the loci as (weight, first hit, end), the weight
 /// of the heaviest (0 at least) and how many there are. A locus that weighs less than `cut`
-/// times the heaviest before it is counted but not returned.
+/// times the heaviest before it is counted but not returned. `units(i)` is the weight of
+/// hit `i` as [`weight_units`] gives it.
+///
+/// Most loci of a read with many hits are one or two chance hits, far too light to be
+/// returned, and where one ends and the next begins is anybody's guess for the processor.
+/// So the hits are gone through twice. First without a branch ([`locus_runs`]): where each
+/// locus ends and what all its hits weigh together, which is the most it can weigh. Then
+/// locus by locus ([`loci_weighed`]): one that all its hits together do not bring to `cut`
+/// times the heaviest so far, nor to the heaviest itself, is passed over, and only the
+/// others are weighed read position by read position. `runs` is working memory.
+#[allow(clippy::too_many_arguments)]
 fn loci_by_position(
+    len: usize,
+    position: impl Fn(usize) -> u32,
+    seed: impl Fn(usize) -> (u32, f32),
+    units: impl Fn(usize) -> u32,
+    max_intron: u32,
+    single: bool,
+    cut: f32,
+    seen: &mut [u32],
+    runs: &mut Vec<(u64, u32)>,
+) -> (Vec<(f32, usize, usize)>, f32, u32) {
+    if !RUN_HITS.contains(&len) {
+        return loci_plain(len, position, seed, max_intron, single, cut, seen);
+    }
+    locus_runs(len, position, units, max_intron, runs);
+    loci_weighed(len, runs, seed, single, cut, seen)
+}
+
+/// The numbers of hits [`locus_runs`] and [`loci_weighed`] are for (the margin for rounding
+/// in the latter covers no more).
+const RUN_HITS: std::ops::RangeInclusive<usize> = 1..=1 << 22;
+
+/// The loci of `len` hits in genome order ([`RUN_HITS`] says how many it can be), for
+/// [`loci_weighed`]: per locus, in `runs`, the weight in units of all hits up to its end
+/// and the end. (The sum is of whole numbers and never starts again: what the hits of a
+/// locus weigh together is the difference of two sums.) Returns whether two hits lie at one
+/// position.
+fn locus_runs(
+    len: usize,
+    position: impl Fn(usize) -> u32,
+    units: impl Fn(usize) -> u32,
+    max_intron: u32,
+    runs: &mut Vec<(u64, u32)>,
+) -> bool {
+    // Both values are written at every hit, to the entry of the locus the hit is in, and
+    // stand when the next locus begins.
+    runs.clear();
+    runs.resize(len, (0, 0));
+    let (mut last, mut sum, mut before) = (0usize, units(0) as u64, position(0));
+    runs[0] = (sum, 1);
+    let mut ties = false;
+    for i in 1..len {
+        let here = position(i);
+        last += (here - before > max_intron) as usize;
+        ties |= here == before;
+        before = here;
+        sum += units(i) as u64;
+        runs[last] = (sum, i as u32 + 1);
+    }
+    runs.truncate(last + 1);
+    ties
+}
+
+/// The loci that [`locus_runs`] found among `len` hits, weighed: see [`loci_by_position`].
+///
+/// A locus weighs no more than all its hits together, but its weight is a float sum, which
+/// rounding can bring above the true sum by one part in 2^24 per term, and the units of the
+/// hits are whole numbers that are never under the true weights. So the bound a locus has
+/// to stay under to be passed over is lowered by more than that rounding for all the hits
+/// there are.
+fn loci_weighed(
+    len: usize,
+    runs: &[(u64, u32)],
+    seed: impl Fn(usize) -> (u32, f32),
+    single: bool,
+    cut: f32,
+    seen: &mut [u32],
+) -> (Vec<(f32, usize, usize)>, f32, u32) {
+    // What all the hits of a locus must weigh together, in units, for the locus to be
+    // weighed: the lower of `cut` times the heaviest so far and the heaviest (a product that
+    // is no number weighs every locus), less the rounding.
+    let slack = 1.0 + len as f64 / (1u64 << 22) as f64;
+    let least = |best: f32| {
+        let share = cut * best;
+        let lower = if share < best { share } else { best };
+        if share.is_nan() {
+            0
+        } else {
+            (lower as f64 * WEIGHT_UNIT as f64 / slack) as u64
+        }
+    };
+    let mut loci = Vec::new();
+    let (mut best, mut count) = (0.0f32, 0u32);
+    let (mut start, mut sum_before) = (0, 0);
+    let mut floor = least(best);
+    for &(sum, end) in runs {
+        let i = end as usize;
+        count += 1;
+        if sum - sum_before >= floor {
+            let id = count;
+            let mut weight = 0.0;
+            if i - start == 1 {
+                // (one hit: nothing to tell it from, and no mark to leave)
+                weight += seed(start).1;
+            } else {
+                for j in start..i {
+                    let (q, w) = seed(j);
+                    let mark = &mut seen[q as usize];
+                    if *mark != id || single {
+                        *mark = id;
+                        weight += w;
+                    }
+                }
+            }
+            if weight > best {
+                best = weight;
+                floor = least(best);
+            }
+            // (asked this way round so that a product that is no number keeps the locus)
+            let light = weight < cut * best;
+            if !light {
+                loci.push((weight, start, i));
+            }
+        }
+        (start, sum_before) = (i, sum);
+    }
+    (loci, best, count)
+}
+
+/// [`loci_by_position`] hit by hit, weighing every locus: for more hits than [`RUN_HITS`], and
+/// what the tests compare with.
+fn loci_plain(
     len: usize,
     position: impl Fn(usize) -> u32,
     seed: impl Fn(usize) -> (u32, f32),
@@ -3343,6 +3487,7 @@ impl Mapper {
                     };
                     if compact {
                         // Share all fields except position among occurrences of a seed with the same length.
+                        anchor.t = weight_units(anchor.w);
                         sc.templates.push(anchor);
                         for (&t, &tl) in pos.iter().zip(lens) {
                             if tl as u16 != anchor.tl {
@@ -3374,42 +3519,64 @@ impl Mapper {
             };
             let (mut loci, best, all_loci) = if compact {
                 sort_positions(&mut sc.hit_keys);
-                for group in sc.hit_keys.chunk_by_mut(|a, b| *a >> 32 == *b >> 32) {
-                    if group.len() > 1 {
-                        // Sort equal positions with the original Anchor sort, including its tie order.
-                        sc.hits_sorted.clear();
-                        sc.hits_sorted.extend(group.iter().map(|&k| Anchor {
-                            t: k as u32,
-                            ..sc.templates[k as u32 as usize]
-                        }));
-                        sc.hits_sorted.sort_unstable_by_key(|a| a.q);
-                        for (k, a) in group.iter_mut().zip(&sc.hits_sorted) {
-                            *k = (*k & 0xffff_ffff_0000_0000) | a.t as u64;
+                let position = |keys: &[u64], i: usize| (keys[i] >> 32) as u32;
+                let runs = RUN_HITS.contains(&count);
+                // (two hits at one position are rare, and the pass that finds the loci
+                // comes by them on its way)
+                let ties = !runs
+                    || locus_runs(
+                        count,
+                        |i| position(&sc.hit_keys, i),
+                        // (a template has no position: its weight in units is kept there)
+                        |i| sc.templates[sc.hit_keys[i] as u32 as usize].t,
+                        self.opt.max_intron,
+                        &mut sc.runs,
+                    );
+                if ties {
+                    for group in sc.hit_keys.chunk_by_mut(|a, b| *a >> 32 == *b >> 32) {
+                        if group.len() > 1 {
+                            // Sort equal positions with the original Anchor sort, including its tie order.
+                            sc.hits_sorted.clear();
+                            sc.hits_sorted.extend(group.iter().map(|&k| Anchor {
+                                t: k as u32,
+                                ..sc.templates[k as u32 as usize]
+                            }));
+                            sc.hits_sorted.sort_unstable_by_key(|a| a.q);
+                            for (k, a) in group.iter_mut().zip(&sc.hits_sorted) {
+                                *k = (*k & 0xffff_ffff_0000_0000) | a.t as u64;
+                            }
                         }
                     }
                 }
-                loci_by_position(
-                    count,
-                    |i| (sc.hit_keys[i] >> 32) as u32,
-                    |i| {
-                        let a = &sc.templates[sc.hit_keys[i] as u32 as usize];
-                        (a.q, a.w)
-                    },
-                    self.opt.max_intron,
-                    single,
-                    early_cut,
-                    &mut seen,
-                )
+                let seed = |i: usize| {
+                    let a = &sc.templates[sc.hit_keys[i] as u32 as usize];
+                    (a.q, a.w)
+                };
+                if runs {
+                    loci_weighed(count, &sc.runs, seed, single, early_cut, &mut seen)
+                } else {
+                    loci_plain(
+                        count,
+                        |i| position(&sc.hit_keys, i),
+                        seed,
+                        self.opt.max_intron,
+                        single,
+                        early_cut,
+                        &mut seen,
+                    )
+                }
             } else {
                 sort_hits(&mut sc.hits, &mut sc.hit_keys, &mut sc.hits_sorted);
                 loci_by_position(
                     count,
                     |i| sc.hits[i].t,
                     |i| (sc.hits[i].q, sc.hits[i].w),
+                    |i| weight_units(sc.hits[i].w),
                     self.opt.max_intron,
                     single,
                     early_cut,
                     &mut seen,
+                    &mut sc.runs,
                 )
             };
             if trace() {
@@ -7147,5 +7314,60 @@ mod tests {
             assert!(r <= e.max(1), "{n}: {r} {e}");
         }
         assert_eq!(mapq(&[], 1000), 60);
+    }
+
+    #[test]
+    fn loci_in_two_passes_match_the_plain_listing() {
+        let mut st = 0x2545_F491_4F6C_DD1Du64;
+        for round in 0..600 {
+            let len = 1 + (rng(&mut st) % if round % 7 == 0 { 3000 } else { 60 }) as usize;
+            let reads = 1 + (rng(&mut st) % 40) as u32;
+            let max_intron = 1 + (rng(&mut st) % 500) as u32;
+            // few distinct weights, so that sums meet the cut exactly now and then
+            let few = round % 3 == 0;
+            let mut hits: Vec<(u32, u32, f32)> = (0..len)
+                .map(|_| {
+                    let t = (rng(&mut st) % (len as u64 * (1 + round as u64 % 400))) as u32;
+                    let q = (rng(&mut st) % reads as u64) as u32;
+                    let occurrences = 1 + rng(&mut st) % if few { 2 } else { 500 };
+                    let ql = if few { 40 } else { 10 + (rng(&mut st) % 50) as u32 };
+                    (t, q, ql.min(40) as f32 / (1.0 + (occurrences as f32).ln()))
+                })
+                .collect();
+            hits.sort_unstable_by_key(|h| (h.0, h.1));
+            for cut in [0.0, 0.2, 0.4, 0.5, 1.0, 1.5, f32::NAN] {
+                for single in [false, true] {
+                    let mut seen = vec![0u32; reads as usize + 1];
+                    let plain = loci_plain(
+                        len,
+                        |i| hits[i].0,
+                        |i| (hits[i].1, hits[i].2),
+                        max_intron,
+                        single,
+                        cut,
+                        &mut seen,
+                    );
+                    let mut seen = vec![0u32; reads as usize + 1];
+                    let mut runs = Vec::new();
+                    let two = loci_by_position(
+                        len,
+                        |i| hits[i].0,
+                        |i| (hits[i].1, hits[i].2),
+                        |i| weight_units(hits[i].2),
+                        max_intron,
+                        single,
+                        cut,
+                        &mut seen,
+                        &mut runs,
+                    );
+                    assert_eq!(plain.1.to_bits(), two.1.to_bits(), "round {round} cut {cut}");
+                    assert_eq!(plain.2, two.2, "round {round} cut {cut}");
+                    assert_eq!(plain.0.len(), two.0.len(), "round {round} cut {cut}");
+                    for (x, y) in plain.0.iter().zip(&two.0) {
+                        assert_eq!((x.0.to_bits(), x.1, x.2), (y.0.to_bits(), y.1, y.2));
+                    }
+                }
+            }
+        }
     }
 }
