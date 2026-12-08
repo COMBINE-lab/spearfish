@@ -5873,7 +5873,7 @@ impl Mapper {
         m += run(f.q, f.t, true, f.q.min(end));
         let (lq, lt) = (l.q + l.ql as u32, l.t + l.tl as u32);
         m += run(lq, lt, false, (n - lq.min(n)).min(end));
-        let mut pre: Vec<u32> = Vec::new();
+        let (mut near, mut far): (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
         let mut pay = 0f32;
         let mut row: Vec<u32> = Vec::new();
         for (k, a) in chain.iter().enumerate() {
@@ -5925,25 +5925,27 @@ impl Mapper {
                 }
                 continue;
             }
+            // (the genome's bases are taken a stretch at a time: asked for one by one, they
+            // were most of the work here)
+            let left = &read[q0 as usize..(q0 + g) as usize];
+            ix.bases(t0, t0 + g, &mut near);
             if qg == tg {
-                m += (0..g)
-                    .filter(|&i| read[(q0 + i) as usize] == ix.base(t0 + i))
-                    .count() as u32;
+                m += left.iter().zip(&near).filter(|(x, y)| x == y).count() as u32;
                 continue;
             }
-            // matches of the first i bases on the left diagonal, and of the rest on the right one
-            pre.clear();
-            pre.push(0);
-            for i in 0..g {
-                let x = pre[i as usize] + (read[(q0 + i) as usize] == ix.base(t0 + i)) as u32;
-                pre.push(x);
+            // Matches of the first i bases on the left diagonal, and of the rest on the right
+            // one, for the best i: the matches on the right one all count, less those among
+            // the first i, so the best i is where the left diagonal is furthest ahead of the
+            // right one.
+            let right = &read[(b.q - g) as usize..b.q as usize];
+            ix.bases(b.t - g, b.t, &mut far);
+            let (mut ahead, mut most, mut on_right) = (0i32, 0i32, 0u32);
+            for ((x, y), (u, v)) in left.iter().zip(&near).zip(right.iter().zip(&far)) {
+                ahead += (x == y) as i32 - (u == v) as i32;
+                on_right += (u == v) as u32;
+                most = most.max(ahead);
             }
-            let (mut suf, mut best) = (0u32, pre[g as usize]);
-            for i in (0..g).rev() {
-                suf += (read[(b.q - (g - i)) as usize] == ix.base(b.t - (g - i))) as u32;
-                best = best.max(pre[i as usize] + suf);
-            }
-            m += best;
+            m += (on_right as i32 + most) as u32;
         }
         m.saturating_sub(pay as u32)
     }
