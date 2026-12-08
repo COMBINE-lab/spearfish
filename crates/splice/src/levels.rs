@@ -34,7 +34,13 @@ pub(crate) struct Costs {
 }
 
 /// The costs of the table (fixed, so that the compiler multiplies by none of them).
-pub(crate) const COSTS: Costs = Costs { mismatch: 4, q1: 4, e1: 2, q2: 24, e2: 1 };
+pub(crate) const COSTS: Costs = Costs {
+    mismatch: 4,
+    q1: 4,
+    e1: 2,
+    q2: 24,
+    e2: 1,
+};
 
 impl Costs {
     /// What a gap of `l` bases costs.
@@ -261,6 +267,7 @@ fn fill_body(
 }
 
 avx2_variant! {
+    #[allow(clippy::too_many_arguments)]
     fn fill = fill_body, fill_x86(
         layout: &[Layout], a: &[u8], back: &[u8], none: &[i32], r1: &mut [i32], r2: &mut [i32],
         c1: &mut [i32], c2: &mut [i32], h: &mut [i32], step: &mut [u8],
@@ -278,13 +285,7 @@ avx2_variant! {
 /// kept for each row; the same holds down a column. Two costs make two of each. A cell
 /// keeps its score and the kind of its last step; how long a gap was is found on the way
 /// back, by asking which cell of the row or column gives the score.
-pub(crate) fn align(
-    lv: &mut Levels,
-    a: &[u8],
-    g: &[u8],
-    bands: &[Band],
-    ops: &mut Vec<u32>,
-) -> Option<i32> {
+pub(crate) fn align(lv: &mut Levels, a: &[u8], g: &[u8], bands: &[Band], ops: &mut Vec<u32>) -> Option<i32> {
     let c = COSTS;
     let (m, n) = (a.len(), g.len());
     lv.layout.clear();
@@ -292,7 +293,12 @@ pub(crate) fn align(
     for &band in bands {
         let (ka, kb, ia, ib) = band;
         let width = ((kb - ka) / 2 + 1) as usize;
-        lv.layout.push(Layout { band, first: 2 * ia as i64 + ka, width, start: size });
+        lv.layout.push(Layout {
+            band,
+            first: 2 * ia as i64 + ka,
+            width,
+            start: size,
+        });
         size += (2 * (ib - ia) + (kb - ka) as usize + 1) * width;
         widest = widest.max(width);
     }
@@ -319,7 +325,18 @@ pub(crate) fn align(
     let [r1, r2] = &mut lv.rows;
     let [c1, c2] = &mut lv.cols;
     (r1[0], r2[0], c1[n], c2[n]) = (0, 0, 0, 0);
-    fill(&lv.layout, a, &lv.back, &lv.none, r1, r2, c1, c2, &mut lv.h, &mut lv.step);
+    fill(
+        &lv.layout,
+        a,
+        &lv.back,
+        &lv.none,
+        r1,
+        r2,
+        c1,
+        c2,
+        &mut lv.h,
+        &mut lv.step,
+    );
     let score = lv.h[last];
     if score <= NEG / 2 {
         return None;
@@ -370,7 +387,9 @@ mod tests {
     fn random(n: usize, mut x: u64) -> Vec<u8> {
         (0..n)
             .map(|_| {
-                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 (x >> 33) as u8 & 3
             })
             .collect()
@@ -466,7 +485,13 @@ mod tests {
         let got = align(&mut lv, &a, &g, &bands, &mut ops).unwrap();
         assert_eq!(got, 2 * 398 - 2 * 4 - (24 + 300));
         assert_eq!(got, scored(&a, &g, &ops, COSTS));
-        assert_eq!(ops.iter().filter(|&&o| o & 15 == D).map(|o| o >> 4).collect::<Vec<_>>(), [300]);
+        assert_eq!(
+            ops.iter()
+                .filter(|&&o| o & 15 == D)
+                .map(|o| o >> 4)
+                .collect::<Vec<_>>(),
+            [300]
+        );
         // (far fewer cells than the table between the two diagonals has)
         assert!(cells(&bands) < 10_000);
         // A band that the far corner is not in holds no alignment.

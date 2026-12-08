@@ -108,10 +108,6 @@ fn main() -> anyhow::Result<()> {
     opt.gap_events = std::env::var("DNA_NO_GAP_EVENTS").is_err();
     opt.more_copies = std::env::var("DNA_MORE_COPIES").is_ok();
     opt.event_stretches = std::env::var("DNA_EVENT_STRETCHES").is_ok();
-    if let Ok(v) = std::env::var("DNA_STRETCH_KNOBS") {
-        let k: Vec<i64> = v.split(',').map(|x| x.parse().unwrap()).collect();
-        opt.stretch_knobs = (k[0], k[1], k[2] as u32, k[3] as usize);
-    }
     opt.through_ends = std::env::var("DNA_NO_THROUGH_ENDS").is_err();
     opt.through_records = std::env::var("DNA_NO_THROUGH_RECORDS").is_err();
     opt.twin_places = std::env::var("DNA_NO_TWIN").is_err();
