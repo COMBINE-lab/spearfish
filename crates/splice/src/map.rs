@@ -209,6 +209,7 @@ pub struct Scratch {
     /// Marks the level-2 label ids wanted by the rescue under way (indexed by id).
     want: Vec<u32>,
     want_bits: Vec<u64>,
+    want_next: Vec<u32>,
     /// Short-word search of a gap: per word, the last read offset with it (plus one); per
     /// read offset, the one before with the same word (plus one); the matches found.
     kfirst: Vec<u16>,
@@ -5583,10 +5584,33 @@ impl Mapper {
         }
         let (pos, ids) = ix.l2_window(ta, tb);
         sc.stats.window_bases += (tb - ta) as u64;
+        if sc.want.is_empty() {
+            sc.want.resize(1 << 16, 0);
+            sc.want_bits.resize(1 << 10, 0);
+        }
+        // The read seeds of one label, in read order: `want[id]` is the first with that label
+        // (where `want_bits` has the label) and `next[k - lo]` the one after seed `k`, so
+        // that a genome core is given its seeds without a look at the others.
+        const LAST: u32 = u32::MAX;
+        let (want, want_bits, next) = (&mut sc.want, &mut sc.want_bits, &mut sc.want_next);
+        next.clear();
+        next.resize(hi - lo, LAST);
+        for (k, s) in seeds[lo..hi].iter().enumerate().rev() {
+            let id = s.id as usize;
+            if want_bits[id >> 6] & (1 << (id & 63)) != 0 {
+                next[k] = want[id];
+            }
+            want[id] = (lo + k) as u32;
+            want_bits[id >> 6] |= 1 << (id & 63);
+        }
+        let (want, next) = (&*want, &*next);
         let mut hits: Vec<Anchor> = Vec::new();
-        let mut at = |k: usize, first: usize| {
+        let mut at = |k: usize| {
             let (t, id) = (pos[k], ids[k]);
-            for s in seeds[first..hi].iter().filter(|s| s.id == id) {
+            let mut following = want[id as usize];
+            while following != LAST {
+                let s = &seeds[following as usize];
+                following = next[following as usize - lo];
                 // the genome length of the core: as many runs as in the read
                 // (without compression the genome core is as long as the read's)
                 let mut e = if s.runs == 0 { t + s.ql as u32 } else { t };
@@ -5612,7 +5636,7 @@ impl Mapper {
             }
         };
         // A few labels are looked for by comparing many genome labels at a time; more, through
-        // a table.
+        // the table.
         let mut few = [0u16; 8];
         let mut n = 0;
         for s in &seeds[lo..hi] {
@@ -5630,28 +5654,18 @@ impl Mapper {
             #[cfg(target_arch = "x86_64")]
             // SAFETY: the level says the processor has AVX-512 F and BW.
             unsafe {
-                ids_among_avx512(ids, &few[..n], |k| at(k, lo))
+                ids_among_avx512(ids, &few[..n], &mut at)
             };
-            return hits;
-        }
-        if sc.want.is_empty() {
-            sc.want.resize(1 << 16, 0);
-            sc.want_bits.resize(1 << 10, 0);
-        }
-        // want[id] = index of the first read seed with that id (others are found by scanning on)
-        for (k, s) in seeds[lo..hi].iter().enumerate().rev() {
-            let id = s.id as usize;
-            sc.want[id] = (lo + k) as u32;
-            sc.want_bits[id >> 6] |= 1 << (id & 63);
-        }
-        for (k, &id) in ids.iter().enumerate() {
-            let id = id as usize;
-            if sc.want_bits[id >> 6] & (1 << (id & 63)) != 0 {
-                at(k, sc.want[id] as usize);
+        } else {
+            for (k, &id) in ids.iter().enumerate() {
+                let id = id as usize;
+                if want_bits[id >> 6] & (1 << (id & 63)) != 0 {
+                    at(k);
+                }
             }
         }
         for s in &seeds[lo..hi] {
-            sc.want_bits[s.id as usize >> 6] = 0;
+            want_bits[s.id as usize >> 6] = 0;
         }
         hits
     }
