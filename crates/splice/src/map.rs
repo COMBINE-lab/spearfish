@@ -641,8 +641,8 @@ fn loci_by_position(
     if !RUN_HITS.contains(&len) {
         return loci_plain(len, position, seed, max_intron, single, cut, seen);
     }
-    locus_runs(len, position, units, max_intron, runs);
-    loci_weighed(len, runs, seed, single, cut, seen)
+    let (loci, _) = locus_runs(len, position, units, max_intron, runs);
+    loci_weighed(len, &runs[..loci], seed, single, cut, seen)
 }
 
 /// The numbers of hits [`locus_runs`] and [`loci_weighed`] are for (the margin for rounding
@@ -652,19 +652,25 @@ const RUN_HITS: std::ops::RangeInclusive<usize> = 1..=1 << 22;
 /// The loci of `len` hits in genome order ([`RUN_HITS`] says how many it can be), for
 /// [`loci_weighed`]: per locus, in `runs`, the weight in units of all hits up to its end
 /// and the end. (The sum is of whole numbers and never starts again: what the hits of a
-/// locus weigh together is the difference of two sums.) Returns whether two hits lie at one
-/// position.
+/// locus weigh together is the difference of two sums.) Returns how many loci there are (the
+/// entries of `runs` past them are leftovers) and whether two hits lie at one position.
+///
+/// (Not inlined: its loop is short, and in the middle of a large function its values did not
+/// all get a register.)
+#[inline(never)]
 fn locus_runs(
     len: usize,
     position: impl Fn(usize) -> u32,
     units: impl Fn(usize) -> u32,
     max_intron: u32,
     runs: &mut Vec<(u64, u32)>,
-) -> bool {
+) -> (usize, bool) {
     // Both values are written at every hit, to the entry of the locus the hit is in, and
     // stand when the next locus begins.
-    runs.clear();
-    runs.resize(len, (0, 0));
+    if runs.len() < len {
+        runs.resize(len, (0, 0));
+    }
+    let runs = &mut runs[..len];
     let (mut last, mut sum, mut before) = (0usize, units(0) as u64, position(0));
     runs[0] = (sum, 1);
     let mut ties = false;
@@ -676,8 +682,7 @@ fn locus_runs(
         sum += units(i) as u64;
         runs[last] = (sum, i as u32 + 1);
     }
-    runs.truncate(last + 1);
-    ties
+    (last + 1, ties)
 }
 
 /// The loci that [`locus_runs`] found among `len` hits, weighed: see [`loci_by_position`].
@@ -3531,15 +3536,18 @@ impl Mapper {
                 let runs = RUN_HITS.contains(&count);
                 // (two hits at one position are rare, and the pass that finds the loci
                 // comes by them on its way)
-                let ties = !runs
-                    || locus_runs(
+                let (found, ties) = if runs {
+                    locus_runs(
                         count,
                         |i| position(&sc.hit_keys, i),
                         // (a template has no position: its weight in units is kept there)
                         |i| sc.templates[sc.hit_keys[i] as u32 as usize].t,
                         self.opt.max_intron,
                         &mut sc.runs,
-                    );
+                    )
+                } else {
+                    (0, true)
+                };
                 if ties {
                     for group in sc.hit_keys.chunk_by_mut(|a, b| *a >> 32 == *b >> 32) {
                         if group.len() > 1 {
@@ -3561,7 +3569,7 @@ impl Mapper {
                     (a.q, a.w)
                 };
                 if runs {
-                    loci_weighed(count, &sc.runs, seed, single, early_cut, &mut seen)
+                    loci_weighed(count, &sc.runs[..found], seed, single, early_cut, &mut seen)
                 } else {
                     loci_plain(
                         count,
