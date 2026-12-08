@@ -2886,6 +2886,12 @@ impl Mapper {
                 if p.q >= a.q || p.t >= a.t || sc.f[i] + a.ql as f32 <= fj {
                     continue;
                 }
+                // (most predecessors that get here lie across an intron, and nearly all of
+                // those cannot win either once the least an intron costs is counted: they
+                // are passed over before the logarithm in the price is taken)
+                if sc.f[i] + self.step_most(p, a) <= fj {
+                    continue;
+                }
                 let v = sc.f[i] + self.step(p, a);
                 if v > fj {
                     fj = v;
@@ -4768,6 +4774,30 @@ impl Mapper {
         m.saturating_sub(pay as u32)
     }
 
+    /// A value that [`Self::step`] never exceeds, from integer work alone. An intron costs
+    /// 6 and half the logarithm of its length; that logarithm is at least the exponent of the
+    /// length as a float, and it is counted here as one less than the exponent, so that the
+    /// bound holds whatever the last bits of the library's logarithm are. Every operation
+    /// here is exact and rounding keeps order, so a predecessor with `f + step_most <= best`
+    /// also has `f + step <= best`: leaving it out changes no score and no tie.
+    #[inline]
+    fn step_most(&self, p: Anchor, a: Anchor) -> f32 {
+        let (dq, dt) = ((a.q - p.q) as i64, (a.t - p.t) as i64);
+        let d = dt - dq;
+        let gain = (a.ql as i64).min(dq).min(dt.max(0)) as f32;
+        if d >= (self.opt.min_intron as i64).max(2) {
+            let exponent = ((d as f32).to_bits() >> 23) as i32 - 127;
+            gain - (5.5 + 0.5 * exponent as f32)
+        } else if d >= self.opt.min_intron as i64 {
+            // (an intron of no base or one, when `min_intron` allows it: the logarithm of
+            // its length is not positive, and for no base the price has no lower end)
+            f32::INFINITY
+        } else {
+            gain
+        }
+    }
+
+    #[inline]
     fn step(&self, p: Anchor, a: Anchor) -> f32 {
         let (dq, dt) = ((a.q - p.q) as i64, (a.t - p.t) as i64);
         let d = dt - dq;
