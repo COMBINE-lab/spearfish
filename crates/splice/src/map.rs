@@ -3489,6 +3489,14 @@ impl Mapper {
                         // Share all fields except position among occurrences of a seed with the same length.
                         anchor.t = weight_units(anchor.w);
                         sc.templates.push(anchor);
+                        if lens.iter().all(|&tl| tl == lens[0]) {
+                            // (nearly always: one template for all of them, and the keys
+                            // are written many at a time)
+                            let template = (sc.templates.len() - 1) as u64;
+                            sc.hit_keys
+                                .extend(pos.iter().map(|&t| ((t as u64) << 32) | template));
+                            continue;
+                        }
                         for (&t, &tl) in pos.iter().zip(lens) {
                             if tl as u16 != anchor.tl {
                                 anchor.tl = tl as u16;
