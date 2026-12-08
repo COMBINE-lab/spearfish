@@ -1486,6 +1486,134 @@ unsafe fn chain_scores_avx2(
     })
 }
 
+/// The longest stretch of read bases [`site_matches`] takes, and the most exon lengths.
+const SITE_BASES: usize = 256;
+const SITE_LENGTHS: usize = 64;
+
+/// The exons between two splice sites that match the read bases `mid`, for
+/// [`Mapper::site_windows`] (`word(p)` gives the 32 genome bases from `p` on): for every start in `starts` (ascending) and every length in
+/// `lens` = (shortest, longest), ascending, such that bit `start + length - lo` of `ends` is
+/// set (an exon can end there), the exon is compared with `mid` at every offset it can have
+/// in it, and with one difference per eight bases or fewer at the best offset,
+/// (differences per 64 bases, start, end) is added to `found`. A read base that is none of
+/// the four differs from every base.
+fn site_matches(
+    word: &impl Fn(u32) -> u64,
+    mid: &[u8],
+    starts: &[u32],
+    ends: &[u64],
+    lo: u32,
+    lens: (usize, usize),
+    found: &mut Vec<(usize, u32, u32)>,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd_level() != Level::Scalar {
+        // SAFETY: every level above the scalar one says the processor counts bits.
+        return unsafe { site_matches_popcnt(word, mid, starts, ends, lo, lens, found) };
+    }
+    site_matches_body(word, mid, starts, ends, lo, lens, found)
+}
+
+/// [`site_matches_body`] built with the instructions that count the bits of a word.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "popcnt,bmi1,bmi2,lzcnt")]
+unsafe fn site_matches_popcnt(
+    word: &impl Fn(u32) -> u64,
+    mid: &[u8],
+    starts: &[u32],
+    ends: &[u64],
+    lo: u32,
+    lens: (usize, usize),
+    found: &mut Vec<(usize, u32, u32)>,
+) {
+    site_matches_body(word, mid, starts, ends, lo, lens, found)
+}
+
+#[inline(always)]
+fn site_matches_body(
+    word: &impl Fn(u32) -> u64,
+    mid: &[u8],
+    starts: &[u32],
+    ends: &[u64],
+    lo: u32,
+    (len_lo, len_hi): (usize, usize),
+    found: &mut Vec<(usize, u32, u32)>,
+) {
+    const LOW: u64 = 0x5555_5555_5555_5555;
+    let k = mid.len();
+    let span = len_hi + 1 - len_lo;
+    assert!(k <= SITE_BASES && span <= SITE_LENGTHS);
+    // The 32 read bases from each offset of the stretch, two bits each, to compare 32 bases
+    // with the genome at once; and, the same way, which of them are none of the four bases.
+    let mut packed = vec![0u64; k + 1];
+    let mut other = vec![0u64; k + 1];
+    for o in (0..k).rev() {
+        packed[o] = (packed[o + 1] << 2) | (mid[o] as u64 & 3);
+        other[o] = (other[o + 1] << 2) | (mid[o] >= 4) as u64;
+    }
+    let all = if span == 64 { !0 } else { (1u64 << span) - 1 };
+    let mut genome = [0u64; SITE_BASES / 32];
+    for &p in starts {
+        if p < lo {
+            continue;
+        }
+        // the lengths at which an exon from `p` can end, as bits
+        let at = (p - lo) as usize + len_lo;
+        let (i, shift) = (at >> 6, at & 63);
+        let mut lens = ends.get(i).copied().unwrap_or(0) >> shift;
+        if shift != 0 {
+            lens |= ends.get(i + 1).copied().unwrap_or(0) << (64 - shift);
+        }
+        lens &= all;
+        if lens == 0 {
+            continue;
+        }
+        let longest = (len_lo + 63 - lens.leading_zeros() as usize).min(k);
+        for (w, g) in genome.iter_mut().enumerate().take(longest.div_ceil(32)) {
+            *g = word(p + 32 * w as u32);
+        }
+        while lens != 0 {
+            let len = len_lo + lens.trailing_zeros() as usize;
+            lens &= lens - 1;
+            // the exon against the stretch at every offset it can have in it
+            let allowed = len / 8;
+            let n = len.min(k);
+            let words = n.div_ceil(32);
+            let last = if n.is_multiple_of(32) {
+                !0
+            } else {
+                (1u64 << (2 * (n % 32))) - 1
+            };
+            let first = if words == 1 { last } else { !0 };
+            let offsets = k.saturating_sub(len) + 1;
+            let mut best = usize::MAX;
+            for (o, (&r, &none)) in packed[..offsets].iter().zip(&other[..offsets]).enumerate() {
+                // the first 32 bases: most offsets fail here
+                let x = genome[0] ^ r;
+                let mut d = ((((x | (x >> 1)) & LOW) | none) & first).count_ones() as usize;
+                if d > allowed {
+                    continue;
+                }
+                for w in 1..words {
+                    let x = genome[w] ^ packed[o + 32 * w];
+                    let mut x = ((x | (x >> 1)) & LOW) | other[o + 32 * w];
+                    if w + 1 == words {
+                        x &= last;
+                    }
+                    d += x.count_ones() as usize;
+                    if d > allowed {
+                        break;
+                    }
+                }
+                best = best.min(d);
+            }
+            if best <= allowed {
+                found.push((best * 64 / len.max(1), p, p + len as u32));
+            }
+        }
+    }
+}
+
 /// The most pieces of a gap's read bases looked for in one approximate search.
 const SCAN_PIECES: usize = 16;
 
@@ -4624,63 +4752,34 @@ impl Mapper {
         ix.pair_scan(lo, hi + 1, if minus { 1 } else { 2 }, 3, |e| {
             ends[(e - lo) as usize >> 6] |= 1 << ((e - lo) & 63)
         });
-        // the 32 read bases from each offset of the unexplained stretch, two bits each, to
-        // compare 32 bases with the genome at once
-        const LOW: u64 = 0x5555_5555_5555_5555;
-        let mut packed = vec![0u64; k + 1];
-        for o in (0..k).rev() {
-            packed[o] = (packed[o + 1] << 2) | (mid[o] as u64 & 3);
-        }
-        for p in starts {
-            if p < lo {
-                continue;
-            }
-            let gw = ix.word(p);
-            for len in len_lo..=len_hi {
-                let e = p + len as u32;
-                if e > hi || ends[(e - lo) as usize >> 6] >> ((e - lo) & 63) & 1 == 0 {
-                    continue;
-                }
-                // the exon against the unexplained bases at every offset it can have in them
-                let allowed = len / 8;
-                let mut best = usize::MAX;
-                for o in 0..=k.saturating_sub(len) {
-                    let n = len.min(k - o);
-                    // the first 32 bases at once: most offsets fail here
-                    let x = gw ^ packed[o];
-                    let x = (x | (x >> 1)) & LOW & if n >= 32 { !0 } else { (1u64 << (2 * n)) - 1 };
-                    if x.count_ones() as usize > allowed {
-                        continue;
-                    }
-                    let mut d = 0;
-                    for i in 0..n {
-                        d += (mid[o + i] != ix.base(p + i as u32)) as usize;
-                        if d > allowed {
-                            break;
-                        }
-                    }
-                    best = best.min(d);
-                }
-                if best <= allowed {
-                    let at = Anchor {
-                        t: p,
-                        q: q0 + up as u32,
-                        ql: 0,
-                        tl: 0,
-                        q_in: 0,
-                        q_out: 0,
-                        w: 0.0,
-                    };
-                    let w = Window {
-                        s: p.saturating_sub(3).max(lo),
-                        e: (e + 3).min(hi),
-                        f: at,
-                        l: at,
-                        hits: 0,
-                    };
-                    found.push((best * 64 / len.max(1), w));
-                }
-            }
+        let mut matches: Vec<(usize, u32, u32)> = Vec::new();
+        site_matches(
+            &|p| ix.word(p),
+            mid,
+            &starts,
+            &ends,
+            lo,
+            (len_lo, len_hi),
+            &mut matches,
+        );
+        for (differences, p, e) in matches {
+            let at = Anchor {
+                t: p,
+                q: q0 + up as u32,
+                ql: 0,
+                tl: 0,
+                q_in: 0,
+                q_out: 0,
+                w: 0.0,
+            };
+            let w = Window {
+                s: p.saturating_sub(3).max(lo),
+                e: (e + 3).min(hi),
+                f: at,
+                l: at,
+                hits: 0,
+            };
+            found.push((differences, w));
         }
         sc.stats.site_bases += scanned;
         // Non-overlapping, best match first; a few at most.
@@ -6144,6 +6243,77 @@ mod tests {
                 assert_eq!((best, at), (f0[top], top), "best, {what}");
             }
         }
+    }
+
+    /// The exons that match a stretch of read bases, at every level, against the comparison
+    /// base by base.
+    #[test]
+    fn site_matches_match_base_by_base() {
+        let mut st = 0xD1B5_4A32_D192_ED03u64;
+        let g: Vec<u8> = (0..9000).map(|_| (rng(&mut st) % 4) as u8).collect();
+        let word = |p: u32| (0..32).fold(0u64, |w, i| w | (g[p as usize + i] as u64) << (2 * i));
+        let mut some = 0;
+        for round in 0..300 {
+            // a stretch of the genome with a few changes, now and then a base that is none
+            let k = 6 + (rng(&mut st) % 203) as usize;
+            let from = 200 + (rng(&mut st) % 8000) as usize;
+            let mut mid: Vec<u8> = g[from..from + k].to_vec();
+            for b in mid.iter_mut() {
+                match rng(&mut st) % if round % 3 == 0 { 400 } else { 25 } {
+                    0 => *b = (*b + 1) & 3,
+                    1 if round % 4 == 0 => *b = 4,
+                    _ => {}
+                }
+            }
+            if round % 5 == 0 {
+                let cut = (rng(&mut st) % 5) as usize;
+                mid.drain(..cut.min(k - 6));
+            }
+            let k = mid.len();
+            let slack = 2 + k / 10;
+            let (len_lo, len_hi) = (k.saturating_sub(8 + slack).max(4), k + slack);
+            let (lo, hi) = (from as u32 - 150, from as u32 + 300);
+            let starts: Vec<u32> = (lo.saturating_sub(1)..hi)
+                .filter(|_| !rng(&mut st).is_multiple_of(3))
+                .collect();
+            let mut ends = vec![0u64; ((hi - lo) as usize >> 6) + 1];
+            for e in lo..=hi {
+                if rng(&mut st).is_multiple_of(4) {
+                    ends[(e - lo) as usize >> 6] |= 1 << ((e - lo) & 63);
+                }
+            }
+            let mut want: Vec<(usize, u32, u32)> = Vec::new();
+            for &p in &starts {
+                if p < lo {
+                    continue;
+                }
+                for len in len_lo..=len_hi {
+                    let e = p + len as u32;
+                    if e > hi || ends[(e - lo) as usize >> 6] >> ((e - lo) & 63) & 1 == 0 {
+                        continue;
+                    }
+                    let allowed = len / 8;
+                    let mut best = usize::MAX;
+                    for o in 0..=k.saturating_sub(len) {
+                        let n = len.min(k - o);
+                        let d = (0..n).filter(|&i| mid[o + i] != g[p as usize + i]).count();
+                        best = best.min(d);
+                    }
+                    if best <= allowed {
+                        want.push((best * 64 / len, p, e));
+                    }
+                }
+            }
+            some += !want.is_empty() as usize;
+            for level in lcp_core::simd::supported() {
+                let mut got = Vec::new();
+                crate::at_level(level, || {
+                    site_matches(&word, &mid, &starts, &ends, lo, (len_lo, len_hi), &mut got)
+                });
+                assert_eq!(got, want, "{level:?}, round {round}, {k} bases");
+            }
+        }
+        assert!(some > 100);
     }
 
     #[test]
