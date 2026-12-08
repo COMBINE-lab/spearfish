@@ -2033,6 +2033,21 @@ fn scan(
         }
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    if crate::simd_level() == Level::Neon {
+        match pieces.len().div_ceil(2) {
+            0 => {}
+            1 => scan_neon::<1>(word, lo, hi, pieces, peq, found),
+            2 => scan_neon::<2>(word, lo, hi, pieces, peq, found),
+            3 => scan_neon::<3>(word, lo, hi, pieces, peq, found),
+            4 => scan_neon::<4>(word, lo, hi, pieces, peq, found),
+            5 => scan_neon::<5>(word, lo, hi, pieces, peq, found),
+            6 => scan_neon::<6>(word, lo, hi, pieces, peq, found),
+            7 => scan_neon::<7>(word, lo, hi, pieces, peq, found),
+            _ => scan_neon::<8>(word, lo, hi, pieces, peq, found),
+        }
+        return;
+    }
     scan_plain(word, lo, hi, pieces, peq, found)
 }
 
@@ -2088,6 +2103,113 @@ fn scan_plain(
     for k in 0..n {
         if run[k].0 != u32::MAX {
             found.push((run[k].0 * 64 / pieces[k].1 as u32, k, run[k].1));
+        }
+    }
+}
+
+/// [`scan_plain`] for up to `2 * V` pieces, one piece per 64-bit lane of `V` NEON vectors,
+/// with the same results in the same order. A step of a piece waits for the step before it
+/// and the vectors do not wait for one another, so all of them go through the genome in one
+/// pass. With two lanes a vector the pass must take few operations a vector to be worth it,
+/// and the steps are written for that:
+///
+/// * every piece lies at the top of its lane, so the bit that moves the score is the sign
+///   bit whatever the piece's length, and the score takes it by two shifts that add (the
+///   bits below a piece are kept set in `pv`, where they start no carry and change nothing
+///   above them);
+/// * `xh | pv` is the sum, `pv` and the matches together, and `pv & xh` the bits of `pv`
+///   that the sum cleared with those that match, so neither waits for `xh` itself, which is
+///   never made;
+/// * whether any piece is within its limit is one comparison a vector and one test a base;
+///   the pieces are looked at one by one only then, or to close the runs that were open.
+#[cfg(target_arch = "aarch64")]
+fn scan_neon<const V: usize>(
+    word: &impl Fn(u32) -> u64,
+    lo: u32,
+    hi: u32,
+    pieces: &[(usize, usize, u32)],
+    peq: &[[u64; 4]; SCAN_PIECES],
+    found: &mut Vec<(u32, usize, u32)>,
+) {
+    use std::arch::aarch64::*;
+    let n = pieces.len().min(2 * V);
+    // (a lane with no piece: nothing matches, its score never moves and is never within its
+    // limit)
+    let mut eqs = [[[0u64; 2]; V]; 4];
+    let (mut scores, mut limits) = ([[1u64 << 32; 2]; V], [[0u64; 2]; V]);
+    for k in 0..n {
+        let (_, len, allowed) = pieces[k];
+        assert!((1..=64).contains(&len));
+        let (v, l) = (k / 2, k % 2);
+        for c in 0..4 {
+            eqs[c][v][l] = peq[k][c] << (64 - len);
+        }
+        scores[v][l] = len as u64;
+        limits[v][l] = allowed as u64;
+    }
+    // SAFETY (all loads and stores below): the arrays hold two 64-bit values.
+    unsafe {
+        let load = |x: &[u64; 2]| vld1q_u64(x.as_ptr());
+        let eq: [[uint64x2_t; V]; 4] = std::array::from_fn(|c| std::array::from_fn(|v| load(&eqs[c][v])));
+        let limit: [uint64x2_t; V] = std::array::from_fn(|v| load(&limits[v]));
+        let mut pv = [vdupq_n_u64(!0); V];
+        let mut mv = [vdupq_n_u64(0); V];
+        let mut score: [uint64x2_t; V] = std::array::from_fn(|v| load(&scores[v]));
+        let mut run = [(u32::MAX, 0u32); SCAN_PIECES];
+        let mut open = false;
+        let mut p = lo;
+        while p < hi {
+            let w = word(p);
+            let cnt = (hi - p).min(32);
+            for j in 0..cnt {
+                let e = &eq[((w >> (2 * j)) & 3) as usize];
+                let mut within = vdupq_n_u64(0);
+                for v in 0..V {
+                    let (e, pv0, mv0) = (e[v], pv[v], mv[v]);
+                    let both = vandq_u64(e, pv0);
+                    let sum = vaddq_u64(both, pv0);
+                    let ph = vornq_u64(mv0, vorrq_u64(sum, vorrq_u64(pv0, e)));
+                    let mh = vorrq_u64(vbicq_u64(pv0, sum), both);
+                    let xv = vorrq_u64(e, mv0);
+                    // (up by one where `ph` has the top bit, down by one where `mh` has it)
+                    let s = vsraq_n_u64::<63>(score[v], ph);
+                    let s = vreinterpretq_u64_s64(vsraq_n_s64::<63>(
+                        vreinterpretq_s64_u64(s),
+                        vreinterpretq_s64_u64(mh),
+                    ));
+                    score[v] = s;
+                    let ph = vshlq_n_u64::<1>(ph);
+                    let mh = vshlq_n_u64::<1>(mh);
+                    pv[v] = vornq_u64(mh, vorrq_u64(xv, ph));
+                    mv[v] = vandq_u64(ph, xv);
+                    within = vorrq_u64(within, vcleq_u64(s, limit[v]));
+                }
+                if open | (vmaxvq_u32(vreinterpretq_u32_u64(within)) != 0) {
+                    let mut sv = [[0u64; 2]; V];
+                    for v in 0..V {
+                        vst1q_u64(sv[v].as_mut_ptr(), score[v]);
+                    }
+                    open = false;
+                    for k in 0..n {
+                        let s = sv[k / 2][k % 2] as u32;
+                        if s <= pieces[k].2 {
+                            open = true;
+                            if s < run[k].0 {
+                                run[k] = (s, p + j + 1);
+                            }
+                        } else if run[k].0 != u32::MAX {
+                            found.push((run[k].0 * 64 / pieces[k].1 as u32, k, run[k].1));
+                            run[k].0 = u32::MAX;
+                        }
+                    }
+                }
+            }
+            p += cnt;
+        }
+        for k in 0..n {
+            if run[k].0 != u32::MAX {
+                found.push((run[k].0 * 64 / pieces[k].1 as u32, k, run[k].1));
+            }
         }
     }
 }
