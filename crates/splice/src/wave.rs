@@ -361,11 +361,12 @@ fn narrow(s: &Side) -> bool {
 }
 
 /// The run of matches of one diagonal carried on from read position `e`, where a group of
-/// the vector kernels left it (all the bases it compared agreed).
+/// the vector kernels (or the first look of [`runs_neon`]) left it (all the bases it compared
+/// agreed).
 ///
 /// # Safety
 /// As the loop of [`runs`]: roomy sides, `e < lim`, `lim` inside both sides.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 unsafe fn carry_on<const BACK: bool>(a: &Side, g: &Side, pg: isize, mut e: isize, lim: isize) -> isize {
     let (wa, wg) = (a.words.as_ptr(), g.words.as_ptr());
@@ -385,6 +386,94 @@ unsafe fn carry_on<const BACK: bool>(a: &Side, g: &Side, pg: isize, mut e: isize
         if t < NEAR || e >= lim {
             return e.min(lim);
         }
+    }
+}
+
+/// [`runs`] for aarch64, where no instruction loads from many addresses at once and the words
+/// of each cell are read as [`runs`] reads them. What is taken out of the loop over the cells
+/// is everything but that: a run nearly always ends inside the first word looked at, so the
+/// loop takes one look per cell and keeps no limit and no maximum, a run that fills the word
+/// is carried on apart, and one pass with NEON then cuts every cell at its limit and finds the
+/// furthest. The cells and the value returned are those of [`runs`].
+///
+/// # Safety
+/// Both sides must be `roomy`; `cur` as in [`runs`].
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+unsafe fn runs_neon<const BACK: bool>(cur: &mut [i16], k0: i32, a: &Side, g: &Side) -> i32 {
+    use std::arch::aarch64::*;
+    let m = a.len as isize;
+    let top = g.len as isize - k0 as isize;
+    let (wa, wg) = (a.words.as_ptr(), g.words.as_ptr());
+    let pa = a.at as isize;
+    let mut pg = if BACK {
+        g.at as isize - k0 as isize
+    } else {
+        g.at as isize + k0 as isize
+    };
+    for (x, c) in cur.iter_mut().enumerate() {
+        let v = *c as isize;
+        if v >= 0 {
+            // SAFETY: the sides are roomy, and a cell that is reached is at most its limit,
+            // which is inside both.
+            let t = unsafe {
+                if BACK {
+                    let x = near_back(wa, (pa - v) as usize) ^ near_back(wg, (pg - v) as usize);
+                    (x | 1 << (63 - 2 * NEAR)).leading_zeros() / 2
+                } else {
+                    let x = near(wa, (pa + v) as usize) ^ near(wg, (pg + v) as usize);
+                    (x | 1 << (2 * NEAR)).trailing_zeros() / 2
+                }
+            };
+            let mut e = v + t as isize;
+            if t == NEAR {
+                let lim = m.min(top - x as isize);
+                if e < lim {
+                    // SAFETY: roomy sides, `e < lim`, and `lim` is inside both.
+                    e = unsafe { carry_on::<BACK>(a, g, pg, e, lim) };
+                }
+            }
+            // (past its limit by less than a word's bases, perhaps: cut below)
+            *c = e as i16;
+        }
+        pg += if BACK { -1 } else { 1 };
+    }
+    // Every cell that is reached is cut at its limit, `min(m, top - x)` (the numbers fit 16
+    // bits, as in `step`), and the furthest is kept.
+    let n = cur.len();
+    let (m, top) = (m as i16, top as i16);
+    if n < 8 {
+        let mut far = -1i16;
+        for (x, c) in cur.iter_mut().enumerate() {
+            if *c >= 0 {
+                *c = (*c).min(m.min(top.wrapping_sub(x as i16)));
+                far = far.max(*c);
+            }
+        }
+        return far as i32;
+    }
+    const IOTA: [i16; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+    // SAFETY: NEON is part of the aarch64 baseline. Every round reads and writes
+    // `cur[x0..x0 + 8]` with `x0 + 8 <= n`. (The last round ends with the wave: cells done
+    // twice are cut already, and a second cut changes nothing.)
+    unsafe {
+        let iota = vld1q_s16(IOTA.as_ptr());
+        let most = vdupq_n_s16(m);
+        let mut farv = vdupq_n_s16(-1);
+        let mut x0 = 0;
+        loop {
+            let lim = vminq_s16(most, vsubq_s16(vdupq_n_s16(top.wrapping_sub(x0 as i16)), iota));
+            let p = cur.as_mut_ptr().add(x0);
+            let c = vld1q_s16(p);
+            let c = vbslq_s16(vcgezq_s16(c), vminq_s16(c, lim), c);
+            vst1q_s16(p, c);
+            farv = vmaxq_s16(farv, c);
+            if x0 + 8 >= n {
+                break;
+            }
+            x0 = (x0 + 8).min(n - 8);
+        }
+        vmaxvq_s16(farv) as i32
     }
 }
 
@@ -658,6 +747,8 @@ enum Wide {
     Avx2,
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     Avx512,
+    #[cfg(target_arch = "aarch64")]
+    Neon,
 }
 
 impl Wide {
@@ -671,6 +762,10 @@ impl Wide {
             }
             lcp_core::simd::Level::Avx512 | lcp_core::simd::Level::Avx2 => return Wide::Avx2,
             _ => {}
+        }
+        #[cfg(target_arch = "aarch64")]
+        if crate::simd_level() == lcp_core::simd::Level::Neon {
+            return Wide::Neon;
         }
         Wide::No
     }
@@ -1056,6 +1151,9 @@ fn run<const BACK: bool, const FAST: bool>(
             Wide::Avx2 | Wide::Avx512 if cells.len() >= 8 => unsafe {
                 x86::runs_avx2::<BACK>(cells, k0, a, g)
             },
+            // SAFETY: `wide` is set only for sides that are roomy.
+            #[cfg(target_arch = "aarch64")]
+            Wide::Neon => unsafe { runs_neon::<BACK>(cells, k0, a, g) },
             _ => runs::<BACK, FAST>(cells, k0, a, g),
         };
     }
@@ -1534,6 +1632,84 @@ mod tests {
             assert_eq!(d as u32, r.unwrap().2);
             let d = distance::<true>(&pa.backward(0, a.len()), &pg.backward(0, g.len()), &mut sc);
             assert_eq!(d as u32, r.unwrap().2);
+        }
+    }
+
+    /// The runs of a wave counted by the NEON kernel are those of the plain loop: cells that
+    /// are not reached, cells anywhere up to their limit, runs that end at once, at the
+    /// limit, and after several words, forward and backward.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn the_neon_runs_are_those_of_the_plain_loop() {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x >> 11
+        };
+        for round in 0..400u64 {
+            // (few edits: long runs; a genome piece longer or shorter than the read's)
+            let n = 20 + (next() % 400) as usize;
+            let (ca, mut cg) = pair(n, [0, 4, 30, 200][(round % 4) as usize], round + 1);
+            match round % 3 {
+                0 => cg.extend(pair(60, 0, round + 500).0),
+                1 => cg.truncate(cg.len() * 3 / 4 + 1),
+                _ => {}
+            }
+            for back in [false, true] {
+                let lay = |c: &[u8]| {
+                    let mut v: Vec<u8> = (0..35).map(|k| (k * 7 % 4) as u8).collect();
+                    if back {
+                        v.extend(c.iter().rev());
+                    } else {
+                        v.extend_from_slice(c);
+                    }
+                    v.extend((0..41).map(|k| (k * 5 % 4) as u8));
+                    packed(&v)
+                };
+                let (pa, pg) = (lay(&ca), lay(&cg));
+                let (a, g) = if back {
+                    (pa.backward(35, 35 + ca.len()), pg.backward(35, 35 + cg.len()))
+                } else {
+                    (pa.forward(35, 35 + ca.len()), pg.forward(35, 35 + cg.len()))
+                };
+                assert!(roomy(&a, back) && roomy(&g, back));
+                let (m, top) = (ca.len() as i64, cg.len() as i64);
+                for len in [1usize, 3, 7, 8, 9, 16, 21, 40] {
+                    let k0 = (next() % 30) as i64 - 15;
+                    let mut cur: Vec<i16> = (0..len as i64)
+                        .map(|x| {
+                            // (a cell that is reached: inside both sequences on its diagonal)
+                            let k = k0 + x;
+                            let (lo, lim) = ((-k).max(0), m.min(top - k));
+                            match next() % 8 {
+                                0 => NONE + (next() % 300) as i16,
+                                _ if lo > lim => NONE,
+                                1 => lim as i16,
+                                2 => lo as i16,
+                                _ => (lo + (next() % (lim - lo + 1) as u64) as i64) as i16,
+                            }
+                        })
+                        .collect();
+                    let mut want = cur.clone();
+                    let (far, far_neon) = if back {
+                        // SAFETY: the sides are roomy (asserted above).
+                        (runs::<true, true>(&mut want, k0 as i32, &a, &g), unsafe {
+                            runs_neon::<true>(&mut cur, k0 as i32, &a, &g)
+                        })
+                    } else {
+                        (runs::<false, true>(&mut want, k0 as i32, &a, &g), unsafe {
+                            runs_neon::<false>(&mut cur, k0 as i32, &a, &g)
+                        })
+                    };
+                    assert_eq!(
+                        (cur, far_neon),
+                        (want, far),
+                        "round {round} back {back} len {len}"
+                    );
+                }
+            }
         }
     }
 

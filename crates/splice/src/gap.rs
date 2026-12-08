@@ -929,7 +929,10 @@ unsafe fn window_row32_avx2(
 /// [`window_row32_avx2`] by vectors of four cells (NEON, which every aarch64 processor has),
 /// in one pass as there; the cells left over at the end of the row are done one by one. The
 /// running minimum inside the four takes two doubling steps, and one register carries the
-/// least of the cells before. The results are those of the plain code exactly.
+/// least of the cells before. The loop is bound by the number of vector operations a cell
+/// takes, so it is written to take few: the gap along the row is counted from the four cells
+/// at hand, not from the end of the row, and a cell's number goes under its cost with the
+/// shift that makes room for it. The results are those of the plain code exactly.
 #[cfg(target_arch = "aarch64")]
 #[allow(clippy::too_many_arguments)]
 fn window_row32_neon(
@@ -967,16 +970,20 @@ fn window_row32_neon(
     let mismatch_s = (MISMATCH as u32) << sh;
     let enter_s = entry.wrapping_add(id0);
     let (mut bl, mut be, mut low) = (u32::MAX, u32::MAX, u32::MAX);
-    let mut carry_s = bigp + len as u32 * del_ext;
+    // (the cheapest gap along the row into the cell at hand)
+    let mut left = bigp;
     let mut x = 0;
-    if len >= 4 {
-        // per cell of the four: its number, and what the gap along the row adds to a cell
-        // (a[y] of `window_row32_avx512`) and takes from a minimum; each moves on by four cells
+    // (a cell's number is kept in eight bits below its cost)
+    if (4..=256).contains(&len) {
+        // Per cell of the four: its number; and for the gap along the row, counted from the
+        // four at hand, so that nothing of it moves on with the row but the one minimum: what
+        // a gap opened in the cell costs when it reaches the first cell of the next four,
+        // and how much less a gap that reaches that cell costs when it stops at this one.
         let lanes = |f: &dyn Fn(u32) -> u32| [f(0), f(1), f(2), f(3)];
         let xs0 = lanes(&|k| k);
         let ex0 = lanes(&|k| enter_s.wrapping_add(2 * k));
-        let a0 = lanes(&|k| open_del + (len as u32 - 1 - k) * del_ext);
-        let back0 = lanes(&|k| (len as u32 - k) * del_ext);
+        let a0 = lanes(&|k| open_del + (3 - k) * del_ext);
+        let back0 = lanes(&|k| (4 - k) * del_ext);
         // (the bytes of one cell's lane all become that cell's genome base)
         let spread: [u8; 16] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3];
         // SAFETY: NEON is part of the aarch64 baseline; every load and store is of four cells
@@ -998,9 +1005,10 @@ fn window_row32_neon(
             let down = vdupq_n_s32(-(sh as i32));
             let mut xs = vld1q_u32(xs0.as_ptr());
             let mut ex = vld1q_u32(ex0.as_ptr());
-            let mut av = vld1q_u32(a0.as_ptr());
-            let mut backv = vld1q_u32(back0.as_ptr());
-            let mut carry = vdupq_n_u32(carry_s);
+            let av = vld1q_u32(a0.as_ptr());
+            let backv = vld1q_u32(back0.as_ptr());
+            // (the cheapest gap into the first cell of the four at hand)
+            let mut carry = vdupq_n_u32(left);
             let (mut blv, mut bev, mut lowv) = (none, none, none);
             while x + 4 <= len {
                 // every way into a cell but along the row (a cell the window may not be
@@ -1018,43 +1026,40 @@ fn window_row32_neon(
                 let gs =
                     vreinterpretq_u8_u32(vdupq_n_u32((g.as_ptr().add(x) as *const u32).read_unaligned()));
                 let same = vreinterpretq_u32_u8(vceqq_u8(vqtbl1q_u8(gs, spread), read));
-                let d = vorrq_u32(
-                    vaddq_u32(vld1q_u32(pd.as_ptr().add(x)), vbicq_u32(mismatch, same)),
-                    one,
-                );
+                let dv = vld1q_u32(pd.as_ptr().add(x));
+                let d = vorrq_u32(vbslq_u32(same, dv, vaddq_u32(dv, mismatch)), one);
                 vst1q_u32(nu.as_mut_ptr().add(x), f);
                 let c = vminq_u32(vminq_u32(e, d), f);
                 // along the row
                 let mut p = vaddq_u32(vorrq_u32(c, one), av);
                 p = vminq_u32(p, vextq_u32::<3>(none, p));
                 p = vminq_u32(p, vextq_u32::<2>(none, p));
-                let c = vminq_u32(c, vsubq_u32(vminq_u32(carry, p), backv));
+                let ahead = vaddq_u32(carry, step);
+                let c = vminq_u32(c, vsubq_u32(vminq_u32(ahead, p), backv));
                 vst1q_u32(hr.as_mut_ptr().add(x), c);
-                carry = vminq_u32(carry, vdupq_laneq_u32::<3>(p));
+                carry = vminq_u32(ahead, vdupq_laneq_u32::<3>(p));
                 // leaving the window in this row, or ending the read ("no path" has no low
-                // bit, so the low bit alone says a cell is a path that used the window)
+                // bit, so the low bit alone says a cell is a path that used the window). A
+                // cell that did not is given a cost of all ones, which the sum with the cost
+                // of leaving stays at; with its number below, it is still above every cell
+                // that did (whose cost and cost of leaving are far smaller), and such a
+                // minimum is told apart at the end.
                 lowv = vminq_u32(lowv, c);
-                let used = vtstq_u32(c, one);
-                let cost = vshlq_u32(c, down);
-                let l = vorrq_u32(
-                    vshlq_n_u32::<8>(vaddq_u32(cost, vld1q_u32(lv.as_ptr().add(x)))),
-                    xs,
-                );
-                let t = vorrq_u32(vshlq_n_u32::<8>(cost), xs);
-                blv = vminq_u32(blv, vornq_u32(l, used));
-                bev = vminq_u32(bev, vornq_u32(t, used));
+                let cost = vornq_u32(vshlq_u32(c, down), vtstq_u32(c, one));
+                let l = vsliq_n_u32::<8>(xs, vqaddq_u32(cost, vld1q_u32(lv.as_ptr().add(x))));
+                let t = vsliq_n_u32::<8>(xs, cost);
+                blv = vminq_u32(blv, l);
+                bev = vminq_u32(bev, t);
                 xs = vaddq_u32(xs, four);
                 ex = vaddq_u32(ex, eight);
-                av = vsubq_u32(av, step);
-                backv = vsubq_u32(backv, step);
                 x += 4;
             }
-            (bl, be, low) = (vminvq_u32(blv), vminvq_u32(bev), vminvq_u32(lowv));
-            carry_s = vgetq_lane_u32::<0>(carry);
+            let found = |v: u32| if v >= 0xffff_ff00 { u32::MAX } else { v };
+            (bl, be, low) = (found(vminvq_u32(blv)), found(vminvq_u32(bev)), vminvq_u32(lowv));
+            left = vgetq_lane_u32::<0>(carry);
         }
     }
     // the cells left over, as in the plain code
-    let mut left = carry_s - (len - x) as u32 * del_ext;
     while x < len {
         let may = ((x >= x_min) as u32).wrapping_neg();
         let e = (enter_s.wrapping_add(en[x]).wrapping_add(2 * x as u32) & may) | (bigp & !may);
