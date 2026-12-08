@@ -84,6 +84,7 @@ pub mod dna_tags;
 mod gap;
 pub mod index;
 pub mod junctions;
+mod levels;
 pub mod map;
 mod rows;
 pub mod wave;
