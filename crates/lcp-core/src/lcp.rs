@@ -1904,26 +1904,86 @@ mod tests {
         }
     }
 
+    /// The masks of the block at `blk` by `level`'s kernel on a filled-up copy, as the scan
+    /// takes its edge blocks (`None` if the level scans `T` in the scalar loop).
+    fn masks_padded_at<T: Sym>(level: SimdLevel, s: &[T], blk: usize) -> Option<(u64, u64, u64)> {
+        assert!(simd::detected().includes(level) && blk + 2 < s.len());
+        match level {
+            // SAFETY: the CPU supports the level (asserted above).
+            #[cfg(target_arch = "x86_64")]
+            SimdLevel::Avx512 => Some(unsafe { masks_padded::<T, Avx512Masks>(s, blk) }),
+            #[cfg(target_arch = "x86_64")]
+            SimdLevel::Avx2 => Some(unsafe { masks_padded::<T, Avx2Masks>(s, blk) }),
+            #[cfg(target_arch = "aarch64")]
+            SimdLevel::Neon => Some(unsafe { masks_padded::<T, NeonMasks>(s, blk) }),
+            _ => None,
+        }
+    }
+
     proptest::proptest! {
-        /// Every level's vector masks equal the scalar scan's on whole blocks, over all byte
-        /// values and across the u64 range.
+        /// Every level's vector masks (cores, runs and adjacent changes, each of them) equal
+        /// the scalar scan's, on whole blocks and on the filled-up blocks of the edges: over
+        /// all byte values and across the u64 range, and over alphabets of two to four
+        /// symbols, where runs are common. Every vector level has a kernel for both kinds
+        /// of symbol, and the test fails if one is not run.
         #[test]
         fn masks_equal_scalar(
             s in proptest::collection::vec(proptest::prelude::any::<u8>(), 68..300),
             at in 1usize..300,
             hi in proptest::collection::vec(proptest::sample::select(vec![0u64, 1, (1 << 63) - 1, 1 << 63, u64::MAX - 1, u64::MAX]), 300),
+            symbols in proptest::sample::select(vec![0u8, 2, 3, 4]),
+            short in 3usize..70,
         ) {
             let n = s.len();
             let blk = 1 + at % (n - 67);
-            // Wide symbols whose order the low byte decides only among equal high parts.
-            let w: Vec<u64> = s.iter().zip(&hi).map(|(&b, &h)| (h & !0xff) | b as u64).collect();
+            let (s, w): (Vec<u8>, Vec<u64>) = if symbols == 0 {
+                // Wide symbols whose order the low byte decides only among equal high parts.
+                let w = s.iter().zip(&hi).map(|(&b, &h)| (h & !0xff) | b as u64).collect();
+                (s, w)
+            } else {
+                // Few symbols: wide ones that differ only in their high or their low bits.
+                let s: Vec<u8> = s.iter().map(|&b| b % symbols).collect();
+                let w = s.iter().map(|&c| [1, 1 << 63, (1 << 63) + 1, u64::MAX][c as usize]).collect();
+                (s, w)
+            };
             for level in crate::simd::supported() {
-                if let Some(got) = masks_at(level, &s, blk) {
+                let (got_s, got_w) = (masks_at(level, &s, blk), masks_at(level, &w, blk));
+                proptest::prop_assert_eq!(got_s.is_some(), level != SimdLevel::Scalar, "u8 kernel at {}", level);
+                proptest::prop_assert_eq!(got_w.is_some(), level != SimdLevel::Scalar, "u64 kernel at {}", level);
+                if let Some(got) = got_s {
                     proptest::prop_assert_eq!(got, masks_scalar(&s, blk), "u8 at {}", level);
                 }
-                if let Some(got) = masks_at(level, &w, blk) {
+                if let Some(got) = got_w {
                     proptest::prop_assert_eq!(got, masks_scalar(&w, blk), "u64 at {}", level);
                 }
+                // The edge blocks: the first, the last, and all of a short sequence.
+                for (len, blk) in [(n, 0), (n, (n - 3) / 64 * 64), (short, 0)] {
+                    let end = (blk + 64).min(len - 2);
+                    if let Some(got) = masks_padded_at(level, &s[..len], blk) {
+                        proptest::prop_assert_eq!(got, masks_edge(&s[..len], blk, end), "u8 edge {} of {} at {}", blk, len, level);
+                    }
+                    if let Some(got) = masks_padded_at(level, &w[..len], blk) {
+                        proptest::prop_assert_eq!(got, masks_edge(&w[..len], blk, end), "u64 edge {} of {} at {}", blk, len, level);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A block of runs has changes and runs in its masks at every level (a kernel that gave
+    /// no changes would leave every run open, and one that gave no runs would lose them).
+    #[test]
+    fn masks_show_runs_and_changes() {
+        let s: Vec<u8> = (0..140).map(|i| (i / 3 % 2) as u8).collect();
+        let w: Vec<u64> = s.iter().map(|&b| (b as u64) << 40).collect();
+        let want = masks_scalar(&s, 1);
+        assert!(want.1.count_ones() > 15 && want.2.count_ones() > 15 && want.0 == 0);
+        for level in crate::simd::supported() {
+            for got in [masks_at(level, &s, 1), masks_at(level, &w, 1)] {
+                assert!(got.is_none_or(|g| g == want), "{level}");
+            }
+            for got in [masks_padded_at(level, &s, 0), masks_padded_at(level, &w, 0)] {
+                assert!(got.is_none_or(|g| g == masks_edge(&s, 0, 64)), "{level}");
             }
         }
     }
