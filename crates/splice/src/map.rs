@@ -5743,11 +5743,43 @@ impl Mapper {
                 (w, (1u64 << (2 * len)) - 1, (len / 8) as u32)
             })
             .collect();
+        // Nearly every candidate matches the probe at no offset, and to find that out offset
+        // by offset is most of the work. A match has `allowed` bases wrong at most, so of
+        // any `allowed + 1` stretches of it that do not overlap, one at least has none
+        // wrong. The first three stretches of five bases of the probe at every offset are
+        // noted here, each as a bit of a small table, and a candidate whose own three
+        // stretches are all absent from the tables is passed over. (An offset with too few
+        // bases for its stretches, which the lengths above rule out: no candidate is passed
+        // over.)
+        const STRETCH: u32 = 5;
+        let mut noted = [[0u64; 16]; 3];
+        let mut all = false;
+        for &(w, mask, allowed) in &packed {
+            let stretches = allowed as usize + 1;
+            if stretches > noted.len() || (stretches as u32 * STRETCH) * 2 > mask.count_ones() {
+                all = true;
+                continue;
+            }
+            for (j, table) in noted.iter_mut().enumerate().take(stretches) {
+                let key = (w >> (2 * STRETCH as usize * j)) as usize & 1023;
+                table[key >> 6] |= 1 << (key & 63);
+            }
+        }
+        let may_match = |g: u64| {
+            let bit = |j: usize| {
+                let key = (g >> (2 * STRETCH as usize * j)) as usize & 1023;
+                noted[j][key >> 6] >> (key & 63) & 1
+            };
+            all || (bit(0) | bit(1) | bit(2)) != 0
+        };
         for p in cands {
-            if p < from || p >= hi || gv.enter_motif(ix, p, minus) > 5 {
+            if p < from || p >= hi {
                 continue;
             }
             let Some(g) = gv.word(ix, p) else { continue };
+            if !may_match(g) || gv.enter_motif(ix, p, minus) > 5 {
+                continue;
+            }
             // the exon can start a few read bases into the probe
             for (o, &(w, mask, allowed)) in packed.iter().enumerate() {
                 let x = (g ^ w) & mask;
