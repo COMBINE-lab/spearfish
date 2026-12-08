@@ -75,12 +75,8 @@ fn level1_in(codes: &[u8], lo: usize, hi: usize, seed: u64, bits: &mut BitArena)
     }
 }
 
-/// [`level1_in`], kept out of the loop over the short cores.
-#[cold]
-#[inline(never)]
-fn level1_long(codes: &[u8], lo: usize, hi: usize, seed: u64, bits: &mut BitArena) -> u64 {
-    level1_in(codes, lo, hi, seed, bits)
-}
+/// How many slots past the last item a vector kernel may write: it stores whole registers.
+const SLACK: usize = 8;
 
 /// The level-1 cores `spans` of `codes`: their labels, starts and (`ends`) ends appended to
 /// `lv`, and (`strings`) their DCT bit strings to `bits`, all as [`level1_in`] gives them core
@@ -88,9 +84,11 @@ fn level1_long(codes: &[u8], lo: usize, hi: usize, seed: u64, bits: &mut BitAren
 /// branch on their length or on where they lie: the word that holds the core is read from the
 /// core's first base, or, for a core within eight bases of the end of the sequence, from the
 /// last eight bases and shifted. Everything is written through pointers into space reserved
-/// once.
+/// once; the rare longer cores are done again one by one afterwards.
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn level1_all(
+    simd: SimdLevel,
     codes: &[u8],
     spans: &[[u32; 2]],
     seed: u64,
@@ -102,64 +100,243 @@ fn level1_all(
     let (n, m) = (codes.len(), spans.len());
     let at = lv.0.len();
     debug_assert!(lv.1.len() == at && (!ends || lv.2.len() == at));
-    lv.0.reserve(m);
-    lv.1.reserve(m);
+    lv.0.reserve(m + SLACK);
+    lv.1.reserve(m + SLACK);
     if ends {
-        lv.2.reserve(m);
+        lv.2.reserve(m + SLACK);
     }
-    let (labels, starts, stops) = (lv.0.as_mut_ptr(), lv.1.as_mut_ptr(), lv.2.as_mut_ptr());
-    let mut none = BitArena::default();
-    let bits = if strings { bits } else { &mut none };
     let first = bits.len();
-    let (mut heads, mut lens) = bits.reserve_items(m);
-    // The last place a whole word can be read from (unused if the sequence is shorter).
-    let last = n.saturating_sub(8);
-    for (i, &[lo, hi]) in spans.iter().enumerate() {
-        let (lo, hi) = (lo as usize, hi as usize);
-        assert!(lo < hi && hi <= n);
-        let len = hi - lo;
-        let label = if len <= 8 && n >= 8 {
-            let from = lo.min(last);
-            // SAFETY: `from + 8 <= n`.
-            let w =
-                u64::from_be_bytes(unsafe { codes.as_ptr().add(from).cast::<[u8; 8]>().read_unaligned() });
-            // (`lo - from < 8`: the core's first base goes to the highest byte)
-            let x = pack8(w << (8 * (lo - from))) >> (16 - 2 * len);
-            // SAFETY: slot `first + i` is within the `m` reserved after `first`.
-            unsafe {
-                heads.add(i).write(x);
-                lens.add(i).write(2 * len as u32);
-            }
-            // A leading 1 marks the length: injective, and fmix64 is a bijection.
-            fmix64((x | (1u64 << (2 * len))) ^ seed)
-        } else {
-            // SAFETY: the `i` items before this one were written above or pushed here.
-            unsafe { bits.set_items(first + i) };
-            let label = level1_long(codes, lo, hi, seed, bits);
-            (heads, lens) = bits.reserve_items(m - i - 1);
-            // (the pointers are to the slot of the next item: step back to this run's first)
-            heads = heads.wrapping_sub(i + 1);
-            lens = lens.wrapping_sub(i + 1);
-            label
-        };
-        // SAFETY: slot `at + i` is within the `m` reserved after `at`.
-        unsafe {
-            labels.add(at + i).write(label);
-            starts.add(at + i).write(lo as u32);
-            if ends {
-                stops.add(at + i).write(hi as u32);
-            }
+    let (heads, lens) = if strings {
+        bits.reserve_items(m + SLACK)
+    } else {
+        (std::ptr::null_mut(), std::ptr::null_mut())
+    };
+    // SAFETY: `at` is within each allocation (`lv.2` is not written unless `ends`).
+    let out = unsafe {
+        Level1Out {
+            labels: lv.0.as_mut_ptr().add(at),
+            starts: lv.1.as_mut_ptr().add(at),
+            stops: if ends {
+                lv.2.as_mut_ptr().add(at)
+            } else {
+                std::ptr::null_mut()
+            },
+            heads,
+            lens,
         }
-    }
+    };
+    let long = match simd {
+        // SAFETY: the CPU has the level's features (the caller's entry point is compiled for
+        // them), the sequence has eight bases, and each output has room for `m + SLACK` items.
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::Avx512 if n >= 8 => unsafe { level1_avx512(codes, spans, seed, &out) },
+        // SAFETY: each output has room for `m` items.
+        _ => unsafe { level1_short(codes, spans, seed, &out) },
+    };
     // SAFETY: `m` items were written to each.
     unsafe {
-        bits.set_items(first + m);
+        if strings {
+            bits.set_items(first + m);
+        }
         lv.0.set_len(at + m);
         lv.1.set_len(at + m);
         if ends {
             lv.2.set_len(at + m);
         }
     }
+    if long {
+        level1_long(
+            codes,
+            spans,
+            seed,
+            &mut lv.0[at..],
+            strings.then_some((bits, first)),
+        );
+    }
+}
+
+/// Where [`level1_all`] writes the cores (a null pointer: not wanted).
+struct Level1Out {
+    labels: *mut u64,
+    starts: *mut u32,
+    stops: *mut u32,
+    /// Low word and length of each bit string.
+    heads: *mut u64,
+    lens: *mut u32,
+}
+
+/// [`level1_all`] of the cores of at most eight bases in a sequence of at least eight; says
+/// whether there were others, for which it wrote a label and a bit string that mean nothing.
+///
+/// # Safety
+/// Each output of `out` that is not null has room for `spans.len()` items.
+#[inline(always)]
+unsafe fn level1_short(codes: &[u8], spans: &[[u32; 2]], seed: u64, out: &Level1Out) -> bool {
+    let n = codes.len();
+    // The last place a whole word can be read from (unused if the sequence is shorter).
+    let last = n.saturating_sub(8);
+    let mut long = false;
+    for (i, &[lo, hi]) in spans.iter().enumerate() {
+        let (lo, hi) = (lo as usize, hi as usize);
+        assert!(lo < hi && hi <= n);
+        let len = hi - lo;
+        let (mut x, mut label) = (0, 0);
+        if len <= 8 && n >= 8 {
+            let from = lo.min(last);
+            // SAFETY: `from + 8 <= n`.
+            let w =
+                u64::from_be_bytes(unsafe { codes.as_ptr().add(from).cast::<[u8; 8]>().read_unaligned() });
+            // (`lo - from < 8`: the core's first base goes to the highest byte)
+            x = pack8(w << (8 * (lo - from))) >> (16 - 2 * len);
+            // A leading 1 marks the length: injective, and fmix64 is a bijection.
+            label = fmix64((x | (1u64 << (2 * len))) ^ seed);
+        } else {
+            long = true;
+        }
+        // SAFETY: as the caller guarantees.
+        unsafe {
+            if !out.heads.is_null() {
+                out.heads.add(i).write(x);
+                out.lens.add(i).write(2 * len as u32);
+            }
+            out.labels.add(i).write(label);
+            out.starts.add(i).write(lo as u32);
+            if !out.stops.is_null() {
+                out.stops.add(i).write(hi as u32);
+            }
+        }
+    }
+    long
+}
+
+/// The cores [`level1_short`] and the vector kernels leave: each longer core's label into its
+/// place in `labels`, and its bit string into its place among the items of `bits` that follow
+/// the first `.1` (items are replaced in order, as the arena needs for its long ones).
+#[cold]
+#[inline(never)]
+fn level1_long(
+    codes: &[u8],
+    spans: &[[u32; 2]],
+    seed: u64,
+    labels: &mut [u64],
+    mut strings: Option<(&mut BitArena, usize)>,
+) {
+    let mut none = BitArena::default();
+    for (i, &[lo, hi]) in spans.iter().enumerate() {
+        if hi - lo <= 8 && codes.len() >= 8 {
+            continue;
+        }
+        labels[i] = match &mut strings {
+            Some((bits, first)) => {
+                let all = bits.len();
+                // SAFETY: fewer items than the arena holds; the push below writes item
+                // `first + i` anew in its place, and the arena again holds `all` whole items.
+                unsafe {
+                    bits.set_items(*first + i);
+                    let label = level1_in(codes, lo as usize, hi as usize, seed, bits);
+                    bits.set_items(all);
+                    label
+                }
+            }
+            None => {
+                none.clear();
+                level1_in(codes, lo as usize, hi as usize, seed, &mut none)
+            }
+        };
+    }
+}
+
+/// A 64-bit product of each lane with `c` (AVX-512 F has no such multiply).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+fn mul64_avx512(x: std::arch::x86_64::__m512i, c: u64) -> std::arch::x86_64::__m512i {
+    use std::arch::x86_64::*;
+    let (cl, ch) = (
+        _mm512_set1_epi64((c & 0xffff_ffff) as i64),
+        _mm512_set1_epi64((c >> 32) as i64),
+    );
+    // Low half times low half in full, and the two cross products' low halves on top.
+    let ll = _mm512_mul_epu32(x, cl);
+    let cross = _mm512_add_epi64(
+        _mm512_mul_epu32(_mm512_srli_epi64::<32>(x), cl),
+        _mm512_mul_epu32(x, ch),
+    );
+    _mm512_add_epi64(ll, _mm512_slli_epi64::<32>(cross))
+}
+
+/// [`fmix64`] of each lane.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+fn fmix64_avx512(x: std::arch::x86_64::__m512i) -> std::arch::x86_64::__m512i {
+    use std::arch::x86_64::*;
+    let x = _mm512_xor_si512(x, _mm512_srli_epi64::<33>(x));
+    let x = mul64_avx512(x, 0xff51_afd7_ed55_8ccd);
+    let x = _mm512_xor_si512(x, _mm512_srli_epi64::<33>(x));
+    let x = mul64_avx512(x, 0xc4ce_b9fe_1a85_ec53);
+    _mm512_xor_si512(x, _mm512_srli_epi64::<33>(x))
+}
+
+/// [`level1_short`] eight cores a step: the eight words are gathered, each word's eight codes
+/// are packed by two multiply-and-add steps (pairs, then fours) and a shift, and the labels
+/// are mixed in 64-bit lanes.
+///
+/// # Safety
+/// The CPU has AVX-512 F/BW/VL, `codes` has at least eight bases, every span lies in it, and
+/// each output of `out` that is not null has room for `spans.len() + SLACK` items.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline]
+unsafe fn level1_avx512(codes: &[u8], spans: &[[u32; 2]], seed: u64, out: &Level1Out) -> bool {
+    use std::arch::x86_64::*;
+    let m = spans.len();
+    let last = _mm512_set1_epi64((codes.len() - 8) as i64);
+    let seed = _mm512_set1_epi64(seed as i64);
+    let mut long = 0u8;
+    let mut i = 0;
+    while i < m {
+        let k = if m - i >= 8 { 0xff } else { (1u8 << (m - i)) - 1 };
+        // SAFETY: the lanes of `k` are spans; the others are not read.
+        let v = unsafe { _mm512_maskz_loadu_epi64(k, spans.as_ptr().add(i).cast()) };
+        let lo = _mm512_and_si512(v, _mm512_set1_epi64(0xffff_ffff));
+        let hi = _mm512_srli_epi64::<32>(v);
+        let len = _mm512_sub_epi64(hi, lo);
+        let from = _mm512_min_epu64(lo, last);
+        // SAFETY: `from + 8 <= codes.len()` in every lane.
+        let w = unsafe {
+            _mm512_mask_i64gather_epi64::<1>(_mm512_setzero_si512(), k, from, codes.as_ptr().cast())
+        };
+        // The core's first code to the lowest byte (`lo - from < 8`), two bits of each byte.
+        let w = _mm512_srlv_epi64(w, _mm512_slli_epi64::<3>(_mm512_sub_epi64(lo, from)));
+        let w = _mm512_and_si512(w, _mm512_set1_epi8(3));
+        // Pairs of codes (the first times 4), fours (the first pair times 16), all eight (the
+        // first four times 256): the first code highest.
+        let pairs = _mm512_maddubs_epi16(w, _mm512_set1_epi16(0x0104));
+        let fours = _mm512_madd_epi16(pairs, _mm512_set1_epi32(0x0001_0010));
+        let all = _mm512_or_si512(_mm512_slli_epi64::<8>(fours), _mm512_srli_epi64::<32>(fours));
+        let all = _mm512_and_si512(all, _mm512_set1_epi64(0xffff));
+        // (a longer core shifts by more than a lane holds, which gives 0)
+        let len2 = _mm512_add_epi64(len, len);
+        let x = _mm512_srlv_epi64(all, _mm512_sub_epi64(_mm512_set1_epi64(16), len2));
+        let marked = _mm512_or_si512(x, _mm512_sllv_epi64(_mm512_set1_epi64(1), len2));
+        let label = fmix64_avx512(_mm512_xor_si512(marked, seed));
+        // SAFETY: slots `i..i + 8` are within the `m + SLACK` of each output.
+        unsafe {
+            if !out.heads.is_null() {
+                _mm512_storeu_si512(out.heads.add(i).cast(), x);
+                _mm256_storeu_si256(out.lens.add(i).cast(), _mm512_cvtepi64_epi32(len2));
+            }
+            _mm512_storeu_si512(out.labels.add(i).cast(), label);
+            _mm256_storeu_si256(out.starts.add(i).cast(), _mm512_cvtepi64_epi32(lo));
+            if !out.stops.is_null() {
+                _mm256_storeu_si256(out.stops.add(i).cast(), _mm512_cvtepi64_epi32(hi));
+            }
+        }
+        long |= k & _mm512_cmpgt_epu64_mask(len, _mm512_set1_epi64(8));
+        i += 8;
+    }
+    long != 0
 }
 
 /// Label of a level-k core from its children's (label, offset from the first child).
@@ -479,7 +656,16 @@ impl LcpParser {
         cur.2.clear();
         sc.bits[0].clear();
         // Bit strings feed the next level's DCT: none needed for the top level.
-        level1_all(codes, &sc.spans, seed1, k > 1, O::ENDS, cur, &mut sc.bits[0]);
+        level1_all(
+            simd,
+            codes,
+            &sc.spans,
+            seed1,
+            k > 1,
+            O::ENDS,
+            cur,
+            &mut sc.bits[0],
+        );
         if O::ENDS && sc.lower == 1 {
             sc.lower_out.extend_top(&sc.lv[0].0, &sc.lv[0].1, &sc.lv[0].2, o);
         }
@@ -1196,6 +1382,81 @@ mod tests {
                 b.push_item(0x1b, 6);
                 assert_eq!(a.dct(1), b.dct(1), "{lo}..{hi}");
             }
+        }
+    }
+
+    proptest::proptest! {
+        /// Every level labels a batch of level-1 cores as the cores are labelled one by one:
+        /// labels, starts, ends and bit strings, for short cores, long ones and those at the
+        /// end of the sequence, after items that are there already.
+        #[test]
+        fn level1_batch_equals_single(
+            codes in proptest::collection::vec(0u8..4, 1..200),
+            cores in proptest::collection::vec((0usize..200, proptest::sample::select(vec![1usize, 2, 3, 3, 3, 4, 4, 5, 6, 7, 8, 8, 9, 12, 31, 32, 33, 70])), 0..40),
+            strings in proptest::prelude::any::<bool>(),
+            ends in proptest::prelude::any::<bool>(),
+        ) {
+            let n = codes.len();
+            let spans: Vec<[u32; 2]> = cores
+                .iter()
+                .map(|&(lo, len)| (lo % n, len))
+                .map(|(lo, len)| [lo as u32, (lo + len).min(n) as u32])
+                .collect();
+            let mut want = (vec![5u64], vec![6u32], if ends { vec![7u32] } else { vec![] });
+            let mut want_bits = BitArena::default();
+            want_bits.push_item(0x1b, 6);
+            for &[lo, hi] in &spans {
+                let mut none = BitArena::default();
+                let bits = if strings { &mut want_bits } else { &mut none };
+                want.0.push(level1_in(&codes, lo as usize, hi as usize, 9, bits));
+                want.1.push(lo);
+                if ends {
+                    want.2.push(hi);
+                }
+            }
+            for level in crate::simd::supported() {
+                let mut got = (vec![5u64], vec![6u32], if ends { vec![7u32] } else { vec![] });
+                let mut bits = BitArena::default();
+                bits.push_item(0x1b, 6);
+                level1_at(level, &codes, &spans, 9, strings, ends, &mut got, &mut bits);
+                proptest::prop_assert_eq!(&got, &want, "{}", level);
+                proptest::prop_assert_eq!(bits.parts(), want_bits.parts(), "{}", level);
+            }
+        }
+    }
+
+    /// [`level1_all`] at `level`, through an entry point compiled for it.
+    #[allow(clippy::too_many_arguments)]
+    fn level1_at(
+        level: SimdLevel,
+        codes: &[u8],
+        spans: &[[u32; 2]],
+        seed: u64,
+        strings: bool,
+        ends: bool,
+        lv: &mut (Vec<u64>, Vec<u32>, Vec<u32>),
+        bits: &mut BitArena,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2,fma,bmi1,bmi2,popcnt,lzcnt")]
+        #[allow(clippy::too_many_arguments)]
+        fn avx512(
+            codes: &[u8],
+            spans: &[[u32; 2]],
+            seed: u64,
+            strings: bool,
+            ends: bool,
+            lv: &mut (Vec<u64>, Vec<u32>, Vec<u32>),
+            bits: &mut BitArena,
+        ) {
+            level1_all(SimdLevel::Avx512, codes, spans, seed, strings, ends, lv, bits)
+        }
+        assert!(simd::detected().includes(level));
+        match level {
+            // SAFETY: the CPU supports the level (asserted above).
+            #[cfg(target_arch = "x86_64")]
+            SimdLevel::Avx512 => unsafe { avx512(codes, spans, seed, strings, ends, lv, bits) },
+            _ => level1_all(level, codes, spans, seed, strings, ends, lv, bits),
         }
     }
 

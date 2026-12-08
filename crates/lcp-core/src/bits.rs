@@ -157,6 +157,22 @@ impl BitArena {
         self.push_item(acc, nb);
     }
 
+    /// Everything the arena holds (to compare two arenas).
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn parts(
+        &self,
+    ) -> (
+        &[u64],
+        &[u32],
+        &[u64],
+        &[(u32, u32)],
+        (u32, Option<u64>, u64, u32),
+    ) {
+        let open = (self.cur_len, self.cur_head, self.acc, self.acc_bits);
+        (&self.head, &self.len, &self.tail, &self.long, open)
+    }
+
     /// Word `w` of item `i` (0 past its end).
     fn word(&self, i: usize, w: usize) -> u64 {
         if w == 0 {
