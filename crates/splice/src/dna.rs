@@ -198,6 +198,8 @@ pub struct DnaOptions {
     /// A stretch of an alignment that holds an event is aligned again whole, with the costs
     /// a gap has when indels are placed (see `stretches`).
     pub event_stretches: bool,
+    /// (trial knobs of `stretches`: diagonals to each side, the longest gap whose diagonals are all taken, the furthest reach, the most cells)
+    pub stretch_knobs: (i64, i64, u32, usize),
     /// The second look at a read in several records also tries each record on with the
     /// records further along its line (see `through`).
     pub through_records: bool,
@@ -265,6 +267,7 @@ impl Default for DnaOptions {
             gap_events: true,
             more_copies: false,
             event_stretches: false,
+            stretch_knobs: (16, 100, 2048, 1 << 20),
             through_records: true,
             through_ends: true,
             twin_places: true,
@@ -655,6 +658,7 @@ pub struct DnaScratch {
     budget: u64,
     ksw: ksw2rs::Aligner,
     small: crate::base::Small,
+    levels: crate::levels::Levels,
     seg: Vec<u32>,
     out: Vec<u32>,
     /// What the vote of each seed counts, by its number (rarer seeds count more).
@@ -3538,8 +3542,8 @@ impl DnaMapper {
         }
     }
 
-    /// Stretches that hold an event, aligned again whole with the costs a gap has when
-    /// indels are placed.
+    /// Stretches that hold an event, aligned again with the costs a gap has when indels are
+    /// placed.
     ///
     /// The extensions look for the fewest edits, and an extension that stops is taken up
     /// again from a seed match past the stop: the two pieces are then cut where they meet,
@@ -3553,170 +3557,260 @@ impl DnaMapper {
     /// bases that the two have in common. A caller that gathers reads by the gaps they
     /// show at a place then finds no two reads alike.
     ///
-    /// So each stretch between two clean runs of matches that holds a long gap and another
-    /// difference, or gaps of some length in several places, is aligned again from end to
-    /// end. The costs are those of [`crate::base::window`] with its second gap cost: a gap
-    /// pays mostly for being there once it is long, so one event comes out as one gap, and
-    /// two events stay two where the bases between them match. The diagonals allowed are
-    /// those the old alignment passes and some to each side. The new alignment stands when
-    /// it scores higher by these costs than the old one; a stretch whose table would be
-    /// too large stays as it is (and [`Self::regap`] looks at it).
+    /// So each long gap, and each group of gaps that together are long, is aligned again
+    /// with what is around it, from end to end, with the two gap costs of
+    /// [`crate::levels`]: a gap pays mostly for being there once it is long, so one event
+    /// comes out as one gap, and two events stay two where the bases between them match.
+    ///
+    /// How much is aligned again is asked of the sequence. The gap could lie further left
+    /// if the read bases before it also match the genome along the diagonal that the
+    /// alignment has after it, and further right if those after it match along the
+    /// diagonal before it; so the stretch reaches as far to each side as the bases, a
+    /// window at a time, go on matching on the other side's diagonal. In sequence that is
+    /// no repeat that is no further than a window; in a tandem repeat it is the repeat.
+    /// The table holds the diagonals that the old alignment runs along with some to each
+    /// side, and all those that a gap of moderate length crosses, where the event may be
+    /// two; a long gap may cross from any of them to any other. The new alignment stands
+    /// when it scores higher by these costs.
     fn stretches(&self, sc: &mut DnaScratch, p: &mut Piece) {
-        // (a run of this many matches bounds a stretch; this many of them are aligned again)
+        // (a run of this many matches parts two groups of gaps; a gap this long counts in a
+        // group; a gap this long is an event by itself, and so is a group with this many
+        // bases in two gaps or more)
         const CLEAN: u32 = 64;
-        const FLANK: u32 = 16;
-        // (a gap this long is an event of its own; gaps in several places with this many
-        // bases together may be one that was written in parts)
+        const LEAST: u32 = 8;
         const LONG: u32 = 50;
         const SUM: u32 = 30;
-        // (diagonals beyond those of the old alignment; the most cells of a table)
-        const SLACK: i64 = 64;
-        const CELLS: usize = 1 << 22;
+        // (the window of the reach, the matches it must hold, and the furthest reach)
+        const WINDOW: u32 = 32;
+        const ALIKE: u32 = 20;
+        // (bases of the old alignment beyond the reach that are aligned again)
+        const MARGIN: u32 = 16;
+        let (slack, full, reach, cells) = self.opt.stretch_knobs;
+        let costs = crate::levels::Costs { mismatch: 4, q1: 4, e1: 2, q2: 24, e2: 1 };
         let gap = |c: u32| matches!(c & 15, I | D);
-        if !p.ops.iter().any(|&c| gap(c) && c >> 4 >= SUM / 2) {
+        let counts = |c: u32| gap(c) && c >> 4 >= LEAST;
+        if !p.ops.iter().any(|&c| counts(c)) {
             return;
         }
         let ix = &*self.index;
+        let o = p.o;
         let score = |ops: &[u32]| -> i64 {
             ops.iter()
                 .map(|&c| {
                     let l = (c >> 4) as i64;
                     match c & 15 {
                         M => 2 * l,
-                        X => -4 * l,
-                        _ => -(4 + 2 * l).min(24 + l),
+                        X => -(costs.mismatch as i64) * l,
+                        _ => -costs.gap(l),
                     }
                 })
                 .sum()
         };
-        let n = p.ops.len();
-        // (the operations before `x` as they now are; the matches of the run before `x` that
-        // are still there to take, and those of the next run that a stretch took already)
-        let mut res: Vec<u32> = Vec::with_capacity(n + 16);
-        let (mut avail, mut owed) = (0u32, 0u32);
-        let mut changed = false;
+        // (how many of the read bases [`from`, `from` + WINDOW) match the genome on the
+        // diagonal `line`, at best when the diagonal may be one to either side: the read's
+        // errors move it. Returns the matches and the diagonal.)
+        let alike = |sc: &mut DnaScratch, from: u32, line: i64| -> (u32, i64) {
+            let ta = from as i64 + line - 1;
+            if ta < 0 || ta + WINDOW as i64 + 2 > ix.total_len() as i64 {
+                return (0, line);
+            }
+            ix.bases(ta as u32, ta as u32 + WINDOW + 2, &mut sc.gbuf);
+            let a = &sc.codes[o][from as usize..(from + WINDOW) as usize];
+            let mut best = (0u32, line);
+            // (the diagonal itself first: it wins a tie)
+            for d in [1usize, 0, 2] {
+                let same = a.iter().zip(&sc.gbuf[d..]).filter(|(x, y)| x == y).count() as u32;
+                if same > best.0 {
+                    best = (same, line + d as i64 - 1);
+                }
+            }
+            best
+        };
+        let mut old: Vec<u32> = Vec::new();
+        let mut fresh: Vec<u32> = Vec::new();
+        let mut bands: Vec<crate::levels::Band> = Vec::new();
         let (mut q, mut t) = (p.qa, p.ts);
         let mut x = 0;
-        while x < n {
+        while x < p.ops.len() {
             let c = p.ops[x];
-            if c & 15 == M {
-                avail = (c >> 4) - owed;
-                push(&mut res, avail, M);
-                owed = 0;
-                q += c >> 4;
-                t += c >> 4;
+            if !counts(c) {
+                q += if c & 15 == D { 0 } else { c >> 4 };
+                t += if c & 15 == I { 0 } else { c >> 4 };
                 x += 1;
                 continue;
             }
-            // The stretch from here to the next clean run (or to the last difference).
+            // The group: from this gap to the last one that counts before a clean run.
+            let n = p.ops.len();
             let (lo, mut hi, mut y) = (x, x, x);
             while y < n && !(p.ops[y] & 15 == M && p.ops[y] >> 4 >= CLEAN) {
-                if p.ops[y] & 15 != M {
+                if counts(p.ops[y]) {
                     hi = y + 1;
                 }
                 y += 1;
             }
-            let (mut m, mut g) = (0u32, 0u32);
-            let (mut gaps, mut bases, mut longest, mut others) = (0u32, 0u32, 0u32, 0u32);
-            let (mut off, mut low, mut high) = (0i64, 0i64, 0i64);
+            let (mut cm, mut cg) = (0u32, 0u32);
+            let (mut gaps, mut bases, mut longest) = (0u32, 0u32, 0u32);
             for &d in &p.ops[lo..hi] {
                 let l = d >> 4;
-                match d & 15 {
-                    M => (m, g) = (m + l, g + l),
-                    X => (m, g, others) = (m + l, g + l, others + 1),
-                    I => {
-                        m += l;
-                        off -= l as i64;
-                    }
-                    _ => {
-                        g += l;
-                        off += l as i64;
-                    }
-                }
-                if gap(d) {
+                cm += if d & 15 == D { 0 } else { l };
+                cg += if d & 15 == I { 0 } else { l };
+                if counts(d) {
                     gaps += 1;
                     bases += l;
                     longest = longest.max(l);
                 }
-                (low, high) = (low.min(off), high.max(off));
             }
-            let wanted = (longest >= LONG && gaps + others >= 2) || (bases >= SUM && gaps >= 2);
-            let before = FLANK.min(avail);
-            let after = if hi < n { FLANK.min(p.ops[hi] >> 4) } else { 0 };
-            let w = (high - off.max(0)).max(off.min(0) - low) + SLACK;
-            let rows = (m + before + after) as usize + 1;
-            let width = off.unsigned_abs() as usize + 2 * w as usize + 1;
-            let mut moved = false;
-            if wanted && rows * width <= CELLS {
-                ix.bases(t - before, t + g + after, &mut sc.gbuf);
-                let a = &sc.codes[p.o][(q - before) as usize..(q + m + after) as usize];
-                let mut part = std::mem::take(&mut sc.tmp);
-                part.clear();
-                if crate::base::window_within(&mut sc.small, a, &sc.gbuf, w as usize, true, CELLS, &mut part) {
-                    // (the kernel writes matches and mismatches alike as M)
-                    let mut fresh: Vec<u32> = Vec::with_capacity(part.len() + 16);
-                    let (mut i, mut j) = (0usize, 0usize);
-                    for &d in &part {
-                        let l = (d >> 4) as usize;
-                        match d & 15 {
-                            M => {
-                                for k in 0..l {
-                                    push(&mut fresh, 1, if a[i + k] == sc.gbuf[j + k] { M } else { X });
-                                }
-                                i += l;
-                                j += l;
-                            }
-                            I => {
-                                push(&mut fresh, l as u32, I);
-                                i += l;
-                            }
-                            _ => {
-                                push(&mut fresh, l as u32, D);
-                                j += l;
-                            }
+            let (q1, t1) = (q + cm, t + cg);
+            let mut next = (hi, q1, t1);
+            if longest >= LONG || (bases >= SUM && gaps >= 2) {
+                // How far the group could lie to each side.
+                let (before, after) = (t as i64 - q as i64, t1 as i64 - q1 as i64);
+                let (mut left, mut right) = (0u32, 0u32);
+                if before.abs_diff(after) >= 4 {
+                    // (the group lies `left` bases further left if the alignment after it
+                    // begins that much earlier: the read bases that end where the group
+                    // ends, on the diagonal after it; and the mirror of that to the right)
+                    let mut line = after;
+                    while left < reach && q1 >= p.qa + left + WINDOW {
+                        let (same, at) = alike(sc, q1 - left - WINDOW, line);
+                        if same < ALIKE {
+                            break;
+                        }
+                        (left, line) = (left + WINDOW, at);
+                    }
+                    let mut line = before;
+                    while right < reach && q + right + WINDOW <= p.qb {
+                        let (same, at) = alike(sc, q + right, line);
+                        if same < ALIKE {
+                            break;
+                        }
+                        (right, line) = (right + WINDOW, at);
+                    }
+                }
+                // The old alignment that far and a margin more: from operation `a` less
+                // its first `ac` bases to operation `b` (not included) less the last `bc`
+                // of the one before it.
+                let (mut a, mut ac, mut need) = (lo, 0u32, left + MARGIN);
+                let (mut qa, mut ta) = (q, t);
+                while a > 0 && need > 0 {
+                    let (l, op) = (p.ops[a - 1] >> 4, p.ops[a - 1] & 15);
+                    a -= 1;
+                    match op {
+                        I => (qa, need) = (qa - l, need.saturating_sub(l)),
+                        D => ta -= l,
+                        _ => {
+                            let take = l.min(need);
+                            (qa, ta, need, ac) = (qa - take, ta - take, need - take, l - take);
                         }
                     }
+                }
+                let (mut b, mut bc, mut need) = (hi, 0u32, right + MARGIN);
+                let (mut qb, mut tb) = (q1, t1);
+                while b < n && need > 0 {
+                    let (l, op) = (p.ops[b] >> 4, p.ops[b] & 15);
+                    b += 1;
+                    match op {
+                        I => (qb, need) = (qb + l, need.saturating_sub(l)),
+                        D => tb += l,
+                        _ => {
+                            let take = l.min(need);
+                            (qb, tb, need, bc) = (qb + take, tb + take, need - take, l - take);
+                        }
+                    }
+                }
+                old.clear();
+                for (k, &d) in p.ops[a..b].iter().enumerate() {
+                    let cut = if k == 0 { ac } else { 0 } + if a + k + 1 == b { bc } else { 0 };
+                    push(&mut old, (d >> 4) - cut, d & 15);
+                }
+                // The cells: around each stretch of the old alignment, `slack` diagonals to
+                // each side, from as far before it to as far after it as the group could
+                // lie elsewhere; and with a gap of up to `full` bases, all the diagonals
+                // that it crosses.
+                let m = (qb - qa) as usize;
+                let far = (left.max(right) + MARGIN) as usize;
+                bands.clear();
+                let (mut k, mut r) = (0i64, 0usize);
+                for &d in &old {
+                    let l = (d >> 4) as i64;
+                    let (to, rows) = match d & 15 {
+                        I => (k - l, l as usize),
+                        D => (k + l, 0),
+                        _ => (k, l as usize),
+                    };
+                    let rows = (r.saturating_sub(far), (r + rows + far).min(m));
+                    if to == k || l <= full {
+                        bands.push((k.min(to) - slack, k.max(to) + slack, rows.0, rows.1));
+                    } else {
+                        bands.push((k - slack, k + slack, rows.0, (r + far).min(m)));
+                        bands.push((to - slack, to + slack, rows.1.saturating_sub(2 * far), rows.1));
+                    }
+                    (k, r) = (to, r + if d & 15 == D { 0 } else { l as usize });
+                }
+                bands.sort_unstable();
+                let mut w = 0;
+                for r in 1..bands.len() {
+                    if bands[r].0 <= bands[w].1 + 1 {
+                        bands[w].1 = bands[w].1.max(bands[r].1);
+                        bands[w].2 = bands[w].2.min(bands[r].2);
+                        bands[w].3 = bands[w].3.max(bands[r].3);
+                    } else {
+                        w += 1;
+                        bands[w] = bands[r];
+                    }
+                }
+                bands.truncate(w + 1);
+                let g = tb - ta;
+                let size = crate::levels::cells(&bands);
+                // (a gap alone among matches lies as well as it can)
+                let alone = old.iter().filter(|&&d| d & 15 != M).count() < 2;
+                let mut moved = false;
+                if !alone && size <= cells {
+                    ix.bases(ta, tb, &mut sc.gbuf);
+                    let read = &sc.codes[p.o][qa as usize..qb as usize];
+                    fresh.clear();
+                    let got = crate::levels::align(&mut sc.levels, read, &sc.gbuf, &bands, costs, &mut fresh);
                     // (a record neither begins nor ends with a gap)
-                    let tail = hi < n && p.ops[hi] >> 4 > after;
-                    let ends = (avail > before || !gap(fresh[0])) && (tail || !gap(fresh[fresh.len() - 1]));
-                    let old = score(&p.ops[lo..hi]) + 2 * (before + after) as i64;
-                    if ends && score(&fresh) > old {
-                        if before > 0 {
-                            // (the run before the stretch is the end of `res`)
-                            let last = res.len() - 1;
-                            res[last] -= before << 4;
-                            if res[last] >> 4 == 0 {
-                                res.pop();
-                            }
+                    let ends = |f: &[u32]| {
+                        (a > 0 || ac > 0 || !gap(f[0])) && (b < n || bc > 0 || !gap(f[f.len() - 1]))
+                    };
+                    if got.is_some_and(|s| s as i64 > score(&old)) && ends(&fresh) {
+                        let mut ops: Vec<u32> = Vec::with_capacity(p.ops.len() + fresh.len());
+                        for &d in &p.ops[..a] {
+                            push(&mut ops, d >> 4, d & 15);
                         }
+                        push(&mut ops, ac, p.ops[a] & 15);
                         for &d in &fresh {
-                            push(&mut res, d >> 4, d & 15);
+                            push(&mut ops, d >> 4, d & 15);
                         }
-                        owed = after;
-                        (moved, changed) = (true, true);
+                        push(&mut ops, bc, p.ops[b - 1] & 15);
+                        for &d in &p.ops[b..] {
+                            push(&mut ops, d >> 4, d & 15);
+                        }
+                        // (on from the first operation that begins at or past the end of
+                        // what was aligned again)
+                        next = (0, p.qa, p.ts);
+                        while next.0 < ops.len() && (next.1 < qb || next.2 < tb) {
+                            let d = ops[next.0];
+                            next.1 += if d & 15 == D { 0 } else { d >> 4 };
+                            next.2 += if d & 15 == I { 0 } else { d >> 4 };
+                            next.0 += 1;
+                        }
+                        p.ops = ops;
+                        moved = true;
                     }
                 }
-                sc.tmp = part;
-            }
-            if self.opt.trace && wanted {
-                eprintln!(
-                    "  stretch: read={m} genome={g} gaps={gaps} longest={longest} band={w} cells={} moved={moved}",
-                    rows * width
-                );
-            }
-            if !moved {
-                for &d in &p.ops[lo..hi] {
-                    push(&mut res, d >> 4, d & 15);
+                if self.opt.trace {
+                    eprintln!(
+                        "  stretch: gaps={gaps} longest={longest} reach={left}+{right} read={m} genome={g} \
+                         bands={} cells={size} moved={moved}",
+                        bands.len()
+                    );
                 }
             }
-            avail = 0;
-            (q, t) = (q + m, t + g);
-            x = hi;
+            (x, q, t) = next;
         }
-        if changed {
-            p.ops = res;
-            p.edits = edits_of(&p.ops);
-        }
+        p.edits = edits_of(&p.ops);
     }
 
     /// Long gaps put where they belong. The extensions count a gap by its length, so in a
