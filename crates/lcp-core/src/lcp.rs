@@ -97,7 +97,7 @@ fn level1_all(
     lv: &mut (Vec<u64>, Vec<u32>, Vec<u32>),
     bits: &mut BitArena,
 ) {
-    let (n, m) = (codes.len(), spans.len());
+    let m = spans.len();
     let at = lv.0.len();
     debug_assert!(lv.1.len() == at && (!ends || lv.2.len() == at));
     lv.0.reserve(m + SLACK);
@@ -129,7 +129,7 @@ fn level1_all(
         // SAFETY: the CPU has the level's features (the caller's entry point is compiled for
         // them), the sequence has eight bases, and each output has room for `m + SLACK` items.
         #[cfg(target_arch = "x86_64")]
-        SimdLevel::Avx512 if n >= 8 => unsafe { level1_avx512(codes, spans, seed, &out) },
+        SimdLevel::Avx512 if codes.len() >= 8 => unsafe { level1_avx512(codes, spans, seed, &out) },
         // SAFETY: each output has room for `m` items.
         _ => unsafe { level1_short(codes, spans, seed, &out) },
     };
@@ -370,9 +370,9 @@ fn levelk_all(
     odd: &mut Vec<u8>,
 ) {
     debug_assert!(next.0.is_empty() && next.1.is_empty() && next.2.is_empty() && bits.len() == 0);
-    let m = spans.len();
     #[cfg(target_arch = "x86_64")]
-    if let (SimdLevel::Avx512, Some(small), true) = (simd, vals.1, m > 0) {
+    if let (SimdLevel::Avx512, Some(small), true) = (simd, vals.1, !spans.is_empty()) {
+        let m = spans.len();
         assert!(small.len() >= prev.0.len() + SLACK && prev.1.len() == prev.0.len());
         assert!(!ends || prev.2.len() == prev.0.len());
         next.0.reserve(m + SLACK);
