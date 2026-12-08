@@ -598,33 +598,52 @@ fn sort_positions(keys: &mut Vec<u64>) {
     }
 }
 
+/// The loci of a read's hits, which are in genome order (`position(i)` is where hit `i` lies,
+/// `seed(i)` its read position and weight): a locus is a run of hits with no step longer
+/// than `max_intron`, and it weighs what its hits weigh, each read position counted once
+/// (`single`: every hit counted). Returns the loci as (weight, first hit, end), the weight
+/// of the heaviest (0 at least) and how many there are. A locus that weighs less than `cut`
+/// times the heaviest before it is counted but not returned.
 fn loci_by_position(
     len: usize,
     position: impl Fn(usize) -> u32,
     seed: impl Fn(usize) -> (u32, f32),
     max_intron: u32,
     single: bool,
+    cut: f32,
     seen: &mut [u32],
-) -> Vec<(f32, usize, usize)> {
+) -> (Vec<(f32, usize, usize)>, f32, u32) {
     let mut loci = Vec::new();
+    let (mut best, mut count) = (0.0f32, 0u32);
     let mut start = 0;
     for i in 1..=len {
         if i == len || position(i) - position(i - 1) > max_intron {
-            let id = loci.len() as u32 + 1;
+            count += 1;
+            let id = count;
             let mut weight = 0.0;
-            for j in start..i {
-                let (q, w) = seed(j);
-                let mark = &mut seen[q as usize];
-                if *mark != id || single {
-                    *mark = id;
-                    weight += w;
+            if i - start == 1 {
+                // (one hit: nothing to tell it from, and no mark to leave)
+                weight += seed(start).1;
+            } else {
+                for j in start..i {
+                    let (q, w) = seed(j);
+                    let mark = &mut seen[q as usize];
+                    if *mark != id || single {
+                        *mark = id;
+                        weight += w;
+                    }
                 }
             }
-            loci.push((weight, start, i));
+            best = best.max(weight);
+            // (asked this way round so that a product that is no number keeps the locus)
+            let light = weight < cut * best;
+            if !light {
+                loci.push((weight, start, i));
+            }
             start = i;
         }
     }
-    loci
+    (loci, best, count)
 }
 
 /// Banded affine-gap costs of every prefix of `a` against prefixes of `b`.
@@ -3222,7 +3241,16 @@ impl Mapper {
             }
             let mut seen = vec![0u32; n + 1];
             let single = self.off(ablation::REPEATS);
-            let mut loci = if compact {
+            // (the loci are cut below at a share of the heaviest one's weight, which is one of
+            // two knobs: with the lower of the two and the heaviest so far, most of a read's
+            // chance loci are not even listed. The trace lists them all.)
+            let kn = &self.kn;
+            let early_cut = if trace() {
+                0.0
+            } else {
+                kn.wcut.min(kn.wcut_few).max(0.0)
+            };
+            let (mut loci, best, all_loci) = if compact {
                 sort_positions(&mut sc.hit_keys);
                 for group in sc.hit_keys.chunk_by_mut(|a, b| *a >> 32 == *b >> 32) {
                     if group.len() > 1 {
@@ -3247,6 +3275,7 @@ impl Mapper {
                     },
                     self.opt.max_intron,
                     single,
+                    early_cut,
                     &mut seen,
                 )
             } else {
@@ -3257,10 +3286,10 @@ impl Mapper {
                     |i| (sc.hits[i].q, sc.hits[i].w),
                     self.opt.max_intron,
                     single,
+                    early_cut,
                     &mut seen,
                 )
             };
-            let best = loci.iter().map(|l| l.0).fold(0.0, f32::max);
             if trace() {
                 eprintln!(
                     "PASS pairs={pairs} o={o} cap={cap} found={} l3={} loci={} best={best:.1} maxloci={}",
@@ -3287,7 +3316,7 @@ impl Mapper {
                     );
                 }
             }
-            let marks_used = loci.len() as u32 + 1;
+            let marks_used = all_loci + 1;
             // (a read whose best locus is one or two seeds deep cannot rank its loci by
             // weight: all of them are looked at, and screened below)
             // (only for a read with a few of its level-3 cores in the genome; one with next to
