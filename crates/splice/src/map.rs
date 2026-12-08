@@ -1614,6 +1614,286 @@ fn site_matches_body(
     }
 }
 
+/// How far back in genome order a hit of [`fill_scores`] looks, and how close two diagonals
+/// are for one hit to continue the other.
+const FILL_BACK: usize = 64;
+const FILL_NEAR: u32 = 16;
+
+/// Working memory of [`fill_scores`].
+#[derive(Default)]
+struct FillBufs {
+    /// The best score of a chain that ends with each hit (after `CHAIN_BLOCK` unused values,
+    /// when the block kernels ran).
+    f: Vec<f32>,
+    /// The hit before each hit in its best chain (`u32::MAX`: none).
+    back: Vec<u32>,
+    /// Where each hit starts and ends in the read and in the genome, after `CHAIN_BLOCK`
+    /// places that no hit follows.
+    q: Vec<u32>,
+    t: Vec<u32>,
+    qe: Vec<u32>,
+    te: Vec<u32>,
+}
+
+/// Chaining scores of the level-2 hits inside one gap of a chain, in genome order, for
+/// [`Mapper::refine`]: a hit can follow one of the `FILL_BACK` before it that ends before it
+/// in the read and in the genome, across an intron (a flat price) or nearly on its diagonal
+/// (half a base per base off). The hit before each hit goes into `bufs.back`; returns the
+/// hit the best chain ends with. Among predecessors that give the same score the nearest is
+/// kept.
+fn fill_scores(min_intron: u32, hits: &[Anchor], bufs: &mut FillBufs) -> usize {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if crate::simd_level() != Level::Scalar {
+        let m = hits.len();
+        let FillBufs {
+            f,
+            back,
+            q,
+            t,
+            qe,
+            te,
+        } = bufs;
+        for (row, of) in [
+            (&mut *q, &(|h: &Anchor| h.q) as &dyn Fn(&Anchor) -> u32),
+            (&mut *t, &|h: &Anchor| h.t),
+            (&mut *qe, &|h: &Anchor| h.q + h.ql as u32),
+            (&mut *te, &|h: &Anchor| h.t + h.tl as u32),
+        ] {
+            row.clear();
+            row.resize(CHAIN_BLOCK, u32::MAX);
+            row.extend(hits.iter().map(of));
+        }
+        f.clear();
+        f.resize(CHAIN_BLOCK + m, 0.0);
+        back.clear();
+        back.resize(m, u32::MAX);
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: every level above the scalar one says the processor has AVX2.
+        return unsafe { fill_scores_avx2(min_intron, hits, [q, t, qe, te], f, back) };
+        #[cfg(target_arch = "aarch64")]
+        return fill_scores_blocks(min_intron, hits, [q, t, qe, te], f, back, fill_block_neon);
+    }
+    fill_scores_plain(min_intron, hits, bufs)
+}
+
+/// [`fill_scores`], one earlier hit at a time.
+fn fill_scores_plain(min_intron: u32, hits: &[Anchor], bufs: &mut FillBufs) -> usize {
+    let FillBufs { f, back, .. } = bufs;
+    let min_intron = min_intron as i64;
+    let diag = |x: Anchor, y: Anchor| (y.t as i64 - x.t as i64) - (y.q as i64 - x.q as i64);
+    f.clear();
+    back.clear();
+    let (mut best, mut best_j) = (f32::MIN, 0usize);
+    for j in 0..hits.len() {
+        let h = hits[j];
+        let (mut fj, mut bj) = (h.ql as f32, u32::MAX);
+        for i in (j.saturating_sub(FILL_BACK)..j).rev() {
+            let p = hits[i];
+            if p.q + p.ql as u32 > h.q || p.t + p.tl as u32 > h.t {
+                continue;
+            }
+            let d = diag(p, h);
+            let cost = if d >= min_intron {
+                8.0
+            } else if d.abs() <= FILL_NEAR as i64 + (h.q - p.q) as i64 / 8 {
+                0.5 * d.abs() as f32
+            } else {
+                continue;
+            };
+            if f[i] + h.ql as f32 - cost > fj {
+                fj = f[i] + h.ql as f32 - cost;
+                bj = i as u32;
+            }
+        }
+        f.push(fj);
+        back.push(bj);
+        if fj > best {
+            (best, best_j) = (fj, j);
+        }
+    }
+    best_j
+}
+
+/// The scores that following each of eight earlier hits gives the hit `h` = (read position,
+/// genome position), whose length is `ql`, into `v`; returns as bits which of them are
+/// above `fj` (a hit that `h` cannot follow is never). `rows` are the starts of the eight in
+/// the read and in the genome and their ends in the read and in the genome, `f` their
+/// scores. The operations on the scores are those of [`fill_scores_plain`], in its order.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn fill_block_avx2(
+    rows: [&[u32; CHAIN_BLOCK]; 4],
+    f: &[f32; CHAIN_BLOCK],
+    h: (u32, u32),
+    ql: f32,
+    min_intron: u32,
+    fj: f32,
+    v: &mut [f32; CHAIN_BLOCK],
+) -> u32 {
+    use std::arch::x86_64::*;
+    // SAFETY: each array holds eight values.
+    let (vq, vt, vqe, vte, vf) = unsafe {
+        (
+            _mm256_loadu_si256(rows[0].as_ptr().cast()),
+            _mm256_loadu_si256(rows[1].as_ptr().cast()),
+            _mm256_loadu_si256(rows[2].as_ptr().cast()),
+            _mm256_loadu_si256(rows[3].as_ptr().cast()),
+            _mm256_loadu_ps(f.as_ptr()),
+        )
+    };
+    let (hq, ht) = (_mm256_set1_epi32(h.0 as i32), _mm256_set1_epi32(h.1 as i32));
+    // (x < y for unsigned values: the signed comparison after the top bit is flipped)
+    let top = _mm256_set1_epi32(i32::MIN);
+    let below =
+        |x: __m256i, y: __m256i| _mm256_cmpgt_epi32(_mm256_xor_si256(y, top), _mm256_xor_si256(x, top));
+    let not_before = _mm256_or_si256(below(hq, vqe), below(ht, vte));
+    let (dq, dt) = (_mm256_sub_epi32(hq, vq), _mm256_sub_epi32(ht, vt));
+    // how far apart the two diagonals are, and whether the genome is the one ahead
+    let off = _mm256_sub_epi32(_mm256_max_epu32(dt, dq), _mm256_min_epu32(dt, dq));
+    let no_intron = _mm256_or_si256(below(dt, dq), below(off, _mm256_set1_epi32(min_intron as i32)));
+    let reach = _mm256_add_epi32(_mm256_set1_epi32(FILL_NEAR as i32), _mm256_srli_epi32::<3>(dq));
+    let far = below(reach, off);
+    let cost = _mm256_blendv_ps(
+        _mm256_set1_ps(8.0),
+        _mm256_mul_ps(_mm256_set1_ps(0.5), _mm256_cvtepi32_ps(off)),
+        _mm256_castsi256_ps(no_intron),
+    );
+    let value = _mm256_sub_ps(_mm256_add_ps(vf, _mm256_set1_ps(ql)), cost);
+    // SAFETY: `v` holds eight values.
+    unsafe { _mm256_storeu_ps(v.as_mut_ptr(), value) };
+    let never = _mm256_or_si256(not_before, _mm256_and_si256(no_intron, far));
+    let above = _mm256_cmp_ps::<_CMP_GT_OQ>(value, _mm256_set1_ps(fj));
+    _mm256_movemask_ps(_mm256_andnot_ps(_mm256_castsi256_ps(never), above)) as u32
+}
+
+/// [`fill_block_avx2`] with NEON, four hits at a time.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn fill_block_neon(
+    rows: [&[u32; CHAIN_BLOCK]; 4],
+    f: &[f32; CHAIN_BLOCK],
+    h: (u32, u32),
+    ql: f32,
+    min_intron: u32,
+    fj: f32,
+    v: &mut [f32; CHAIN_BLOCK],
+) -> u32 {
+    use std::arch::aarch64::*;
+    // SAFETY: NEON is part of every aarch64 target, and each array holds eight values.
+    unsafe {
+        let (hq, ht) = (vdupq_n_u32(h.0), vdupq_n_u32(h.1));
+        let bits = vld1q_u32([1u32, 2, 4, 8].as_ptr());
+        let mut can = 0u32;
+        for half in 0..2 {
+            let at = 4 * half;
+            let (vq, vt, vqe, vte, vf) = (
+                vld1q_u32(rows[0].as_ptr().add(at)),
+                vld1q_u32(rows[1].as_ptr().add(at)),
+                vld1q_u32(rows[2].as_ptr().add(at)),
+                vld1q_u32(rows[3].as_ptr().add(at)),
+                vld1q_f32(f.as_ptr().add(at)),
+            );
+            let before = vandq_u32(vcleq_u32(vqe, hq), vcleq_u32(vte, ht));
+            let (dq, dt) = (vsubq_u32(hq, vq), vsubq_u32(ht, vt));
+            let off = vsubq_u32(vmaxq_u32(dt, dq), vminq_u32(dt, dq));
+            let intron = vandq_u32(vcgeq_u32(dt, dq), vcgeq_u32(off, vdupq_n_u32(min_intron)));
+            let reach = vaddq_u32(vdupq_n_u32(FILL_NEAR), vshrq_n_u32::<3>(dq));
+            let near = vcleq_u32(off, reach);
+            let cost = vbslq_f32(
+                intron,
+                vdupq_n_f32(8.0),
+                vmulq_f32(vdupq_n_f32(0.5), vcvtq_f32_u32(off)),
+            );
+            let value = vsubq_f32(vaddq_f32(vf, vdupq_n_f32(ql)), cost);
+            vst1q_f32(v.as_mut_ptr().add(at), value);
+            let ok = vandq_u32(
+                vandq_u32(before, vorrq_u32(intron, near)),
+                vcgtq_f32(value, vdupq_n_f32(fj)),
+            );
+            can |= vaddvq_u32(vandq_u32(ok, bits)) << at;
+        }
+        can
+    }
+}
+
+/// [`fill_scores`] with the earlier hits scored eight at a time by `block` (see
+/// [`fill_block_avx2`]). `rows` and `f` hold `CHAIN_BLOCK` values ahead of those of the hits,
+/// with `u32::MAX` in the rows; `back` is all `u32::MAX`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+fn fill_scores_blocks(
+    min_intron: u32,
+    hits: &[Anchor],
+    rows: [&[u32]; 4],
+    f: &mut [f32],
+    back: &mut [u32],
+    block: impl Fn(
+        [&[u32; CHAIN_BLOCK]; 4],
+        &[f32; CHAIN_BLOCK],
+        (u32, u32),
+        f32,
+        u32,
+        f32,
+        &mut [f32; CHAIN_BLOCK],
+    ) -> u32,
+) -> usize {
+    const B: usize = CHAIN_BLOCK;
+    let m = hits.len();
+    let rows = rows.map(|r| &r[..m + B]);
+    let (f, back) = (&mut f[..m + B], &mut back[..m]);
+    let mut v = [0.0f32; B];
+    let (mut best, mut best_j) = (f32::MIN, 0usize);
+    for j in 0..m {
+        let h = hits[j];
+        let (mut fj, mut bj) = (h.ql as f32, u32::MAX);
+        let first = j.saturating_sub(FILL_BACK);
+        // (the hits `end - B..end`; they are at `end..end + B` in the rows, and where the
+        // block starts before the first hit the places ahead of the hits fill it)
+        let mut end = j;
+        while end > first {
+            let part = rows.map(|r| -> &[u32; B] { r[end..end + B].try_into().unwrap() });
+            let bf: &[f32; B] = f[end..end + B].try_into().unwrap();
+            let mut can = block(part, bf, (h.q, h.t), h.ql as f32, min_intron, fj, &mut v);
+            while can != 0 {
+                let x = 31 - can.leading_zeros() as usize;
+                can ^= 1 << x;
+                if v[x] > fj {
+                    fj = v[x];
+                    bj = (end + x - B) as u32;
+                }
+            }
+            end = end.saturating_sub(B);
+        }
+        f[j + B] = fj;
+        back[j] = bj;
+        if fj > best {
+            (best, best_j) = (fj, j);
+        }
+    }
+    best_j
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_scores_avx2(
+    min_intron: u32,
+    hits: &[Anchor],
+    rows: [&[u32]; 4],
+    f: &mut [f32],
+    back: &mut [u32],
+) -> usize {
+    // SAFETY: this function is built with AVX2 as well.
+    fill_scores_blocks(
+        min_intron,
+        hits,
+        rows,
+        f,
+        back,
+        |rows, f, h, ql, from, fj, v| unsafe { fill_block_avx2(rows, f, h, ql, from, fj, v) },
+    )
+}
+
 /// The most pieces of a gap's read bases looked for in one approximate search.
 const SCAN_PIECES: usize = 16;
 
@@ -3338,11 +3618,12 @@ impl Mapper {
     /// stretch is then several shorter gaps, each within the solver's reach.
     fn refine(&self, reverse: bool, chain: &[Anchor], qlen: u32, sc: &mut Scratch) -> Vec<Anchor> {
         const LONG: u32 = 200;
-        const NEAR: i64 = 16;
+        const NEAR: i64 = FILL_NEAR as i64;
         const RUN: usize = 3;
         let min_intron = self.opt.min_intron as i64;
         let mut out: Vec<Anchor> = Vec::with_capacity(chain.len());
-        let (mut f, mut back, mut path): (Vec<f32>, Vec<u32>, Vec<usize>) = Default::default();
+        let mut bufs = FillBufs::default();
+        let mut path: Vec<usize> = Vec::new();
         for (k, &a) in chain.iter().enumerate() {
             out.push(a);
             let Some(&b) = chain.get(k + 1) else { break };
@@ -3356,41 +3637,12 @@ impl Mapper {
             if hits.len() < 2 {
                 continue;
             }
-            f.clear();
-            back.clear();
-            let (mut best, mut best_j) = (f32::MIN, 0usize);
-            for j in 0..hits.len() {
-                let h = hits[j];
-                let (mut fj, mut bj) = (h.ql as f32, u32::MAX);
-                for i in (j.saturating_sub(64)..j).rev() {
-                    let p = hits[i];
-                    if p.q + p.ql as u32 > h.q || p.t + p.tl as u32 > h.t {
-                        continue;
-                    }
-                    let d = diag(p, h);
-                    let cost = if d >= min_intron {
-                        8.0
-                    } else if d.abs() <= NEAR + (h.q - p.q) as i64 / 8 {
-                        0.5 * d.abs() as f32
-                    } else {
-                        continue;
-                    };
-                    if f[i] + h.ql as f32 - cost > fj {
-                        fj = f[i] + h.ql as f32 - cost;
-                        bj = i as u32;
-                    }
-                }
-                f.push(fj);
-                back.push(bj);
-                if fj > best {
-                    (best, best_j) = (fj, j);
-                }
-            }
+            let best_j = fill_scores(self.opt.min_intron, &hits, &mut bufs);
             path.clear();
             let mut i = best_j as u32;
             while i != u32::MAX {
                 path.push(i as usize);
-                i = back[i as usize];
+                i = bufs.back[i as usize];
             }
             path.reverse();
             let agree =
@@ -6314,6 +6566,54 @@ mod tests {
             }
         }
         assert!(some > 100);
+    }
+
+    /// The chaining inside a gap, at every level against the pass that goes one hit at a time.
+    #[test]
+    fn fill_scores_match_at_every_level() {
+        let mut st = 0xA076_1D64_78BD_642Fu64;
+        for round in 0..400 {
+            let m = 2 + (rng(&mut st) % if round % 8 == 0 { 700 } else { 100 }) as usize;
+            let min_intron = [40u32, 0, 1, 500][round % 4];
+            // hits in genome order: some follow a diagonal, some drift off it, some jump
+            let (mut t, mut q) = (rng(&mut st) as u32 % 1000, rng(&mut st) as u32 % 50);
+            let mut hits: Vec<Anchor> = Vec::new();
+            for _ in 0..m {
+                match rng(&mut st) % 16 {
+                    0..=6 => {
+                        let d = (rng(&mut st) % 40) as u32;
+                        (t, q) = (t.saturating_add(d + (rng(&mut st) % 4) as u32), q + d);
+                    }
+                    7..=8 => (t, q) = (t.saturating_add(20), q + 20 + (rng(&mut st) % 30) as u32),
+                    9..=10 => t = t.saturating_add((rng(&mut st) % 3000) as u32),
+                    11 => t = t.saturating_add(1 << (rng(&mut st) % 32)),
+                    12..=13 => q = (rng(&mut st) % 3000) as u32,
+                    _ => {}
+                }
+                // (a hit ends inside the genome)
+                t = t.min(u32::MAX - 100);
+                hits.push(Anchor {
+                    t,
+                    q,
+                    ql: 8 + (rng(&mut st) % 12) as u16,
+                    tl: 8 + (rng(&mut st) % 12) as u16,
+                    q_in: 0,
+                    q_out: 0,
+                    w: 1.0,
+                });
+            }
+            let mut plain = FillBufs::default();
+            let want = fill_scores_plain(min_intron, &hits, &mut plain);
+            assert!(round % 8 != 0 || plain.back.iter().filter(|&&b| b != u32::MAX).count() > m / 4);
+            for level in lcp_core::simd::supported() {
+                let mut bufs = FillBufs::default();
+                let got = crate::at_level(level, || fill_scores(min_intron, &hits, &mut bufs));
+                let what = format!("{level:?}, round {round}, {m} hits, min_intron {min_intron}");
+                assert_eq!(bufs.f[bufs.f.len() - m..], plain.f[..], "scores, {what}");
+                assert_eq!(bufs.back, plain.back, "predecessors, {what}");
+                assert_eq!(got, want, "best, {what}");
+            }
+        }
     }
 
     #[test]
