@@ -112,6 +112,32 @@ impl BitArena {
         self.len.push(width);
     }
 
+    /// Room for `n` more items of at most 64 bits: where the low word and the length of the
+    /// next item go. Items written there count once [`Self::set_items`] says so.
+    #[inline]
+    pub(crate) fn reserve_items(&mut self, n: usize) -> (*mut u64, *mut u32) {
+        debug_assert!(self.cur_len == 0 && self.cur_head.is_none());
+        self.head.reserve(n);
+        self.len.reserve(n);
+        let at = self.len.len();
+        // SAFETY: `at` is within (or one past) both allocations.
+        unsafe { (self.head.as_mut_ptr().add(at), self.len.as_mut_ptr().add(at)) }
+    }
+
+    /// Declare the arena to hold `n` items.
+    ///
+    /// # Safety
+    /// The items past the current ones, up to `n`, were written whole (low word and length, at
+    /// most 64 bits) through the pointers of [`Self::reserve_items`].
+    #[inline]
+    pub(crate) unsafe fn set_items(&mut self, n: usize) {
+        // SAFETY: as the caller guarantees.
+        unsafe {
+            self.head.set_len(n);
+            self.len.set_len(n);
+        }
+    }
+
     /// A whole item of DCT values, the last value lowest, each [`value_width`] bits wide.
     #[inline]
     pub(crate) fn push_values(&mut self, vals: &[u64]) {

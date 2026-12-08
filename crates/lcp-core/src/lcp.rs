@@ -75,6 +75,92 @@ fn level1_in(codes: &[u8], lo: usize, hi: usize, seed: u64, bits: &mut BitArena)
     }
 }
 
+/// [`level1_in`], kept out of the loop over the short cores.
+#[cold]
+#[inline(never)]
+fn level1_long(codes: &[u8], lo: usize, hi: usize, seed: u64, bits: &mut BitArena) -> u64 {
+    level1_in(codes, lo, hi, seed, bits)
+}
+
+/// The level-1 cores `spans` of `codes`: their labels, starts and (`ends`) ends appended to
+/// `lv`, and (`strings`) their DCT bit strings to `bits`, all as [`level1_in`] gives them core
+/// by core. Nearly every core is at most eight bases long, and those take one path with no
+/// branch on their length or on where they lie: the word that holds the core is read from the
+/// core's first base, or, for a core within eight bases of the end of the sequence, from the
+/// last eight bases and shifted. Everything is written through pointers into space reserved
+/// once.
+#[inline(always)]
+fn level1_all(
+    codes: &[u8],
+    spans: &[(usize, usize)],
+    seed: u64,
+    strings: bool,
+    ends: bool,
+    lv: &mut (Vec<u64>, Vec<u32>, Vec<u32>),
+    bits: &mut BitArena,
+) {
+    let (n, m) = (codes.len(), spans.len());
+    let at = lv.0.len();
+    debug_assert!(lv.1.len() == at && (!ends || lv.2.len() == at));
+    lv.0.reserve(m);
+    lv.1.reserve(m);
+    if ends {
+        lv.2.reserve(m);
+    }
+    let (labels, starts, stops) = (lv.0.as_mut_ptr(), lv.1.as_mut_ptr(), lv.2.as_mut_ptr());
+    let mut none = BitArena::default();
+    let bits = if strings { bits } else { &mut none };
+    let first = bits.len();
+    let (mut heads, mut lens) = bits.reserve_items(m);
+    // The last place a whole word can be read from (unused if the sequence is shorter).
+    let last = n.saturating_sub(8);
+    for (i, &(lo, hi)) in spans.iter().enumerate() {
+        assert!(lo < hi && hi <= n);
+        let len = hi - lo;
+        let label = if len <= 8 && n >= 8 {
+            let from = lo.min(last);
+            // SAFETY: `from + 8 <= n`.
+            let w =
+                u64::from_be_bytes(unsafe { codes.as_ptr().add(from).cast::<[u8; 8]>().read_unaligned() });
+            // (`lo - from < 8`: the core's first base goes to the highest byte)
+            let x = pack8(w << (8 * (lo - from))) >> (16 - 2 * len);
+            // SAFETY: slot `first + i` is within the `m` reserved after `first`.
+            unsafe {
+                heads.add(i).write(x);
+                lens.add(i).write(2 * len as u32);
+            }
+            // A leading 1 marks the length: injective, and fmix64 is a bijection.
+            fmix64((x | (1u64 << (2 * len))) ^ seed)
+        } else {
+            // SAFETY: the `i` items before this one were written above or pushed here.
+            unsafe { bits.set_items(first + i) };
+            let label = level1_long(codes, lo, hi, seed, bits);
+            (heads, lens) = bits.reserve_items(m - i - 1);
+            // (the pointers are to the slot of the next item: step back to this run's first)
+            heads = heads.wrapping_sub(i + 1);
+            lens = lens.wrapping_sub(i + 1);
+            label
+        };
+        // SAFETY: slot `at + i` is within the `m` reserved after `at`.
+        unsafe {
+            labels.add(at + i).write(label);
+            starts.add(at + i).write(lo as u32);
+            if ends {
+                stops.add(at + i).write(hi as u32);
+            }
+        }
+    }
+    // SAFETY: `m` items were written to each.
+    unsafe {
+        bits.set_items(first + m);
+        lv.0.set_len(at + m);
+        lv.1.set_len(at + m);
+        if ends {
+            lv.2.set_len(at + m);
+        }
+    }
+}
+
 /// Label of a level-k core from its children's (label, offset from the first child).
 #[inline(always)]
 fn label_k(children: impl Iterator<Item = (u64, u32)>, seed: u64) -> u64 {
@@ -391,25 +477,7 @@ impl LcpParser {
         cur.2.clear();
         sc.bits[0].clear();
         // Bit strings feed the next level's DCT: none needed for the top level.
-        let bits = &mut sc.bits[0];
-        if k > 1 {
-            cur.0.extend(
-                sc.spans
-                    .iter()
-                    .map(|&(lo, hi)| level1_in(codes, lo, hi, seed1, bits)),
-            );
-        } else {
-            let mut none = BitArena::default();
-            cur.0.extend(sc.spans.iter().map(|&(lo, hi)| {
-                let l = level1_in(codes, lo, hi, seed1, &mut none);
-                none.clear();
-                l
-            }));
-        }
-        cur.1.extend(sc.spans.iter().map(|s| s.0 as u32));
-        if O::ENDS {
-            cur.2.extend(sc.spans.iter().map(|s| s.1 as u32));
-        }
+        level1_all(codes, &sc.spans, seed1, k > 1, O::ENDS, cur, &mut sc.bits[0]);
         if O::ENDS && sc.lower == 1 {
             sc.lower_out.extend_top(&sc.lv[0].0, &sc.lv[0].1, &sc.lv[0].2, o);
         }
