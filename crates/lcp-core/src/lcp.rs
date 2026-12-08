@@ -599,14 +599,10 @@ pub(crate) trait Sym: Ord + Copy {
     /// The CPU has AVX2, and `s[blk - 1..blk + 67]` is in bounds.
     #[cfg(target_arch = "x86_64")]
     unsafe fn masks_avx2(s: &[Self], blk: usize) -> (u64, u64, u64);
-    /// Whether [`Sym::masks_neon`] has a kernel (else the NEON level scans these symbols in
-    /// the scalar loop).
-    #[cfg(target_arch = "aarch64")]
-    const NEON: bool;
     /// [`Sym::masks_avx512`] with NEON.
     ///
     /// # Safety
-    /// [`Sym::NEON`], and `s[blk - 1..blk + 67]` is in bounds.
+    /// `s[blk - 1..blk + 67]` is in bounds.
     #[cfg(target_arch = "aarch64")]
     unsafe fn masks_neon(s: &[Self], blk: usize) -> (u64, u64, u64);
 }
@@ -624,8 +620,6 @@ impl Sym for u8 {
         // SAFETY: as the caller guarantees.
         unsafe { masks_u8_avx2(s, blk) }
     }
-    #[cfg(target_arch = "aarch64")]
-    const NEON: bool = true;
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     unsafe fn masks_neon(s: &[u8], blk: usize) -> (u64, u64, u64) {
@@ -647,12 +641,11 @@ impl Sym for u64 {
         // SAFETY: as the caller guarantees.
         unsafe { masks_u64_avx2(s, blk) }
     }
-    // DCT values (level 2 and up) stay in the scalar loop on aarch64.
     #[cfg(target_arch = "aarch64")]
-    const NEON: bool = false;
-    #[cfg(target_arch = "aarch64")]
-    unsafe fn masks_neon(_: &[u64], _: usize) -> (u64, u64, u64) {
-        unreachable!()
+    #[inline(always)]
+    unsafe fn masks_neon(s: &[u64], blk: usize) -> (u64, u64, u64) {
+        // SAFETY: as the caller guarantees (NEON is part of the aarch64 baseline).
+        unsafe { masks_u64_neon(s, blk) }
     }
 }
 
@@ -710,7 +703,6 @@ impl Masks for Avx512Masks {
     }
 }
 
-/// NEON kernels where [`Sym::NEON`] (base codes), else the scalar loop.
 #[cfg(target_arch = "aarch64")]
 struct NeonMasks;
 
@@ -718,7 +710,7 @@ struct NeonMasks;
 impl Masks for NeonMasks {
     #[inline(always)]
     fn simd<T: Sym>() -> bool {
-        T::NEON
+        true
     }
     #[inline(always)]
     unsafe fn masks<T: Sym>(s: &[T], blk: usize) -> (u64, u64, u64) {
@@ -871,6 +863,53 @@ unsafe fn masks_u8_neon(s: &[u8], blk: usize) -> (u64, u64, u64) {
         run[q] = vbicq_u8(same[q], vceqq_u8(b, c));
     }
     (pack(core), pack(run), !pack(same))
+}
+
+/// [`masks_u64`] with NEON, which holds two 64-bit symbols a register: too few to compare
+/// each position with its four neighbours as the wider kernels do. Every test of the rules is
+/// a comparison of two adjacent symbols, though, and each adjacent pair serves several
+/// positions: the 67 pairs of the block are compared once (greater, equal), two pairs a
+/// register, each result kept as one bit, and the masks are those bits shifted and combined.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn masks_u64_neon(s: &[u64], blk: usize) -> (u64, u64, u64) {
+    use std::arch::aarch64::*;
+    // Pair t is (s[blk - 1 + t], s[blk + t]): bit t of `gt` says the first is the greater,
+    // of `eq` that they are equal.
+    let first: [u64; 2] = [1, 2];
+    // SAFETY: s[blk - 1..blk + 67] is in bounds (caller): the loads below read pairs 0..64,
+    // the symbols s[blk - 1..blk + 64]; `first` holds two words.
+    let (gt, eq) = unsafe {
+        let p = s.as_ptr().add(blk - 1);
+        let mut bit = vld1q_u64(first.as_ptr());
+        let (mut gt, mut eq) = (vdupq_n_u64(0), vdupq_n_u64(0));
+        for k in 0..32 {
+            let (x, y) = (vld1q_u64(p.add(2 * k)), vld1q_u64(p.add(2 * k + 1)));
+            gt = vorrq_u64(gt, vandq_u64(vcgtq_u64(x, y), bit));
+            eq = vorrq_u64(eq, vandq_u64(vceqq_u64(x, y), bit));
+            bit = vshlq_n_u64::<2>(bit);
+        }
+        (
+            vgetq_lane_u64::<0>(gt) | vgetq_lane_u64::<1>(gt),
+            vgetq_lane_u64::<0>(eq) | vgetq_lane_u64::<1>(eq),
+        )
+    };
+    let (mut gt, mut eq) = (gt as u128, eq as u128);
+    // (the three pairs past the 64th)
+    for t in 64..67 {
+        let (x, y) = (s[blk - 1 + t], s[blk + t]);
+        gt |= ((x > y) as u128) << t;
+        eq |= ((x == y) as u128) << t;
+    }
+    let lt = !(gt | eq);
+    // Position j has pairs j..j + 4 around it: (before, it), (it, next), (next, the one
+    // after), (the one after, the one after that). LMIN: it > next < the one after. LMAX:
+    // before <= it < next > the one after >= the one after that. Run: it != next == the one
+    // after.
+    let lmin = (gt >> 1) & (lt >> 2);
+    let lmax = !gt & (lt >> 1) & (gt >> 2) & !(lt >> 3);
+    let run = !(eq >> 1) & (eq >> 2);
+    ((lmin | lmax) as u64, run as u64, !(eq >> 2) as u64)
 }
 
 /// [`parse_rules`] in two phases per block of 64 positions: a branch-free pass computes which
@@ -1056,7 +1095,7 @@ mod tests {
             #[cfg(target_arch = "x86_64")]
             SimdLevel::Avx2 => Some(unsafe { T::masks_avx2(s, blk) }),
             #[cfg(target_arch = "aarch64")]
-            SimdLevel::Neon if T::NEON => Some(unsafe { T::masks_neon(s, blk) }),
+            SimdLevel::Neon => Some(unsafe { T::masks_neon(s, blk) }),
             _ => None,
         }
     }
