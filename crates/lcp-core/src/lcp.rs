@@ -92,7 +92,7 @@ fn level1_long(codes: &[u8], lo: usize, hi: usize, seed: u64, bits: &mut BitAren
 #[inline(always)]
 fn level1_all(
     codes: &[u8],
-    spans: &[(usize, usize)],
+    spans: &[[u32; 2]],
     seed: u64,
     strings: bool,
     ends: bool,
@@ -114,7 +114,8 @@ fn level1_all(
     let (mut heads, mut lens) = bits.reserve_items(m);
     // The last place a whole word can be read from (unused if the sequence is shorter).
     let last = n.saturating_sub(8);
-    for (i, &(lo, hi)) in spans.iter().enumerate() {
+    for (i, &[lo, hi]) in spans.iter().enumerate() {
+        let (lo, hi) = (lo as usize, hi as usize);
         assert!(lo < hi && hi <= n);
         let len = hi - lo;
         let label = if len <= 8 && n >= 8 {
@@ -177,7 +178,8 @@ fn label_k(children: impl Iterator<Item = (u64, u32)>, seed: u64) -> u64 {
 #[derive(Default)]
 pub struct ParseScratch {
     codes: Vec<u8>,
-    spans: Vec<(usize, usize)>,
+    /// Cores of the level being parsed as [first symbol, past the last one].
+    spans: Vec<[u32; 2]>,
     vals: Vec<u64>,
     bits: [BitArena; 2],
     /// Two levels (ping-pong): labels, starts, ends.
@@ -508,20 +510,24 @@ impl LcpParser {
             let (ba, bb) = sc.bits.split_at_mut(1);
             let nbits = if ci == 0 { &mut bb[0] } else { &mut ba[0] };
             nbits.clear();
-            next.0.extend(sc.spans.iter().map(|&(lo, hi)| {
-                let s0 = prev.1[lo];
-                label_k((lo..hi).map(|j| (prev.0[j], prev.1[j] - s0)), seed)
+            next.0.extend(sc.spans.iter().map(|&[lo, hi]| {
+                let s0 = prev.1[lo as usize];
+                label_k(
+                    (lo as usize..hi as usize).map(|j| (prev.0[j], prev.1[j] - s0)),
+                    seed,
+                )
             }));
-            next.1.extend(sc.spans.iter().map(|&(lo, _)| prev.1[lo]));
+            next.1.extend(sc.spans.iter().map(|&[lo, _]| prev.1[lo as usize]));
             if O::ENDS {
                 // Core ends strictly increase at every level (each rule's core ends past the
                 // previous core's end), so a core ends where its last child does.
-                next.2.extend(sc.spans.iter().map(|&(_, hi)| prev.2[hi - 1]));
+                next.2
+                    .extend(sc.spans.iter().map(|&[_, hi]| prev.2[hi as usize - 1]));
                 debug_assert!(next.2.windows(2).all(|w| w[0] < w[1]));
             }
             if level < k {
-                for &(lo, hi) in &sc.spans {
-                    nbits.push_values(&sc.vals[lo..hi]);
+                for &[lo, hi] in &sc.spans {
+                    nbits.push_values(&sc.vals[lo as usize..hi as usize]);
                 }
             }
             ci = ni;
@@ -987,11 +993,11 @@ unsafe fn masks_u64_neon(s: &[u64], blk: usize) -> (u64, u64, u64) {
 /// [`parse_rules`] in two phases per block of 64 positions: a branch-free pass computes which
 /// positions start an LMIN/LMAX core or a run (RINT candidate) as bit masks, then a loop over
 /// the set bits emits the cores and the SSEQ gap fillers between them. Positions that start
-/// nothing cost no branch. Appends `(lo + add, hi + add)` to `spans` in `parse_rules` order.
+/// nothing cost no branch. Appends `[lo + add, hi + add]` to `spans` in `parse_rules` order.
 ///
 /// Runs at `level` (which the CPU must support): the whole scan is compiled once per level,
 /// so the block kernels inline into it.
-pub(crate) fn parse_spans<T: Sym>(level: SimdLevel, s: &[T], add: usize, spans: &mut Vec<(usize, usize)>) {
+pub(crate) fn parse_spans<T: Sym>(level: SimdLevel, s: &[T], add: usize, spans: &mut Vec<[u32; 2]>) {
     assert!(
         simd::detected().includes(level),
         "SIMD level {level} not supported"
@@ -1011,13 +1017,13 @@ pub(crate) fn parse_spans<T: Sym>(level: SimdLevel, s: &[T], add: usize, spans: 
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2,fma,bmi1,bmi2,popcnt,lzcnt")]
-fn spans_avx512<T: Sym>(s: &[T], add: usize, spans: &mut Vec<(usize, usize)>) {
+fn spans_avx512<T: Sym>(s: &[T], add: usize, spans: &mut Vec<[u32; 2]>) {
     spans_core::<T, Avx512Masks>(s, add, spans)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,bmi1,bmi2,popcnt,lzcnt")]
-fn spans_avx2<T: Sym>(s: &[T], add: usize, spans: &mut Vec<(usize, usize)>) {
+fn spans_avx2<T: Sym>(s: &[T], add: usize, spans: &mut Vec<[u32; 2]>) {
     spans_core::<T, Avx2Masks>(s, add, spans)
 }
 
@@ -1069,15 +1075,17 @@ unsafe fn masks_padded<T: Sym, M: Masks>(s: &[T], blk: usize) -> (u64, u64, u64)
 }
 
 #[inline(always)]
-fn spans_core<T: Sym, M: Masks>(s: &[T], add: usize, spans: &mut Vec<(usize, usize)>) {
+fn spans_core<T: Sym, M: Masks>(s: &[T], add: usize, spans: &mut Vec<[u32; 2]>) {
     let n = s.len();
     if n < 3 {
         return;
     }
     let m = n - 2;
+    // (positions are kept in 32 bits, as the cores' starts and ends are)
+    assert!(n <= u32::MAX as usize - add, "sequence too long");
     // At most two spans per position.
     spans.reserve(2 * n);
-    let first = spans.spare_capacity_mut().as_mut_ptr().cast::<(usize, usize)>();
+    let first = spans.spare_capacity_mut().as_mut_ptr().cast::<[u32; 2]>();
     // Where the next span goes. The end of the previous core and the positions written carry
     // `add` already; `usize::MAX` is "no core yet" (it is below no position).
     let mut out = first;
@@ -1088,9 +1096,9 @@ fn spans_core<T: Sym, M: Masks>(s: &[T], add: usize, spans: &mut Vec<(usize, usi
     macro_rules! emit {
         ($i:expr, $hi:expr) => {
             unsafe {
-                out.write((prev_end.wrapping_sub(1), $i + 1));
+                out.write([prev_end.wrapping_sub(1) as u32, ($i + 1) as u32]);
                 out = out.add((prev_end < $i) as usize);
-                out.write(($i, $hi));
+                out.write([$i as u32, $hi as u32]);
                 out = out.add(1);
             }
             prev_end = $hi;
@@ -1248,8 +1256,8 @@ mod tests {
                         .map(|&c| [1, 1 << 63, (1 << 63) + 1, u64::MAX][c as usize])
                         .collect();
                     let (mut want_b, mut want_w) = (Vec::new(), Vec::new());
-                    parse_rules(&b, |lo, hi| want_b.push((lo, hi)));
-                    parse_rules(&w, |lo, hi| want_w.push((lo + 2, hi + 2)));
+                    parse_rules(&b, |lo, hi| want_b.push([lo as u32, hi as u32]));
+                    parse_rules(&w, |lo, hi| want_w.push([lo as u32 + 2, hi as u32 + 2]));
                     for level in crate::simd::supported() {
                         let (mut got_b, mut got_w) = (Vec::new(), Vec::new());
                         parse_spans(level, &b, 0, &mut got_b);
@@ -1268,7 +1276,7 @@ mod tests {
             let mut bases = vec![1u8; 200];
             bases[70..end].fill(2);
             let mut want = Vec::new();
-            parse_rules(&bases, |lo, hi| want.push((lo, hi)));
+            parse_rules(&bases, |lo, hi| want.push([lo as u32, hi as u32]));
             for level in crate::simd::supported() {
                 let mut got = Vec::new();
                 parse_spans(level, &bases, 0, &mut got);
@@ -1311,13 +1319,13 @@ mod tests {
             // Every level this CPU supports, each called explicitly.
             for level in crate::simd::supported() {
                 let mut want = Vec::new();
-                parse_rules(&s, |lo, hi| want.push((lo + add, hi + add)));
-                let mut got = vec![(7, 7)];
+                parse_rules(&s, |lo, hi| want.push([(lo + add) as u32, (hi + add) as u32]));
+                let mut got = vec![[7, 7]];
                 parse_spans(level, &s, add, &mut got);
                 proptest::prop_assert_eq!(&got[1..], &want[..], "{}", level);
                 let b: Vec<u8> = s.iter().map(|&x| (x as u8) >> 1).collect();
                 let mut want = Vec::new();
-                parse_rules(&b, |lo, hi| want.push((lo, hi)));
+                parse_rules(&b, |lo, hi| want.push([lo as u32, hi as u32]));
                 let mut got = Vec::new();
                 parse_spans(level, &b, 0, &mut got);
                 proptest::prop_assert_eq!(got, want, "{}", level);
@@ -1337,12 +1345,12 @@ mod tests {
             let b: Vec<u8> = s.iter().map(|&x| (x >> 56) as u8 ^ (x as u8)).collect();
             for level in crate::simd::supported() {
                 let mut want = Vec::new();
-                parse_rules(&s, |lo, hi| want.push((lo, hi)));
+                parse_rules(&s, |lo, hi| want.push([lo as u32, hi as u32]));
                 let mut got = Vec::new();
                 parse_spans(level, &s, 0, &mut got);
                 proptest::prop_assert_eq!(got, want, "u64 at {}", level);
                 let mut want = Vec::new();
-                parse_rules(&b, |lo, hi| want.push((lo, hi)));
+                parse_rules(&b, |lo, hi| want.push([lo as u32, hi as u32]));
                 let mut got = Vec::new();
                 parse_spans(level, &b, 0, &mut got);
                 proptest::prop_assert_eq!(got, want, "u8 at {}", level);
