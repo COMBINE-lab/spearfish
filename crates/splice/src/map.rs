@@ -1918,6 +1918,20 @@ fn scan(
         }
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd_level() == Level::Avx2 {
+        // SAFETY: the level says the processor has AVX2.
+        unsafe {
+            match pieces.len().div_ceil(4) {
+                0 => {}
+                1 => scan_avx2::<1>(word, lo, hi, pieces, peq, found),
+                2 => scan_avx2::<2>(word, lo, hi, pieces, peq, found),
+                3 => scan_avx2::<3>(word, lo, hi, pieces, peq, found),
+                _ => scan_avx2::<4>(word, lo, hi, pieces, peq, found),
+            }
+        }
+        return;
+    }
     scan_plain(word, lo, hi, pieces, peq, found)
 }
 
@@ -1973,6 +1987,112 @@ fn scan_plain(
     for k in 0..n {
         if run[k].0 != u32::MAX {
             found.push((run[k].0 * 64 / pieces[k].1 as u32, k, run[k].1));
+        }
+    }
+}
+
+/// [`scan_plain`] for up to `4 * V` pieces, one piece per 64-bit lane of `V` vectors, with the
+/// same results (in another order: the callers sort them). Each step of a piece waits for the
+/// step before it, and the vectors do not wait for one another: all of them go through the
+/// genome in one pass, in about the time one alone takes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_avx2<const V: usize>(
+    word: &impl Fn(u32) -> u64,
+    lo: u32,
+    hi: u32,
+    pieces: &[(usize, usize, u32)],
+    peq: &[[u64; 4]; SCAN_PIECES],
+    found: &mut Vec<(u32, usize, u32)>,
+) {
+    use std::arch::x86_64::*;
+    let n = pieces.len().min(4 * V);
+    // (a lane with no piece: its score never moves and is never within its limit)
+    let mut eqs = [[[0u64; 4]; V]; 4];
+    let (mut tops, mut pvs, mut scores, mut limits) = (
+        [[0u64; 4]; V],
+        [[0u64; 4]; V],
+        [[1u64 << 32; 4]; V],
+        [[0u64; 4]; V],
+    );
+    for k in 0..n {
+        let (_, len, allowed) = pieces[k];
+        let (v, l) = (k / 4, k % 4);
+        for c in 0..4 {
+            eqs[c][v][l] = peq[k][c];
+        }
+        tops[v][l] = 1 << (len - 1);
+        pvs[v][l] = if len == 64 { !0 } else { (1u64 << len) - 1 };
+        scores[v][l] = len as u64;
+        limits[v][l] = allowed as u64;
+    }
+    // SAFETY (all loads and stores below): the arrays hold four 64-bit values.
+    unsafe {
+        let load = |x: &[u64; 4]| _mm256_loadu_si256(x.as_ptr().cast());
+        let eq: [[__m256i; V]; 4] = std::array::from_fn(|c| std::array::from_fn(|v| load(&eqs[c][v])));
+        let top: [__m256i; V] = std::array::from_fn(|v| load(&tops[v]));
+        let limit: [__m256i; V] = std::array::from_fn(|v| load(&limits[v]));
+        let mut pv: [__m256i; V] = std::array::from_fn(|v| load(&pvs[v]));
+        let mut mv = [_mm256_setzero_si256(); V];
+        let mut score: [__m256i; V] = std::array::from_fn(|v| load(&scores[v]));
+        let (zero, ones) = (_mm256_setzero_si256(), _mm256_set1_epi64x(-1));
+        let mut run = [(u32::MAX, 0u32); SCAN_PIECES];
+        let mut open = 0u32;
+        let mut p = lo;
+        while p < hi {
+            let w = word(p);
+            let cnt = (hi - p).min(32);
+            for j in 0..cnt {
+                let e = &eq[((w >> (2 * j)) & 3) as usize];
+                let mut within = 0u32;
+                for v in 0..V {
+                    let (e, pv0, mv0) = (e[v], pv[v], mv[v]);
+                    let xv = _mm256_or_si256(e, mv0);
+                    let xh = _mm256_or_si256(
+                        _mm256_xor_si256(_mm256_add_epi64(_mm256_and_si256(e, pv0), pv0), pv0),
+                        e,
+                    );
+                    let ph = _mm256_or_si256(mv0, _mm256_andnot_si256(_mm256_or_si256(xh, pv0), ones));
+                    let mh = _mm256_and_si256(pv0, xh);
+                    // (the score goes up by one where `ph` has the top bit and down by one
+                    // where `mh` has it. A comparison gives -1 where the bit is not set, so
+                    // the two steps together are the first comparison less the second.)
+                    let no_up = _mm256_cmpeq_epi64(_mm256_and_si256(ph, top[v]), zero);
+                    let no_down = _mm256_cmpeq_epi64(_mm256_and_si256(mh, top[v]), zero);
+                    score[v] = _mm256_add_epi64(score[v], _mm256_sub_epi64(no_up, no_down));
+                    let ph = _mm256_slli_epi64::<1>(ph);
+                    let mh = _mm256_slli_epi64::<1>(mh);
+                    pv[v] = _mm256_or_si256(mh, _mm256_andnot_si256(_mm256_or_si256(xv, ph), ones));
+                    mv[v] = _mm256_and_si256(ph, xv);
+                    // (scores and limits are far below 2^63: the signed comparison serves)
+                    let over = _mm256_cmpgt_epi64(score[v], limit[v]);
+                    within |= (!_mm256_movemask_pd(_mm256_castsi256_pd(over)) as u32 & 15) << (4 * v);
+                }
+                if within | open != 0 {
+                    let mut sv = [[0u64; 4]; V];
+                    for v in 0..V {
+                        _mm256_storeu_si256(sv[v].as_mut_ptr().cast(), score[v]);
+                    }
+                    for k in 0..n {
+                        let s = sv[k / 4][k % 4] as u32;
+                        if within >> k & 1 == 1 {
+                            if s < run[k].0 {
+                                run[k] = (s, p + j + 1);
+                            }
+                        } else if run[k].0 != u32::MAX {
+                            found.push((run[k].0 * 64 / pieces[k].1 as u32, k, run[k].1));
+                            run[k].0 = u32::MAX;
+                        }
+                    }
+                    open = within;
+                }
+            }
+            p += cnt;
+        }
+        for k in 0..n {
+            if run[k].0 != u32::MAX {
+                found.push((run[k].0 * 64 / pieces[k].1 as u32, k, run[k].1));
+            }
         }
     }
 }
@@ -6641,11 +6761,14 @@ mod tests {
             }
             let (mut a, mut b) = (Vec::new(), Vec::new());
             scan_plain(&word, 20, 5990, &pieces, &peq, &mut a);
-            scan(&word, 20, 5990, &pieces, &peq, &mut b);
             a.sort_unstable();
-            b.sort_unstable();
             assert!(!a.is_empty());
-            assert_eq!(a, b);
+            for level in lcp_core::simd::supported() {
+                b.clear();
+                crate::at_level(level, || scan(&word, 20, 5990, &pieces, &peq, &mut b));
+                b.sort_unstable();
+                assert_eq!(a, b, "{level:?}, round {round}");
+            }
         }
     }
 
