@@ -948,7 +948,7 @@ impl LcpParser {
                 ci = ni;
                 break;
             }
-            let small = dct_into(&sc.bits[ci], d, &mut sc.vals, &mut sc.small);
+            let small = dct_into(simd, &sc.bits[ci], d, &mut sc.vals, &mut sc.small);
             sc.spans.clear();
             // The cores of small values are the same scanned a byte a value, which is many
             // more values a vector compare.
@@ -1037,7 +1037,7 @@ impl Parser for LcpParser {
 /// left neighbour at some iteration and are dropped, as in lcptools.
 fn dct(bits: &BitArena, d: usize) -> Vec<u64> {
     let mut vals = Vec::new();
-    dct_into(bits, d, &mut vals, &mut Vec::new());
+    dct_into(SimdLevel::Scalar, bits, d, &mut vals, &mut Vec::new());
     vals
 }
 
@@ -1045,15 +1045,22 @@ fn dct(bits: &BitArena, d: usize) -> Vec<u64> {
 /// [`SLACK`] zero bytes after them). Returns whether the bytes are the values: whether every
 /// value is below 256, as nearly all are (a value is about twice the length of what two
 /// neighbours' bit strings share).
-fn dct_into(bits: &BitArena, d: usize, vals: &mut Vec<u64>, small: &mut Vec<u8>) -> bool {
+fn dct_into(simd: SimdLevel, bits: &BitArena, d: usize, vals: &mut Vec<u64>, small: &mut Vec<u8>) -> bool {
     let n = bits.len();
     vals.clear();
+    vals.reserve(n + SLACK);
     vals.resize(n, 0);
     small.clear();
     small.resize(n + SLACK, 0);
     let mut all = 0;
     if n > 1 {
-        all = bits.dct_all(&mut vals[1..], &mut small[1..n]);
+        all = match simd {
+            // SAFETY: the CPU has the level's features (the level is one the CPU supports),
+            // and both have room for `n + 7` values.
+            #[cfg(target_arch = "x86_64")]
+            SimdLevel::Avx512 => unsafe { bits.dct_all_avx512(vals.as_mut_ptr(), small.as_mut_ptr()) },
+            _ => bits.dct_all(&mut vals[1..], &mut small[1..n]),
+        };
     }
     for t in 1..d {
         // Iteration t compresses cores i > t against their left neighbour's previous value.
