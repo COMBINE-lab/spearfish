@@ -1305,7 +1305,8 @@ struct ChainBufs {
     fmax: Vec<f32>,
     /// The hit before each hit in its best chain (`u32::MAX`: none).
     back: Vec<u32>,
-    /// Read and genome positions of the hits, after `CHAIN_BLOCK` places that no hit follows.
+    /// Read and genome positions of the hits, in whole groups of `CHAIN_BLOCK` after one
+    /// group that no hit follows.
     q: Vec<u32>,
     t: Vec<u32>,
 }
@@ -1321,25 +1322,36 @@ fn chain_scores(min_intron: u32, hits: &[Anchor], bufs: &mut ChainBufs) -> (f32,
     // (with `min_intron` 0 two hits on one diagonal are an intron of no base, whose price has
     // no lower end: the bound of the block kernels does not hold, and the one-by-one pass,
     // which is the definition, is run)
+    // (and a locus of a few hits is done one by one before the rows for the kernels are laid out)
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if min_intron >= 1 && crate::simd_level() != Level::Scalar {
+    if min_intron >= 1 && hits.len() >= CHAIN_SMALL && crate::simd_level() != Level::Scalar {
+        const B: usize = CHAIN_BLOCK;
         let m = hits.len();
-        let ChainBufs { f, back, q, t, .. } = bufs;
-        q.clear();
-        q.resize(CHAIN_BLOCK, u32::MAX);
-        q.extend(hits.iter().map(|h| h.q));
-        t.clear();
-        t.resize(CHAIN_BLOCK, u32::MAX);
-        t.extend(hits.iter().map(|h| h.t));
+        let ChainBufs { f, fmax, back, q, t } = bufs;
+        // (the hits in groups of `B`, after one group that no hit follows; the last group is
+        // filled up the same way)
+        let len = B + m.next_multiple_of(B);
+        for (row, of) in [
+            (&mut *q, &(|h: &Anchor| h.q) as &dyn Fn(&Anchor) -> u32),
+            (&mut *t, &|h: &Anchor| h.t),
+        ] {
+            row.clear();
+            row.resize(B, u32::MAX);
+            row.extend(hits.iter().map(of));
+            row.resize(len, u32::MAX);
+        }
         f.clear();
-        f.resize(CHAIN_BLOCK + m, 0.0);
+        f.resize(len, 0.0);
+        fmax.clear();
         back.clear();
         back.resize(m, u32::MAX);
         #[cfg(target_arch = "x86_64")]
         // SAFETY: every level above the scalar one says the processor has AVX2.
-        return unsafe { chain_scores_avx2(min_intron, hits, q, t, f, back) };
+        let best = unsafe { chain_scores_avx2(min_intron, hits, q, t, f, fmax, back) };
         #[cfg(target_arch = "aarch64")]
-        return chain_scores_blocks(min_intron, hits, q, t, f, back, chain_block_neon);
+        let best = chain_scores_blocks(min_intron, hits, q, t, f, fmax, back, chain_block_neon);
+        f.truncate(B + m);
+        return best;
     }
     chain_scores_plain(min_intron, hits, bufs)
 }
@@ -1401,20 +1413,28 @@ fn chain_scores_plain(min_intron: u32, hits: &[Anchor], bufs: &mut ChainBufs) ->
     (best, best_i)
 }
 
-/// [`chain_scores`] with the earlier hits looked at eight at a time: `block` (see
-/// [`chain_block_avx2`]) says which of the eight can still win, and those are scored one by
-/// one. `q`, `t` and `f` hold `CHAIN_BLOCK` values ahead of those of the hits, with `u32::MAX`
-/// in `q`; `back` is all `u32::MAX`; `min_intron` is 1 at least. A hit that `block` leaves out
-/// cannot score above what is in hand, so the scores and the predecessors are those of
+/// The fewest hits of a locus that the block kernels of [`chain_scores`] are used for.
+const CHAIN_SMALL: usize = 16;
+
+/// [`chain_scores`] with the earlier hits looked at eight at a time, in the groups of eight
+/// the hits fall into by their number: `block` (see [`chain_block_avx2`]) says which of a
+/// group can still win, and those are scored one by one. A group whose best score cannot win
+/// with all of the hit's bases is passed over without a look, as in the pass that goes one
+/// hit at a time. `q`, `t` and `f` hold `CHAIN_BLOCK` values ahead of those of the hits and
+/// are filled up to whole groups after them, with `u32::MAX` in `q`; `fmax` is empty and
+/// `back` all `u32::MAX`; `min_intron` is 1 at least. A hit that is left out cannot score
+/// above what is in hand, so the scores and the predecessors are those of
 /// [`chain_scores_plain`].
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn chain_scores_blocks(
     min_intron: u32,
     hits: &[Anchor],
     q: &[u32],
     t: &[u32],
     f: &mut [f32],
+    fmax: &mut Vec<f32>,
     back: &mut [u32],
     block: impl Fn(
         &[u32; CHAIN_BLOCK],
@@ -1427,7 +1447,8 @@ fn chain_scores_blocks(
 ) -> (f32, usize) {
     const B: usize = CHAIN_BLOCK;
     let m = hits.len();
-    let (q, t, f, back) = (&q[..m + B], &t[..m + B], &mut f[..m + B], &mut back[..m]);
+    let len = B + m.next_multiple_of(B);
+    let (q, t, f, back) = (&q[..len], &t[..len], &mut f[..len], &mut back[..m]);
     let intron_from = min_intron.max(2);
     let (mut best, mut best_i) = (f32::MIN, 0usize);
     for j in 0..m {
@@ -1436,18 +1457,29 @@ fn chain_scores_blocks(
         let mut fj = a.ql as f32;
         let mut bj = u32::MAX;
         let first = j.saturating_sub(CHAIN_BACK);
-        // (the hits `end - B..end`; they are at `end..end + B` in the three rows, and where
-        // the block starts before the first hit the places ahead of the hits fill it)
-        let mut end = j;
-        while end > first {
-            let bq: &[u32; B] = q[end..end + B].try_into().unwrap();
-            let bt: &[u32; B] = t[end..end + B].try_into().unwrap();
-            let bf: &[f32; B] = f[end..end + B].try_into().unwrap();
+        // (group `g` holds the hits `B * g..B * g + B`, at `B * g + B..` in the three rows)
+        let mut g = j.div_ceil(B);
+        while g > first / B {
+            g -= 1;
+            if fmax[g] + a.ql as f32 <= fj {
+                continue;
+            }
+            let at = B * g + B;
+            let bq: &[u32; B] = q[at..at + B].try_into().unwrap();
+            let bt: &[u32; B] = t[at..at + B].try_into().unwrap();
+            let bf: &[f32; B] = f[at..at + B].try_into().unwrap();
             let mut can = block(bq, bt, bf, key, intron_from, fj);
+            // (only the hits before this one, and no further back than it looks)
+            if j < B * g + B {
+                can &= (1 << (j - B * g)) - 1;
+            }
+            if first > B * g {
+                can &= !0 << (first - B * g);
+            }
             while can != 0 {
                 let x = 31 - can.leading_zeros() as usize;
                 can ^= 1 << x;
-                let i = end + x - B;
+                let i = B * g + x;
                 let p = hits[i];
                 // (the score in hand may have risen since the block was looked at)
                 if f[i + B] + step_most(min_intron, p, a) <= fj {
@@ -1459,10 +1491,15 @@ fn chain_scores_blocks(
                     bj = i as u32;
                 }
             }
-            end = end.saturating_sub(B);
         }
         f[j + B] = fj;
         back[j] = bj;
+        if j % B == 0 {
+            fmax.push(fj);
+        } else {
+            let top = &mut fmax[j / B];
+            *top = top.max(fj);
+        }
         if fj > best {
             best = fj;
             best_i = j;
@@ -1479,12 +1516,20 @@ unsafe fn chain_scores_avx2(
     q: &[u32],
     t: &[u32],
     f: &mut [f32],
+    fmax: &mut Vec<f32>,
     back: &mut [u32],
 ) -> (f32, usize) {
     // SAFETY: this function is built with AVX2 as well.
-    chain_scores_blocks(min_intron, hits, q, t, f, back, |q, t, f, a, from, fj| unsafe {
-        chain_block_avx2(q, t, f, a, from, fj)
-    })
+    chain_scores_blocks(
+        min_intron,
+        hits,
+        q,
+        t,
+        f,
+        fmax,
+        back,
+        |q, t, f, a, from, fj| unsafe { chain_block_avx2(q, t, f, a, from, fj) },
+    )
 }
 
 /// The longest stretch of read bases [`site_matches`] takes, and the most exon lengths.
