@@ -112,6 +112,32 @@ impl BitArena {
         self.len.push(width);
     }
 
+    /// Room for `n` more items of at most 64 bits: where the low word and the length of the
+    /// next item go. Items written there count once [`Self::set_items`] says so.
+    #[inline]
+    pub(crate) fn reserve_items(&mut self, n: usize) -> (*mut u64, *mut u32) {
+        debug_assert!(self.cur_len == 0 && self.cur_head.is_none());
+        self.head.reserve(n);
+        self.len.reserve(n);
+        let at = self.len.len();
+        // SAFETY: `at` is within (or one past) both allocations.
+        unsafe { (self.head.as_mut_ptr().add(at), self.len.as_mut_ptr().add(at)) }
+    }
+
+    /// Declare the arena to hold `n` items.
+    ///
+    /// # Safety
+    /// The items past the current ones, up to `n`, were written whole (low word and length, at
+    /// most 64 bits) through the pointers of [`Self::reserve_items`].
+    #[inline]
+    pub(crate) unsafe fn set_items(&mut self, n: usize) {
+        // SAFETY: as the caller guarantees.
+        unsafe {
+            self.head.set_len(n);
+            self.len.set_len(n);
+        }
+    }
+
     /// A whole item of DCT values, the last value lowest, each [`value_width`] bits wide.
     #[inline]
     pub(crate) fn push_values(&mut self, vals: &[u64]) {
@@ -129,6 +155,22 @@ impl BitArena {
             nb += w;
         }
         self.push_item(acc, nb);
+    }
+
+    /// Everything the arena holds (to compare two arenas).
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn parts(
+        &self,
+    ) -> (
+        &[u64],
+        &[u32],
+        &[u64],
+        &[(u32, u32)],
+        (u32, Option<u64>, u64, u32),
+    ) {
+        let open = (self.cur_len, self.cur_head, self.acc, self.acc_bits);
+        (&self.head, &self.len, &self.tail, &self.long, open)
     }
 
     /// Word `w` of item `i` (0 past its end).
@@ -149,13 +191,113 @@ impl BitArena {
         self.dct_with(i, self.head[i - 1], self.head[i], self.len[i - 1], self.len[i])
     }
 
-    /// The DCT step of every item `i >= 1` against item `i - 1`, into `out[i - 1]`
-    /// (`out.len() == self.len() - 1`).
-    pub(crate) fn dct_all(&self, out: &mut [u64]) {
+    /// The DCT step of every item `i >= 1` against item `i - 1`, into `out[i - 1]`, and its
+    /// low byte into `low[i - 1]` (both are `self.len() - 1` long). Returns the bits set in
+    /// any of the values.
+    pub(crate) fn dct_all(&self, out: &mut [u64], low: &mut [u8]) -> u64 {
+        assert!(out.len() + 1 == self.len() && low.len() == out.len());
         let pairs = self.head.windows(2).zip(self.len.windows(2));
-        for (i, (v, (h, l))) in out.iter_mut().zip(pairs).enumerate() {
+        let mut all = 0;
+        for (i, ((v, b), (h, l))) in out.iter_mut().zip(low.iter_mut()).zip(pairs).enumerate() {
             *v = self.dct_with(i + 1, h[0], h[1], l[0], l[1]);
+            *b = *v as u8;
+            all |= *v;
         }
+        all
+    }
+
+    /// [`Self::dct_all`] eight items a step, with the value of item `i` at `out[i]` and
+    /// `low[i]` (so `out` and `low` start one value earlier than there; what is written for
+    /// item 0 means nothing, and up to seven values past the last item are written too). The
+    /// count of trailing zeros, which AVX-512 F/BW lacks, is the count of ones below the
+    /// lowest set bit, summed from a table of half bytes. Each step loads the eight items
+    /// where the kernels that wrote them stored them, and takes their left neighbours from
+    /// the step before: a load of what a store wrote whole does not wait for the store. The
+    /// rare pairs that agree in their whole first words are done one by one afterwards.
+    ///
+    /// # Safety
+    /// The CPU has AVX-512 F/BW/VL; `out` and `low` have room for `self.len() + 7` values.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+    pub(crate) unsafe fn dct_all_avx512(&self, out: *mut u64, low: *mut u8) -> u64 {
+        use std::arch::x86_64::*;
+        let n = self.len();
+        let ones = _mm512_broadcast_i32x4(_mm_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4));
+        let nibble = _mm512_set1_epi8(0x0f);
+        let zero = _mm512_setzero_si512();
+        let one = _mm512_set1_epi64(1);
+        let mut all = zero;
+        let mut slow = 0u8;
+        // The items of the step before (their last is the first pair's left one).
+        let (mut heads, mut lens) = (zero, _mm256_setzero_si256());
+        // (item 0 has no pair)
+        let mut pairs = 0xfeu8;
+        let mut j = 0;
+        while j < n {
+            let k = if n - j >= 8 { 0xff } else { (1u8 << (n - j)) - 1 };
+            // SAFETY: the lanes of `k` are items `j..j + 8` below `n`; the others are not
+            // read. The stores are within the room the caller gives.
+            unsafe {
+                let rh = _mm512_maskz_loadu_epi64(k, self.head.as_ptr().add(j).cast());
+                let right = _mm256_maskz_loadu_epi32(k, self.len.as_ptr().add(j).cast());
+                let lh = _mm512_alignr_epi64::<7>(rh, heads);
+                let (ll, rl) = (
+                    _mm512_cvtepu32_epi64(_mm256_alignr_epi32::<7>(right, lens)),
+                    _mm512_cvtepu32_epi64(right),
+                );
+                (heads, lens) = (rh, right);
+                let x = _mm512_xor_si512(lh, rh);
+                // The bits below the lowest set one (all 64 if none is set), counted.
+                let below = _mm512_andnot_si512(x, _mm512_sub_epi64(x, one));
+                let count = _mm512_add_epi8(
+                    _mm512_shuffle_epi8(ones, _mm512_and_si512(below, nibble)),
+                    _mm512_shuffle_epi8(ones, _mm512_and_si512(_mm512_srli_epi16::<4>(below), nibble)),
+                );
+                let zeros = _mm512_sad_epu8(count, zero);
+                let p = _mm512_min_epu64(zeros, _mm512_min_epu64(ll, rl));
+                // The right string's bit there, if it has one (a shift by 64 gives 0).
+                let bit =
+                    _mm512_maskz_and_epi64(_mm512_cmplt_epu64_mask(p, rl), _mm512_srlv_epi64(rh, p), one);
+                let v = _mm512_maskz_mov_epi64(k & pairs, _mm512_add_epi64(_mm512_add_epi64(p, p), bit));
+                _mm512_storeu_si512(out.add(j).cast(), v);
+                _mm_storel_epi64(low.add(j).cast(), _mm512_cvtepi64_epi8(v));
+                all = _mm512_or_si512(all, v);
+                slow |= k & pairs & _mm512_cmpgt_epu64_mask(p, _mm512_set1_epi64(63));
+            }
+            pairs = 0xff;
+            j += 8;
+        }
+        let mut all = _mm512_reduce_or_epi64(all) as u64;
+        if slow != 0 {
+            // SAFETY: values `1..n` are within `out` and `low`.
+            all |= unsafe { self.dct_long(out.add(1), low.add(1)) };
+        }
+        all
+    }
+
+    /// The values of the items that agree with the item before them in their whole first
+    /// words, each into its place in `out` and `low` (as [`Self::dct_all`] takes them);
+    /// returns the bits set in any of them.
+    ///
+    /// # Safety
+    /// `out` and `low` have room for `self.len() - 1` values.
+    #[cfg(target_arch = "x86_64")]
+    #[cold]
+    #[inline(never)]
+    unsafe fn dct_long(&self, out: *mut u64, low: *mut u8) -> u64 {
+        let mut all = 0;
+        for i in 1..self.len() {
+            if self.head[i - 1] == self.head[i] && self.len[i - 1].min(self.len[i]) >= 64 {
+                let v = self.dct_slow(i);
+                // SAFETY: as the caller guarantees.
+                unsafe {
+                    out.add(i - 1).write(v);
+                    low.add(i - 1).write(v as u8);
+                }
+                all |= v;
+            }
+        }
+        all
     }
 
     /// The DCT step for item `i` given its and item `i - 1`'s low words and lengths.
@@ -307,7 +449,21 @@ mod tests {
                 })
                 .collect();
             let mut all = vec![0; items.len() - 1];
-            a.dct_all(&mut all);
+            let mut low = vec![0; items.len() - 1];
+            let set = a.dct_all(&mut all, &mut low);
+            assert_eq!(set, all.iter().fold(0, |x, &v| x | v));
+            assert_eq!(low, all.iter().map(|&v| v as u8).collect::<Vec<_>>());
+            #[cfg(target_arch = "x86_64")]
+            if crate::simd::detected().includes(crate::simd::Level::Avx512) {
+                let (mut wide, mut bytes) = (vec![9u64; items.len() + 7], vec![9u8; items.len() + 7]);
+                // SAFETY: the CPU has the features, and both have `a.len() + 7` values.
+                let got = unsafe { a.dct_all_avx512(wide.as_mut_ptr(), bytes.as_mut_ptr()) };
+                assert_eq!(
+                    (got, &wide[1..items.len()], &bytes[1..items.len()]),
+                    (set, &all[..], &low[..])
+                );
+                assert_eq!((wide[0], bytes[0]), (0, 0));
+            }
             for i in 1..items.len() {
                 let (l, r) = (&bits[i - 1], &bits[i]);
                 let m = l.len().min(r.len());
