@@ -371,14 +371,9 @@ fn levelk_all(
 ) {
     debug_assert!(next.0.is_empty() && next.1.is_empty() && next.2.is_empty() && bits.len() == 0);
     // Which batch kernel the level has for these cores, if any.
-    let batch = !spans.is_empty()
-        && match simd {
-            #[cfg(target_arch = "x86_64")]
-            SimdLevel::Avx512 => vals.1.is_some(),
-            #[cfg(target_arch = "aarch64")]
-            SimdLevel::Neon => true,
-            _ => false,
-        };
+    // (every level has one: the vector kernel where the values fit a byte each, else the one
+    // in plain registers)
+    let batch = !spans.is_empty();
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if batch {
         let m = spans.len();
@@ -413,9 +408,13 @@ fn levelk_all(
         // output has room for `m + SLACK` items and `odd` a bit a core.
         #[cfg(target_arch = "x86_64")]
         let any = unsafe {
-            let small = vals.1.expect("the level's kernel takes the values as bytes");
-            assert!(small.len() >= prev.0.len() + SLACK);
-            levelk_avx512(prev, small, spans, seed, &out, odd.as_mut_ptr())
+            match (simd, vals.1) {
+                (SimdLevel::Avx512, Some(small)) => {
+                    assert!(small.len() >= prev.0.len() + SLACK);
+                    levelk_avx512(prev, small, spans, seed, &out, odd.as_mut_ptr())
+                }
+                _ => levelk_threes(prev, vals.0, spans, seed, &out, odd.as_mut_ptr()),
+            }
         };
         // SAFETY: the level below has a core and as many starts, ends (if `ends`) and values
         // as labels; each output has room for `m` items and `odd` a bit a core.
@@ -646,7 +645,7 @@ unsafe fn levelk_avx512(
 /// `prev` has a core, and as many starts and (if `out.stops` is not null) ends as labels;
 /// `vals` has as many values. Each output of `out` that is not null has room for
 /// `spans.len()` items, `odd` for a bit a span.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline]
 unsafe fn levelk_threes(
     prev: &(Vec<u64>, Vec<u32>, Vec<u32>),
@@ -1862,6 +1861,14 @@ mod tests {
                 proptest::prop_assert!(!ends || want.2[i] == prev.2[hi - 1]);
             }
             proptest::prop_assert_eq!(want_bits.len(), if strings { spans.len() } else { 0 });
+            // (and the bit strings against the values pushed core by core)
+            let mut plain = BitArena::default();
+            if strings {
+                for &[lo, hi] in &spans {
+                    plain.push_values(&vals[lo as usize..hi as usize]);
+                }
+            }
+            proptest::prop_assert_eq!(want_bits.parts(), plain.parts());
             for level in crate::simd::supported() {
                 let (got, bits) = batch(level);
                 proptest::prop_assert_eq!(&got, &want, "{}", level);
