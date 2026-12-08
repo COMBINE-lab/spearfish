@@ -1912,9 +1912,13 @@ fn scan(
 ) {
     #[cfg(target_arch = "x86_64")]
     if crate::simd_level() == Level::Avx512 {
-        for g in (0..pieces.len()).step_by(8) {
-            // SAFETY: the level says the processor has AVX-512 F.
-            unsafe { scan_avx512(word, lo, hi, pieces, peq, g, found) };
+        // SAFETY: the level says the processor has AVX-512 F.
+        unsafe {
+            match pieces.len().div_ceil(8) {
+                0 => {}
+                1 => scan_avx512::<1>(word, lo, hi, pieces, peq, found),
+                _ => scan_avx512::<2>(word, lo, hi, pieces, peq, found),
+            }
         }
         return;
     }
@@ -2097,84 +2101,89 @@ unsafe fn scan_avx2<const V: usize>(
     }
 }
 
-/// [`scan_plain`] for the pieces `g..g + 8`, one piece per 64-bit lane, with the same results.
+/// [`scan_avx2`] with eight pieces to a vector: up to `8 * V` pieces in one pass.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn scan_avx512(
+unsafe fn scan_avx512<const V: usize>(
     word: &impl Fn(u32) -> u64,
     lo: u32,
     hi: u32,
     pieces: &[(usize, usize, u32)],
     peq: &[[u64; 4]; SCAN_PIECES],
-    g: usize,
     found: &mut Vec<(u32, usize, u32)>,
 ) {
     use std::arch::x86_64::*;
-    let n = (pieces.len() - g).min(8);
-    let mut eqs = [[0u64; 8]; 4];
-    let (mut tops, mut pvs, mut scores, mut limits) = ([0u64; 8], [0u64; 8], [1u64 << 32; 8], [0u64; 8]);
+    let n = pieces.len().min(8 * V);
+    // (a lane with no piece: its score never moves and is never within its limit)
+    let mut eqs = [[[0u64; 8]; V]; 4];
+    let (mut tops, mut pvs, mut scores, mut limits) = (
+        [[0u64; 8]; V],
+        [[0u64; 8]; V],
+        [[1u64 << 32; 8]; V],
+        [[0u64; 8]; V],
+    );
     for k in 0..n {
-        let (_, len, allowed) = pieces[g + k];
+        let (_, len, allowed) = pieces[k];
+        let (v, l) = (k / 8, k % 8);
         for c in 0..4 {
-            eqs[c][k] = peq[g + k][c];
+            eqs[c][v][l] = peq[k][c];
         }
-        tops[k] = 1 << (len - 1);
-        pvs[k] = if len == 64 { !0 } else { (1u64 << len) - 1 };
-        scores[k] = len as u64;
-        limits[k] = allowed as u64;
+        tops[v][l] = 1 << (len - 1);
+        pvs[v][l] = if len == 64 { !0 } else { (1u64 << len) - 1 };
+        scores[v][l] = len as u64;
+        limits[v][l] = allowed as u64;
     }
     // SAFETY (all loads and stores below): the arrays hold eight 64-bit values.
     unsafe {
-        let eq = [
-            _mm512_loadu_si512(eqs[0].as_ptr().cast()),
-            _mm512_loadu_si512(eqs[1].as_ptr().cast()),
-            _mm512_loadu_si512(eqs[2].as_ptr().cast()),
-            _mm512_loadu_si512(eqs[3].as_ptr().cast()),
-        ];
-        let top = _mm512_loadu_si512(tops.as_ptr().cast());
-        let limit = _mm512_loadu_si512(limits.as_ptr().cast());
-        let mut pv = _mm512_loadu_si512(pvs.as_ptr().cast());
-        let mut mv = _mm512_setzero_si512();
-        let mut score = _mm512_loadu_si512(scores.as_ptr().cast());
-        let one = _mm512_set1_epi64(1);
-        let mut run = [(u32::MAX, 0u32); 8];
-        let mut open = 0u8;
+        let load = |x: &[u64; 8]| _mm512_loadu_si512(x.as_ptr().cast());
+        let eq: [[__m512i; V]; 4] = std::array::from_fn(|c| std::array::from_fn(|v| load(&eqs[c][v])));
+        let top: [__m512i; V] = std::array::from_fn(|v| load(&tops[v]));
+        let limit: [__m512i; V] = std::array::from_fn(|v| load(&limits[v]));
+        let mut pv: [__m512i; V] = std::array::from_fn(|v| load(&pvs[v]));
+        let mut mv = [_mm512_setzero_si512(); V];
+        let mut score: [__m512i; V] = std::array::from_fn(|v| load(&scores[v]));
+        let (one, ones) = (_mm512_set1_epi64(1), _mm512_set1_epi64(-1));
+        let mut run = [(u32::MAX, 0u32); SCAN_PIECES];
+        let mut open = 0u32;
         let mut p = lo;
         while p < hi {
             let w = word(p);
             let cnt = (hi - p).min(32);
             for j in 0..cnt {
-                let e = eq[((w >> (2 * j)) & 3) as usize];
-                let xv = _mm512_or_si512(e, mv);
-                let xh = _mm512_or_si512(
-                    _mm512_xor_si512(_mm512_add_epi64(_mm512_and_si512(e, pv), pv), pv),
-                    e,
-                );
-                let ph = _mm512_or_si512(
-                    mv,
-                    _mm512_andnot_si512(_mm512_or_si512(xh, pv), _mm512_set1_epi64(-1)),
-                );
-                let mh = _mm512_and_si512(pv, xh);
-                score = _mm512_mask_add_epi64(score, _mm512_test_epi64_mask(ph, top), score, one);
-                score = _mm512_mask_sub_epi64(score, _mm512_test_epi64_mask(mh, top), score, one);
-                let ph = _mm512_slli_epi64::<1>(ph);
-                let mh = _mm512_slli_epi64::<1>(mh);
-                pv = _mm512_or_si512(
-                    mh,
-                    _mm512_andnot_si512(_mm512_or_si512(xv, ph), _mm512_set1_epi64(-1)),
-                );
-                mv = _mm512_and_si512(ph, xv);
-                let within = _mm512_cmple_epu64_mask(score, limit);
+                let e = &eq[((w >> (2 * j)) & 3) as usize];
+                let mut within = 0u32;
+                for v in 0..V {
+                    let (e, pv0, mv0) = (e[v], pv[v], mv[v]);
+                    let xv = _mm512_or_si512(e, mv0);
+                    let xh = _mm512_or_si512(
+                        _mm512_xor_si512(_mm512_add_epi64(_mm512_and_si512(e, pv0), pv0), pv0),
+                        e,
+                    );
+                    let ph = _mm512_or_si512(mv0, _mm512_andnot_si512(_mm512_or_si512(xh, pv0), ones));
+                    let mh = _mm512_and_si512(pv0, xh);
+                    let s = score[v];
+                    let s = _mm512_mask_add_epi64(s, _mm512_test_epi64_mask(ph, top[v]), s, one);
+                    let s = _mm512_mask_sub_epi64(s, _mm512_test_epi64_mask(mh, top[v]), s, one);
+                    score[v] = s;
+                    let ph = _mm512_slli_epi64::<1>(ph);
+                    let mh = _mm512_slli_epi64::<1>(mh);
+                    pv[v] = _mm512_or_si512(mh, _mm512_andnot_si512(_mm512_or_si512(xv, ph), ones));
+                    mv[v] = _mm512_and_si512(ph, xv);
+                    within |= (_mm512_cmple_epu64_mask(s, limit[v]) as u32) << (8 * v);
+                }
                 if within | open != 0 {
-                    let mut sv = [0u64; 8];
-                    _mm512_storeu_si512(sv.as_mut_ptr().cast(), score);
+                    let mut sv = [[0u64; 8]; V];
+                    for v in 0..V {
+                        _mm512_storeu_si512(sv[v].as_mut_ptr().cast(), score[v]);
+                    }
                     for k in 0..n {
+                        let s = sv[k / 8][k % 8] as u32;
                         if within >> k & 1 == 1 {
-                            if (sv[k] as u32) < run[k].0 {
-                                run[k] = (sv[k] as u32, p + j + 1);
+                            if s < run[k].0 {
+                                run[k] = (s, p + j + 1);
                             }
                         } else if run[k].0 != u32::MAX {
-                            found.push((run[k].0 * 64 / pieces[g + k].1 as u32, g + k, run[k].1));
+                            found.push((run[k].0 * 64 / pieces[k].1 as u32, k, run[k].1));
                             run[k].0 = u32::MAX;
                         }
                     }
@@ -2185,7 +2194,7 @@ unsafe fn scan_avx512(
         }
         for k in 0..n {
             if run[k].0 != u32::MAX {
-                found.push((run[k].0 * 64 / pieces[g + k].1 as u32, g + k, run[k].1));
+                found.push((run[k].0 * 64 / pieces[k].1 as u32, k, run[k].1));
             }
         }
     }
