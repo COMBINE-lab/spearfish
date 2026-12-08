@@ -350,6 +350,270 @@ fn label_k(children: impl Iterator<Item = (u64, u32)>, seed: u64) -> u64 {
     fmix64(h)
 }
 
+/// The cores `spans` of a level above the first, whose children are the cores `prev` (labels,
+/// starts, ends) with the DCT values `vals.0` (cut to a byte each in `vals.1`, if they all fit
+/// one): their labels, starts and (`ends`) ends into `next`, and (`strings`) their DCT bit
+/// strings into `bits`, as [`label_k`] and [`BitArena::push_values`] give them core by core.
+/// `next` and `bits` are empty; `odd` is scratch.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn levelk_all(
+    simd: SimdLevel,
+    prev: &(Vec<u64>, Vec<u32>, Vec<u32>),
+    vals: (&[u64], Option<&[u8]>),
+    spans: &[[u32; 2]],
+    seed: u64,
+    strings: bool,
+    ends: bool,
+    next: &mut (Vec<u64>, Vec<u32>, Vec<u32>),
+    bits: &mut BitArena,
+    odd: &mut Vec<u8>,
+) {
+    debug_assert!(next.0.is_empty() && next.1.is_empty() && next.2.is_empty() && bits.len() == 0);
+    let m = spans.len();
+    #[cfg(target_arch = "x86_64")]
+    if let (SimdLevel::Avx512, Some(small), true) = (simd, vals.1, m > 0) {
+        assert!(small.len() >= prev.0.len() + SLACK && prev.1.len() == prev.0.len());
+        assert!(!ends || prev.2.len() == prev.0.len());
+        next.0.reserve(m + SLACK);
+        next.1.reserve(m + SLACK);
+        if ends {
+            next.2.reserve(m + SLACK);
+        }
+        let (heads, lens) = if strings {
+            bits.reserve_items(m + SLACK)
+        } else {
+            (std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        let out = Level1Out {
+            labels: next.0.as_mut_ptr(),
+            starts: next.1.as_mut_ptr(),
+            stops: if ends {
+                next.2.as_mut_ptr()
+            } else {
+                std::ptr::null_mut()
+            },
+            heads,
+            lens,
+        };
+        odd.clear();
+        odd.resize(m.div_ceil(8), 0);
+        // SAFETY: the CPU has the level's features (the caller's entry point is compiled for
+        // them); the level below has a core (it has the children of `m > 0` cores) and as
+        // many starts, ends (if `ends`) and bytes as labels, with `SLACK` bytes more; each
+        // output has room for `m + SLACK` items and `odd` a bit a core.
+        let any = unsafe { levelk_avx512(prev, small, spans, seed, &out, odd.as_mut_ptr()) };
+        // SAFETY: `m` items were written to each.
+        unsafe {
+            if strings {
+                bits.set_items(m);
+            }
+            next.0.set_len(m);
+            next.1.set_len(m);
+            if ends {
+                next.2.set_len(m);
+            }
+        }
+        if any {
+            levelk_odd(
+                prev,
+                vals.0,
+                spans,
+                seed,
+                &mut next.0,
+                strings.then_some(bits),
+                odd,
+            );
+        }
+        return;
+    }
+    let _ = (simd, &odd);
+    next.0.extend(spans.iter().map(|&[lo, hi]| {
+        let s0 = prev.1[lo as usize];
+        label_k(
+            (lo as usize..hi as usize).map(|j| (prev.0[j], prev.1[j] - s0)),
+            seed,
+        )
+    }));
+    next.1.extend(spans.iter().map(|&[lo, _]| prev.1[lo as usize]));
+    if ends {
+        // Core ends strictly increase at every level (each rule's core ends past the
+        // previous core's end), so a core ends where its last child does (the caller checks
+        // the order).
+        next.2
+            .extend(spans.iter().map(|&[_, hi]| prev.2[hi as usize - 1]));
+    }
+    if strings {
+        for &[lo, hi] in spans {
+            bits.push_values(&vals.0[lo as usize..hi as usize]);
+        }
+    }
+}
+
+/// The cores a vector kernel leaves (those with a bit in `odd`): each one's label into its
+/// place in `labels`, and its bit string into its place among the items of `bits` (items are
+/// replaced in order, as the arena needs for its long ones).
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn levelk_odd(
+    prev: &(Vec<u64>, Vec<u32>, Vec<u32>),
+    vals: &[u64],
+    spans: &[[u32; 2]],
+    seed: u64,
+    labels: &mut [u64],
+    mut bits: Option<&mut BitArena>,
+    odd: &[u8],
+) {
+    for (b, &set) in odd.iter().enumerate() {
+        let mut set = set;
+        while set != 0 {
+            let i = 8 * b + set.trailing_zeros() as usize;
+            set &= set - 1;
+            let (lo, hi) = (spans[i][0] as usize, spans[i][1] as usize);
+            let s0 = prev.1[lo];
+            labels[i] = label_k((lo..hi).map(|j| (prev.0[j], prev.1[j] - s0)), seed);
+            if let Some(bits) = &mut bits {
+                let all = bits.len();
+                // SAFETY: fewer items than the arena holds; the push below writes item `i`
+                // anew in its place, and the arena again holds `all` whole items.
+                unsafe {
+                    bits.set_items(i);
+                    bits.push_values(&vals[lo..hi]);
+                    bits.set_items(all);
+                }
+            }
+        }
+    }
+}
+
+/// [`levelk_all`] eight cores a step, for cores of three children, which nearly all are (the
+/// others get a bit in `odd`, a byte a step, and a label and a bit string that mean nothing;
+/// returns whether there were any). The children's labels and starts are gathered and the
+/// label is folded in 64-bit lanes. One gather of eight bytes holds a core's values: their
+/// widths come from two table lookups on the half bytes, and the bit string is the three
+/// values shifted together.
+///
+/// # Safety
+/// The CPU has AVX-512 F/BW/VL. `prev` has a core, and as many starts and (if `out.stops` is
+/// not null) ends as labels; `small` has as many bytes and `SLACK` more. Each output of `out`
+/// that is not null has room for `spans.len() + SLACK` items, `odd` for a bit a span.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline]
+unsafe fn levelk_avx512(
+    prev: &(Vec<u64>, Vec<u32>, Vec<u32>),
+    small: &[u8],
+    spans: &[[u32; 2]],
+    seed: u64,
+    out: &Level1Out,
+    odd: *mut u8,
+) -> bool {
+    use std::arch::x86_64::*;
+    const M: u64 = 0x9e37_79b9_7f4a_7c15;
+    const C: u64 = 0xc2b2_ae3d_27d4_eb4f;
+    let m = spans.len();
+    // (no index leaves the level, whatever the spans are)
+    let top = _mm512_set1_epi64(prev.0.len() as i64 - 1);
+    let seed = _mm512_set1_epi64(seed as i64);
+    let (cl, ch) = (
+        _mm512_set1_epi64((C & 0xffff_ffff) as i64),
+        _mm512_set1_epi64((C >> 32) as i64),
+    );
+    // Width of a value by its low half byte (at least 2) and by its high one (if not 0).
+    let low_width = _mm512_broadcast_i32x4(_mm_setr_epi8(2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4));
+    let high_width = _mm512_broadcast_i32x4(_mm_setr_epi8(0, 5, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8));
+    let nibble = _mm512_set1_epi8(0x0f);
+    let byte = _mm512_set1_epi64(0xff);
+    let mut any = 0u8;
+    let mut i = 0;
+    while i < m {
+        let k = if m - i >= 8 { 0xff } else { (1u8 << (m - i)) - 1 };
+        // SAFETY: the lanes of `k` are spans; the others are not read.
+        let v = unsafe { _mm512_maskz_loadu_epi64(k, spans.as_ptr().add(i).cast()) };
+        let lo = _mm512_and_si512(v, _mm512_set1_epi64(0xffff_ffff));
+        let hi = _mm512_srli_epi64::<32>(v);
+        let c0 = _mm512_min_epu64(lo, top);
+        let c1 = _mm512_min_epu64(_mm512_add_epi64(lo, _mm512_set1_epi64(1)), top);
+        let c2 = _mm512_min_epu64(_mm512_add_epi64(lo, _mm512_set1_epi64(2)), top);
+        let zero = _mm512_setzero_si512();
+        // SAFETY: every index is at most `top`, within the labels and the starts.
+        let (l0, l1, l2, s0, s1, s2) = unsafe {
+            let (labels, starts) = (prev.0.as_ptr().cast(), prev.1.as_ptr().cast());
+            let z = _mm256_setzero_si256();
+            (
+                _mm512_mask_i64gather_epi64::<8>(zero, k, c0, labels),
+                _mm512_mask_i64gather_epi64::<8>(zero, k, c1, labels),
+                _mm512_mask_i64gather_epi64::<8>(zero, k, c2, labels),
+                _mm512_mask_i64gather_epi32::<4>(z, k, c0, starts),
+                _mm512_mask_i64gather_epi32::<4>(z, k, c1, starts),
+                _mm512_mask_i64gather_epi32::<4>(z, k, c2, starts),
+            )
+        };
+        // A child's offset from the first (below 2^32) times C.
+        let first = _mm512_cvtepu32_epi64(s0);
+        let offset = |s| {
+            let o = _mm512_sub_epi64(_mm512_cvtepu32_epi64(s), first);
+            _mm512_add_epi64(
+                _mm512_mul_epu32(o, cl),
+                _mm512_slli_epi64::<32>(_mm512_mul_epu32(o, ch)),
+            )
+        };
+        let fold = |h, l| _mm512_rol_epi64::<29>(mul64_avx512(_mm512_xor_si512(h, l), M));
+        // (the first child's offset is 0)
+        let h = fold(seed, l0);
+        let h = _mm512_xor_si512(fold(h, l1), offset(s1));
+        let h = _mm512_xor_si512(fold(h, l2), offset(s2));
+        let label = fmix64_avx512(h);
+        // SAFETY: slots `i..i + 8` are within the `m + SLACK` of each output; the indices of
+        // the gathers are at most `top`, and eight bytes from there are within `small`.
+        unsafe {
+            _mm512_storeu_si512(out.labels.add(i).cast(), label);
+            _mm256_storeu_si256(out.starts.add(i).cast(), s0);
+            if !out.stops.is_null() {
+                // (a core ends where its last child does)
+                let last = _mm512_min_epu64(_mm512_sub_epi64(hi, _mm512_set1_epi64(1)), top);
+                let e =
+                    _mm512_mask_i64gather_epi32::<4>(_mm256_setzero_si256(), k, last, prev.2.as_ptr().cast());
+                _mm256_storeu_si256(out.stops.add(i).cast(), e);
+            }
+            if !out.heads.is_null() {
+                let b = _mm512_mask_i64gather_epi64::<1>(zero, k, c0, small.as_ptr().cast());
+                let w = _mm512_max_epu8(
+                    _mm512_shuffle_epi8(low_width, _mm512_and_si512(b, nibble)),
+                    _mm512_shuffle_epi8(high_width, _mm512_and_si512(_mm512_srli_epi16::<4>(b), nibble)),
+                );
+                // The last value lowest, each above the widths of those after it.
+                let (v0, v1, v2) = (
+                    _mm512_and_si512(b, byte),
+                    _mm512_and_si512(_mm512_srli_epi64::<8>(b), byte),
+                    _mm512_and_si512(_mm512_srli_epi64::<16>(b), byte),
+                );
+                let (w0, w1, w2) = (
+                    _mm512_and_si512(w, byte),
+                    _mm512_and_si512(_mm512_srli_epi64::<8>(w), byte),
+                    _mm512_and_si512(_mm512_srli_epi64::<16>(w), byte),
+                );
+                let w21 = _mm512_add_epi64(w2, w1);
+                let item = _mm512_or_si512(
+                    v2,
+                    _mm512_or_si512(_mm512_sllv_epi64(v1, w2), _mm512_sllv_epi64(v0, w21)),
+                );
+                _mm512_storeu_si512(out.heads.add(i).cast(), item);
+                _mm256_storeu_si256(
+                    out.lens.add(i).cast(),
+                    _mm512_cvtepi64_epi32(_mm512_add_epi64(w21, w0)),
+                );
+            }
+            let other = k & _mm512_cmpneq_epu64_mask(_mm512_sub_epi64(hi, lo), _mm512_set1_epi64(3));
+            odd.add(i / 8).write(other);
+            any |= other;
+        }
+        i += 8;
+    }
+    any != 0
+}
+
 /// Reusable buffers for [`LcpParser::top_cores`], [`LcpParser::top_cores_codes`] and
 /// [`LcpParser::top_starts_codes`].
 #[derive(Default)]
@@ -360,6 +624,8 @@ pub struct ParseScratch {
     vals: Vec<u64>,
     /// The same values a byte each (see [`dct_into`]).
     small: Vec<u8>,
+    /// Which cores of a batch are still to be labelled one by one: a bit each.
+    odd: Vec<u8>,
     bits: [BitArena; 2],
     /// Two levels (ping-pong): labels, starts, ends.
     lv: [(Vec<u64>, Vec<u32>, Vec<u32>); 2],
@@ -704,26 +970,20 @@ impl LcpParser {
             let (ba, bb) = sc.bits.split_at_mut(1);
             let nbits = if ci == 0 { &mut bb[0] } else { &mut ba[0] };
             nbits.clear();
-            next.0.extend(sc.spans.iter().map(|&[lo, hi]| {
-                let s0 = prev.1[lo as usize];
-                label_k(
-                    (lo as usize..hi as usize).map(|j| (prev.0[j], prev.1[j] - s0)),
-                    seed,
-                )
-            }));
-            next.1.extend(sc.spans.iter().map(|&[lo, _]| prev.1[lo as usize]));
-            if O::ENDS {
-                // Core ends strictly increase at every level (each rule's core ends past the
-                // previous core's end), so a core ends where its last child does.
-                next.2
-                    .extend(sc.spans.iter().map(|&[_, hi]| prev.2[hi as usize - 1]));
-                debug_assert!(next.2.windows(2).all(|w| w[0] < w[1]));
-            }
-            if level < k {
-                for &[lo, hi] in &sc.spans {
-                    nbits.push_values(&sc.vals[lo as usize..hi as usize]);
-                }
-            }
+            let bytes = small.then_some(&sc.small[..]);
+            levelk_all(
+                simd,
+                prev,
+                (&sc.vals, bytes),
+                &sc.spans,
+                seed,
+                level < k,
+                O::ENDS,
+                next,
+                nbits,
+                &mut sc.odd,
+            );
+            debug_assert!(next.2.windows(2).all(|w| w[0] < w[1]));
             ci = ni;
             if O::ENDS && sc.lower == level {
                 sc.lower_out
@@ -1442,7 +1702,99 @@ mod tests {
         }
     }
 
-    /// [`level1_all`] at `level`, through an entry point compiled for it.
+    proptest::proptest! {
+        /// Every level labels a batch of cores of a higher level as the plain loops do: labels,
+        /// starts, ends and bit strings, for cores of three children and of other numbers, for
+        /// values of every width (bit strings past a word among them), and for values that
+        /// do not fit a byte.
+        #[test]
+        fn levelk_batch_equals_single(
+            below in proptest::collection::vec((proptest::prelude::any::<u64>(), 1u32..50, 1u32..9, proptest::sample::select(vec![0u64, 1, 2, 3, 3, 4, 5, 7, 8, 15, 16, 31, 77, 128, 255])), 3..120),
+            cores in proptest::collection::vec((0usize..120, proptest::sample::select(vec![3usize, 3, 3, 3, 3, 3, 4, 4, 5, 2, 1, 9, 30])), 0..50),
+            wide in proptest::sample::select(vec![0u64, 0, 0, 256, 1 << 40]),
+            strings in proptest::prelude::any::<bool>(),
+            ends in proptest::prelude::any::<bool>(),
+        ) {
+            let np = below.len();
+            let mut prev = (Vec::new(), Vec::new(), Vec::new());
+            let (mut start, mut vals) = (0, Vec::new());
+            for &(label, step, len, v) in &below {
+                start += step;
+                prev.0.push(label);
+                prev.1.push(start);
+                prev.2.push(start + len);
+                vals.push(v);
+            }
+            vals[np / 2] += wide;
+            let mut small: Vec<u8> = vals.iter().map(|&v| v as u8).collect();
+            small.extend([0; SLACK]);
+            let bytes = (wide == 0).then_some(&small[..]);
+            let spans: Vec<[u32; 2]> = cores
+                .iter()
+                .map(|&(lo, len)| (lo % np, len))
+                .map(|(lo, len)| [lo as u32, (lo + len).min(np) as u32])
+                .collect();
+            let batch = |level| {
+                let mut next = (Vec::new(), Vec::new(), Vec::new());
+                let mut bits = BitArena::default();
+                let mut odd = vec![0xff; 3];
+                assert!(simd::detected().includes(level));
+                levelk_all(level, &prev, (&vals, bytes), &spans, 11, strings, ends, &mut next, &mut bits, &mut odd);
+                (next, bits)
+            };
+            let (want, want_bits) = batch(SimdLevel::Scalar);
+            // (the plain loops themselves, against the definitions)
+            for (i, &[lo, hi]) in spans.iter().enumerate() {
+                let (lo, hi) = (lo as usize, hi as usize);
+                let label = label_k((lo..hi).map(|j| (prev.0[j], prev.1[j] - prev.1[lo])), 11);
+                proptest::prop_assert_eq!((want.0[i], want.1[i]), (label, prev.1[lo]));
+                proptest::prop_assert!(!ends || want.2[i] == prev.2[hi - 1]);
+            }
+            proptest::prop_assert_eq!(want_bits.len(), if strings { spans.len() } else { 0 });
+            for level in crate::simd::supported() {
+                let (got, bits) = batch(level);
+                proptest::prop_assert_eq!(&got, &want, "{}", level);
+                proptest::prop_assert_eq!(bits.parts(), want_bits.parts(), "{}", level);
+            }
+        }
+    }
+
+    /// With two DCT iterations the values of a level are not kept as bytes: the parse
+    /// without the hierarchy, which then scans and labels the wide values, still equals the
+    /// one with it.
+    #[test]
+    fn two_dct_iterations_parse_alike() {
+        let p = LcpParser::new(LcpConfig {
+            dct_iters: 2,
+            ..LcpConfig::default()
+        });
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut sc = ParseScratch::default();
+        for n in [0, 5, 40, 300, 3000] {
+            let seq: Vec<u8> = (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    b"AACGTTTG"[(x >> 40) as usize % 8]
+                })
+                .collect();
+            for k in 1..=4 {
+                let want: Vec<(u64, u32, u32)> = p
+                    .parse(&seq, k)
+                    .level(k)
+                    .iter()
+                    .map(|c| (c.label, c.start, c.end))
+                    .collect();
+                let mut got = Vec::new();
+                p.top_cores(&seq, k, &mut sc, &mut got);
+                assert_eq!(got, want, "{n} bases, level {k}");
+                assert!(n < 3000 || !got.is_empty());
+            }
+        }
+    }
+
+    /// [`level1_all`] at `level`.
     #[allow(clippy::too_many_arguments)]
     fn level1_at(
         level: SimdLevel,
@@ -1454,27 +1806,9 @@ mod tests {
         lv: &mut (Vec<u64>, Vec<u32>, Vec<u32>),
         bits: &mut BitArena,
     ) {
-        #[cfg(target_arch = "x86_64")]
-        #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2,fma,bmi1,bmi2,popcnt,lzcnt")]
-        #[allow(clippy::too_many_arguments)]
-        fn avx512(
-            codes: &[u8],
-            spans: &[[u32; 2]],
-            seed: u64,
-            strings: bool,
-            ends: bool,
-            lv: &mut (Vec<u64>, Vec<u32>, Vec<u32>),
-            bits: &mut BitArena,
-        ) {
-            level1_all(SimdLevel::Avx512, codes, spans, seed, strings, ends, lv, bits)
-        }
+        // (the kernels are compiled for their features wherever they are called from)
         assert!(simd::detected().includes(level));
-        match level {
-            // SAFETY: the CPU supports the level (asserted above).
-            #[cfg(target_arch = "x86_64")]
-            SimdLevel::Avx512 => unsafe { avx512(codes, spans, seed, strings, ends, lv, bits) },
-            _ => level1_all(level, codes, spans, seed, strings, ends, lv, bits),
-        }
+        level1_all(level, codes, spans, seed, strings, ends, lv, bits)
     }
 
     fn spans(s: &[u8]) -> Vec<(usize, usize)> {
