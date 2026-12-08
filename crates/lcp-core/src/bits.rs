@@ -191,13 +191,19 @@ impl BitArena {
         self.dct_with(i, self.head[i - 1], self.head[i], self.len[i - 1], self.len[i])
     }
 
-    /// The DCT step of every item `i >= 1` against item `i - 1`, into `out[i - 1]`
-    /// (`out.len() == self.len() - 1`).
-    pub(crate) fn dct_all(&self, out: &mut [u64]) {
+    /// The DCT step of every item `i >= 1` against item `i - 1`, into `out[i - 1]`, and its
+    /// low byte into `low[i - 1]` (both are `self.len() - 1` long). Returns the bits set in
+    /// any of the values.
+    pub(crate) fn dct_all(&self, out: &mut [u64], low: &mut [u8]) -> u64 {
+        assert!(out.len() + 1 == self.len() && low.len() == out.len());
         let pairs = self.head.windows(2).zip(self.len.windows(2));
-        for (i, (v, (h, l))) in out.iter_mut().zip(pairs).enumerate() {
+        let mut all = 0;
+        for (i, ((v, b), (h, l))) in out.iter_mut().zip(low.iter_mut()).zip(pairs).enumerate() {
             *v = self.dct_with(i + 1, h[0], h[1], l[0], l[1]);
+            *b = *v as u8;
+            all |= *v;
         }
+        all
     }
 
     /// The DCT step for item `i` given its and item `i - 1`'s low words and lengths.
@@ -349,7 +355,10 @@ mod tests {
                 })
                 .collect();
             let mut all = vec![0; items.len() - 1];
-            a.dct_all(&mut all);
+            let mut low = vec![0; items.len() - 1];
+            let set = a.dct_all(&mut all, &mut low);
+            assert_eq!(set, all.iter().fold(0, |x, &v| x | v));
+            assert_eq!(low, all.iter().map(|&v| v as u8).collect::<Vec<_>>());
             for i in 1..items.len() {
                 let (l, r) = (&bits[i - 1], &bits[i]);
                 let m = l.len().min(r.len());

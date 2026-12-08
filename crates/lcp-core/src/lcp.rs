@@ -358,6 +358,8 @@ pub struct ParseScratch {
     /// Cores of the level being parsed as [first symbol, past the last one].
     spans: Vec<[u32; 2]>,
     vals: Vec<u64>,
+    /// The same values a byte each (see [`dct_into`]).
+    small: Vec<u8>,
     bits: [BitArena; 2],
     /// Two levels (ping-pong): labels, starts, ends.
     lv: [(Vec<u64>, Vec<u32>, Vec<u32>); 2],
@@ -680,9 +682,15 @@ impl LcpParser {
                 ci = ni;
                 break;
             }
-            dct_into(&sc.bits[ci], d, &mut sc.vals);
+            let small = dct_into(&sc.bits[ci], d, &mut sc.vals, &mut sc.small);
             sc.spans.clear();
-            parse_spans(simd, &sc.vals[d..], d, &mut sc.spans);
+            // The cores of small values are the same scanned a byte a value, which is many
+            // more values a vector compare.
+            if small {
+                parse_spans(simd, &sc.small[d..n], d, &mut sc.spans);
+            } else {
+                parse_spans(simd, &sc.vals[d..], d, &mut sc.spans);
+            }
             let seed = self.level_seed(level);
             let (a, b) = sc.lv.split_at_mut(1);
             let (prev, next) = if ci == 0 {
@@ -769,16 +777,23 @@ impl Parser for LcpParser {
 /// left neighbour at some iteration and are dropped, as in lcptools.
 fn dct(bits: &BitArena, d: usize) -> Vec<u64> {
     let mut vals = Vec::new();
-    dct_into(bits, d, &mut vals);
+    dct_into(bits, d, &mut vals, &mut Vec::new());
     vals
 }
 
-fn dct_into(bits: &BitArena, d: usize, vals: &mut Vec<u64>) {
+/// [`dct`] into `vals`, and into `small` the same values cut to a byte each (as many, and
+/// [`SLACK`] zero bytes after them). Returns whether the bytes are the values: whether every
+/// value is below 256, as nearly all are (a value is about twice the length of what two
+/// neighbours' bit strings share).
+fn dct_into(bits: &BitArena, d: usize, vals: &mut Vec<u64>, small: &mut Vec<u8>) -> bool {
     let n = bits.len();
     vals.clear();
     vals.resize(n, 0);
+    small.clear();
+    small.resize(n + SLACK, 0);
+    let mut all = 0;
     if n > 1 {
-        bits.dct_all(&mut vals[1..]);
+        all = bits.dct_all(&mut vals[1..], &mut small[1..n]);
     }
     for t in 1..d {
         // Iteration t compresses cores i > t against their left neighbour's previous value.
@@ -787,6 +802,8 @@ fn dct_into(bits: &BitArena, d: usize, vals: &mut Vec<u64>) {
             vals[i] = dct_value_words(l, value_width(l), r, value_width(r));
         }
     }
+    // (the bytes are of the first iteration)
+    d == 1 && all < 256
 }
 
 /// The LCP core rules, shared by all levels (lcptools `parse1`/`parse3`). Calls
