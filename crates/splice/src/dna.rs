@@ -201,6 +201,13 @@ pub struct DnaOptions {
     /// score and mapping quality of a record are the same either way: only its
     /// operations change.
     pub event_stretches: bool,
+    /// In `event_stretches`, a gap of up to 1,000 bases has every diagonal that it
+    /// crosses in the table (400 when off), in a table of up to twice the cells. A long
+    /// insertion or deletion in a tandem repeat whose copies differ is often two events
+    /// some copies apart: with the diagonals between, they are written as two, each
+    /// where its bases match, in every read. On, the default. As with
+    /// `event_stretches`, only the operations of a record change.
+    pub wide_events: bool,
     /// The second look at a read in several records also tries each record on with the
     /// records further along its line (see `through`).
     pub through_records: bool,
@@ -268,6 +275,7 @@ impl Default for DnaOptions {
             gap_events: true,
             more_copies: false,
             event_stretches: true,
+            wide_events: true,
             through_records: true,
             through_ends: true,
             twin_places: true,
@@ -3646,6 +3654,13 @@ impl DnaMapper {
         const FULL: i64 = 400;
         const REACH: u32 = 1024;
         const CELLS: usize = 1 << 20;
+        // (with `wide_events`: the longest gap whose diagonals are all in the table, the
+        // most cells of a table that holds those of a gap longer than FULL, and how much
+        // higher its alignment must score to stand)
+        const WIDE: i64 = 1000;
+        const ROOMY: usize = 1 << 21;
+        const MARGIN: i64 = 12;
+        let wide = if self.opt.wide_events { WIDE } else { FULL };
         let costs = crate::levels::COSTS;
         let gap = |c: u32| matches!(c & 15, I | D);
         let counts = |c: u32| gap(c) && c >> 4 >= LEAST;
@@ -3817,72 +3832,105 @@ impl DnaMapper {
                 }
                 // The cells: around each stretch of the old alignment, SLACK diagonals to
                 // each side, from as far before it to as far after it as the group could
-                // lie elsewhere; and with a gap of up to FULL bases, all the diagonals
-                // that it crosses.
+                // lie elsewhere; and with a gap of up to `full` bases, all the diagonals
+                // that it crosses. Returns their number.
                 let m = (qb - qa) as usize;
                 // (a stretch may go on along its diagonal as far as the group could lie
                 // to the right, and may have begun on it as far as that to the left)
                 let (early, late) = (left as usize, right as usize);
-                let wide = 2 * crate::levels::LANES as i64;
-                bands.clear();
-                let (mut k, mut r) = (0i64, 0usize);
-                for &d in &old {
-                    let l = (d >> 4) as i64;
-                    let (to, rows) = match d & 15 {
-                        I => (k - l, l as usize),
-                        D => (k + l, 0),
-                        _ => (k, l as usize),
-                    };
-                    let rows = (r.saturating_sub(early), (r + rows + late).min(m));
-                    if to == k || l <= FULL {
-                        bands.push((k.min(to) - SLACK, k.max(to) + SLACK - 1, rows.0, rows.1));
-                    } else {
-                        bands.push((k - SLACK, k + SLACK - 1, rows.0, (r + late).min(m)));
-                        bands.push((
-                            to - SLACK,
-                            to + SLACK - 1,
-                            rows.1.saturating_sub(early + late),
-                            rows.1,
-                        ));
+                let lanes = 2 * crate::levels::LANES as i64;
+                let around = |bands: &mut Vec<crate::levels::Band>, full: i64| {
+                    bands.clear();
+                    let (mut k, mut r) = (0i64, 0usize);
+                    for &d in &old {
+                        let l = (d >> 4) as i64;
+                        let (to, rows) = match d & 15 {
+                            I => (k - l, l as usize),
+                            D => (k + l, 0),
+                            _ => (k, l as usize),
+                        };
+                        let rows = (r.saturating_sub(early), (r + rows + late).min(m));
+                        if to == k || l <= full {
+                            bands.push((k.min(to) - SLACK, k.max(to) + SLACK - 1, rows.0, rows.1));
+                        } else {
+                            bands.push((k - SLACK, k + SLACK - 1, rows.0, (r + late).min(m)));
+                            bands.push((
+                                to - SLACK,
+                                to + SLACK - 1,
+                                rows.1.saturating_sub(early + late),
+                                rows.1,
+                            ));
+                        }
+                        (k, r) = (to, r + if d & 15 == D { 0 } else { l as usize });
                     }
-                    (k, r) = (to, r + if d & 15 == D { 0 } else { l as usize });
-                }
-                bands.sort_unstable();
-                let mut w = 0;
-                for r in 1..bands.len() {
-                    if bands[r].0 <= bands[w].1 + 1 {
-                        bands[w].1 = bands[w].1.max(bands[r].1);
-                        bands[w].2 = bands[w].2.min(bands[r].2);
-                        bands[w].3 = bands[w].3.max(bands[r].3);
-                    } else {
-                        w += 1;
-                        bands[w] = bands[r];
+                    bands.sort_unstable();
+                    let mut w = 0;
+                    for r in 1..bands.len() {
+                        if bands[r].0 <= bands[w].1 + 1 {
+                            bands[w].1 = bands[w].1.max(bands[r].1);
+                            bands[w].2 = bands[w].2.min(bands[r].2);
+                            bands[w].3 = bands[w].3.max(bands[r].3);
+                        } else {
+                            w += 1;
+                            bands[w] = bands[r];
+                        }
                     }
-                }
-                bands.truncate(w + 1);
-                // (a few diagonals more where there is room, so that a line of a band is
-                // whole groups of cells)
-                for r in 0..bands.len() {
-                    let more = (wide - (bands[r].1 - bands[r].0 + 1) % wide) % wide;
-                    if r + 1 == bands.len() || bands[r].1 + more < bands[r + 1].0 {
-                        bands[r].1 += more;
+                    bands.truncate(w + 1);
+                    // (a few diagonals more where there is room, so that a line of a band is
+                    // whole groups of cells)
+                    for r in 0..bands.len() {
+                        let more = (lanes - (bands[r].1 - bands[r].0 + 1) % lanes) % lanes;
+                        if r + 1 == bands.len() || bands[r].1 + more < bands[r + 1].0 {
+                            bands[r].1 += more;
+                        }
+                    }
+                    crate::levels::cells(bands)
+                };
+                // A table that holds the diagonals of a gap longer than FULL may be
+                // larger; one too large even so is made without them.
+                let longer = old
+                    .iter()
+                    .any(|&d| gap(d) && (d >> 4) as i64 > FULL && (d >> 4) as i64 <= wide);
+                let (mut size, mut most) = (around(&mut bands, wide), CELLS);
+                if longer {
+                    if size <= ROOMY {
+                        most = ROOMY;
+                    } else {
+                        size = around(&mut bands, FULL);
                     }
                 }
                 let g = tb - ta;
-                let size = crate::levels::cells(&bands);
                 // (a gap alone among matches lies as well as it can)
                 let alone = old.iter().filter(|&&d| d & 15 != M).count() < 2;
                 let mut moved = false;
-                if !alone && size <= CELLS {
+                if !alone && size <= most {
                     ix.bases(ta, tb, &mut sc.gbuf);
                     let read = &sc.codes[p.o][qa as usize..qb as usize];
-                    fresh.clear();
-                    let got = crate::levels::align(&mut sc.levels, read, &sc.gbuf, &bands, &mut fresh);
                     // (a record neither begins nor ends with a gap)
                     let ends = |f: &[u32]| {
                         (a > 0 || ac > 0 || !gap(f[0])) && (b < n || bc > 0 || !gap(f[f.len() - 1]))
                     };
-                    if got.is_some_and(|s| s as i64 > score(&old)) && ends(&fresh) {
+                    // With the diagonals of a longer gap in the table, bases that have
+                    // nothing to do with each other, such as an insertion beside a
+                    // deletion, pair somewhere for a few points more: there the new
+                    // alignment must be better by more than two mismatches. When it is
+                    // not, the table without those diagonals is aligned, as it would be
+                    // with no such table.
+                    let was = score(&old);
+                    let better = loop {
+                        let margin = if most == ROOMY { MARGIN } else { 0 };
+                        fresh.clear();
+                        let got = crate::levels::align(&mut sc.levels, read, &sc.gbuf, &bands, &mut fresh);
+                        let better = got.is_some_and(|s| s as i64 > was + margin) && ends(&fresh);
+                        if better || most != ROOMY {
+                            break better;
+                        }
+                        (size, most) = (around(&mut bands, FULL), CELLS);
+                        if size > most {
+                            break false;
+                        }
+                    };
+                    if better {
                         let mut ops: Vec<u32> = Vec::with_capacity(p.ops.len() + fresh.len());
                         for &d in &p.ops[..a] {
                             push(&mut ops, d >> 4, d & 15);
@@ -6011,6 +6059,41 @@ mod tests {
         let gaps: Vec<u32> = p.ops.iter().filter(|&&c| c & 15 == D).map(|c| c >> 4).collect();
         assert_eq!(gaps, [30, 40], "{:?}", p.ops);
         assert_eq!(edits_of(&p.ops), 70);
+    }
+
+    #[test]
+    fn a_long_gap_that_is_two_events_is_two_gaps_with_wide_events() {
+        // The read has 300 bases more at one place and 300 more again 300 bases on. The
+        // pieces that met past both were cut there: one gap of 600, and the bases between
+        // the two places on a diagonal where they do not match.
+        let g = random(4300, 61);
+        let mut read = g[..2000].to_vec();
+        read.extend(random(300, 62));
+        read.extend_from_slice(&g[2000..2300]);
+        read.extend(random(300, 63));
+        read.extend_from_slice(&g[2300..]);
+        let gaps = |on: bool| {
+            let mut m = mapper(&g);
+            m.opt.wide_events = on;
+            let mut sc = DnaScratch::default();
+            assert!(m.prepare(&read, &mut sc));
+            sc.error = 0.002;
+            let mut ops = vec![2000 << 4 | M, 600 << 4 | I];
+            for k in 0..300 {
+                push(&mut ops, 1, if read[2600 + k] == g[2000 + k] { M } else { X });
+            }
+            push(&mut ops, 2000, M);
+            let mut p = whole(&read, &g, ops);
+            m.stretches(&mut sc, &mut p);
+            m.left_align(&mut sc, &mut p);
+            let long = |c: &&u32| **c & 15 == I && **c >> 4 >= 50;
+            p.ops.iter().filter(long).map(|c| c >> 4).collect::<Vec<_>>()
+        };
+        // (with the diagonals between the two ends of the gap in the table, the bases
+        // between the two places are found on theirs)
+        assert_eq!(gaps(true), [300, 300]);
+        // (without them the event stays one long gap)
+        assert_eq!(gaps(false).len(), 1);
     }
 
     #[test]
