@@ -370,10 +370,19 @@ fn levelk_all(
     odd: &mut Vec<u8>,
 ) {
     debug_assert!(next.0.is_empty() && next.1.is_empty() && next.2.is_empty() && bits.len() == 0);
-    #[cfg(target_arch = "x86_64")]
-    if let (SimdLevel::Avx512, Some(small), true) = (simd, vals.1, !spans.is_empty()) {
+    // Which batch kernel the level has for these cores, if any.
+    let batch = !spans.is_empty()
+        && match simd {
+            #[cfg(target_arch = "x86_64")]
+            SimdLevel::Avx512 => vals.1.is_some(),
+            #[cfg(target_arch = "aarch64")]
+            SimdLevel::Neon => true,
+            _ => false,
+        };
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if batch {
         let m = spans.len();
-        assert!(small.len() >= prev.0.len() + SLACK && prev.1.len() == prev.0.len());
+        assert!(prev.1.len() == prev.0.len() && vals.0.len() >= prev.0.len());
         assert!(!ends || prev.2.len() == prev.0.len());
         next.0.reserve(m + SLACK);
         next.1.reserve(m + SLACK);
@@ -402,7 +411,16 @@ fn levelk_all(
         // them); the level below has a core (it has the children of `m > 0` cores) and as
         // many starts, ends (if `ends`) and bytes as labels, with `SLACK` bytes more; each
         // output has room for `m + SLACK` items and `odd` a bit a core.
-        let any = unsafe { levelk_avx512(prev, small, spans, seed, &out, odd.as_mut_ptr()) };
+        #[cfg(target_arch = "x86_64")]
+        let any = unsafe {
+            let small = vals.1.expect("the level's kernel takes the values as bytes");
+            assert!(small.len() >= prev.0.len() + SLACK);
+            levelk_avx512(prev, small, spans, seed, &out, odd.as_mut_ptr())
+        };
+        // SAFETY: the level below has a core and as many starts, ends (if `ends`) and values
+        // as labels; each output has room for `m` items and `odd` a bit a core.
+        #[cfg(target_arch = "aarch64")]
+        let any = unsafe { levelk_threes(prev, vals.0, spans, seed, &out, odd.as_mut_ptr()) };
         // SAFETY: `m` items were written to each.
         unsafe {
             if strings {
@@ -427,7 +445,7 @@ fn levelk_all(
         }
         return;
     }
-    let _ = (simd, &odd);
+    let _ = (simd, batch, &odd);
     next.0.extend(spans.iter().map(|&[lo, hi]| {
         let s0 = prev.1[lo as usize];
         label_k(
@@ -453,7 +471,7 @@ fn levelk_all(
 /// The cores a vector kernel leaves (those with a bit in `odd`): each one's label into its
 /// place in `labels`, and its bit string into its place among the items of `bits` (items are
 /// replaced in order, as the arena needs for its long ones).
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[cold]
 #[inline(never)]
 fn levelk_odd(
@@ -610,6 +628,87 @@ unsafe fn levelk_avx512(
             any |= other;
         }
         i += 8;
+    }
+    any != 0
+}
+
+/// [`levelk_all`] for cores of three children, which nearly all are, with no branch on a
+/// core's number of children (the others get a bit in `odd`, a byte for every eight cores,
+/// and a label and a bit string that mean nothing; returns whether there were any). NEON has
+/// no multiply of 64-bit lanes and no load from many addresses, so a label is folded in plain
+/// registers; but a core's label waits for nothing of the core before it, and with a loop
+/// that ends at the same count for every core the processor works on many cores at once,
+/// where a loop over the children ends at a count it cannot foresee. The bit string is the
+/// three values shifted together; a core with a value too wide for that to fit a word is
+/// left with the others.
+///
+/// # Safety
+/// `prev` has a core, and as many starts and (if `out.stops` is not null) ends as labels;
+/// `vals` has as many values. Each output of `out` that is not null has room for
+/// `spans.len()` items, `odd` for a bit a span.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn levelk_threes(
+    prev: &(Vec<u64>, Vec<u32>, Vec<u32>),
+    vals: &[u64],
+    spans: &[[u32; 2]],
+    seed: u64,
+    out: &Level1Out,
+    odd: *mut u8,
+) -> bool {
+    const M: u64 = 0x9e37_79b9_7f4a_7c15;
+    const C: u64 = 0xc2b2_ae3d_27d4_eb4f;
+    /// Three values below this take at most 63 bits together.
+    const WIDE: u64 = 1 << 21;
+    let m = spans.len();
+    // (no index leaves the level, whatever the spans are)
+    let top = prev.0.len() - 1;
+    let (labels, starts, stops) = (prev.0.as_ptr(), prev.1.as_ptr(), prev.2.as_ptr());
+    let fold = |h: u64, l: u64| (h ^ l).wrapping_mul(M).rotate_left(29);
+    let offset = |s: u32, first: u32| (s.wrapping_sub(first) as u64).wrapping_mul(C);
+    let mut any = 0u8;
+    let mut i = 0;
+    while i < m {
+        let end = (i + 8).min(m);
+        let mut other = 0u8;
+        for (b, &[lo, hi]) in spans[i..end].iter().enumerate() {
+            let (lo, hi, at) = (lo as usize, hi as usize, i + b);
+            let (c0, c1, c2) = (lo.min(top), (lo + 1).min(top), (lo + 2).min(top));
+            // SAFETY: every index is at most `top`, within the labels, the starts, the ends
+            // (if they are read) and the values; slot `at` is within each output.
+            unsafe {
+                let (s0, s1, s2) = (*starts.add(c0), *starts.add(c1), *starts.add(c2));
+                // (the first child's offset is 0)
+                let h = fold(seed, *labels.add(c0));
+                let h = fold(h, *labels.add(c1)) ^ offset(s1, s0);
+                let h = fold(h, *labels.add(c2)) ^ offset(s2, s0);
+                out.labels.add(at).write(fmix64(h));
+                out.starts.add(at).write(s0);
+                if !out.stops.is_null() {
+                    // (a core ends where its last child does)
+                    out.stops.add(at).write(*stops.add(hi.wrapping_sub(1).min(top)));
+                }
+                let mut wide = false;
+                if !out.heads.is_null() {
+                    let (v0, v1, v2) = (
+                        *vals.get_unchecked(c0),
+                        *vals.get_unchecked(c1),
+                        *vals.get_unchecked(c2),
+                    );
+                    wide = (v0 | v1 | v2) >= WIDE;
+                    // The last value lowest, each above the widths of those after it.
+                    let (w0, w1, w2) = (value_width(v0), value_width(v1), value_width(v2));
+                    let item = v2 | v1.wrapping_shl(w2) | v0.wrapping_shl(w2 + w1);
+                    out.heads.add(at).write(item);
+                    out.lens.add(at).write(w0 + w1 + w2);
+                }
+                other |= ((wide | (hi.wrapping_sub(lo) != 3)) as u8) << b;
+            }
+        }
+        // SAFETY: a bit a span.
+        unsafe { odd.add(i / 8).write(other) };
+        any |= other;
+        i = end;
     }
     any != 0
 }
