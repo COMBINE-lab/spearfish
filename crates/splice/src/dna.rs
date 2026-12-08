@@ -353,6 +353,52 @@ pub struct DnaHit {
     pub error: f32,
     /// What an edit costs in the scores of this read, in matched bases.
     pub edit_cost: i32,
+    /// What the mapping quality counts of the alignment, where the operations above are no
+    /// longer the alignment of fewest edits (see [`Fit`]); none: it is counted on them.
+    pub fit: Option<Fit>,
+}
+
+/// What the mapping quality counts of an alignment: its differences from the genome with
+/// each gap once, over the bases aligned; its edits; the read bases in insertions of 50 or
+/// more; and its edits with a long gap as one event (see `quality_with`).
+///
+/// The weights of the mapping quality were fitted on alignments of fewest edits, and score
+/// and rival are of those too. Where an event was aligned again with gap costs (see
+/// `stretches`), a stretch thick with mismatches has become a gap or two, and by these
+/// counts the read would seem to fit its place better than the reads it was fitted on; a
+/// read at a wrong copy of a repeat gains most. So the counts are kept as they were.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fit {
+    pub divergence: f64,
+    pub edits: u32,
+    pub inserted: u32,
+    pub events: u32,
+}
+
+impl Fit {
+    fn of(ops: &[u32], edits: u32) -> Self {
+        let (mut inserted, mut events) = (0u32, 0u32);
+        for &c in ops {
+            match c & 15 {
+                X => events += c >> 4,
+                I | D => {
+                    events += place_gap(c >> 4);
+                    if c & 15 == I && c >> 4 >= 50 {
+                        inserted += c >> 4;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Fit { divergence: gap_compressed(ops), edits, inserted, events }
+    }
+}
+
+impl DnaHit {
+    /// What the mapping quality counts of this record's alignment.
+    fn fit(&self) -> Fit {
+        self.fit.unwrap_or_else(|| Fit::of(&self.ops, self.edits))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3572,7 +3618,7 @@ impl DnaMapper {
     /// side, and all those that a gap of moderate length crosses, where the event may be
     /// two; a long gap may cross from any of them to any other. The new alignment stands
     /// when it scores higher by these costs.
-    fn stretches(&self, sc: &mut DnaScratch, p: &mut Piece) {
+    fn stretches(&self, sc: &mut DnaScratch, p: &mut Piece) -> bool {
         // (a run of this many matches parts two groups of gaps; a gap this long counts in a
         // group; a gap this long is an event by itself, and so is a group with this many
         // bases in two gaps or more)
@@ -3583,15 +3629,14 @@ impl DnaMapper {
         // (the window of the reach, the matches it must hold, and the furthest reach)
         const WINDOW: u32 = 32;
         const ALIKE: u32 = 20;
-        // (bases of the old alignment beyond the reach that are aligned again)
-        const MARGIN: u32 = 16;
         let (slack, full, reach, cells) = self.opt.stretch_knobs;
-        let costs = crate::levels::Costs { mismatch: 4, q1: 4, e1: 2, q2: 24, e2: 1 };
+        let costs = crate::levels::COSTS;
         let gap = |c: u32| matches!(c & 15, I | D);
         let counts = |c: u32| gap(c) && c >> 4 >= LEAST;
         if !p.ops.iter().any(|&c| counts(c)) {
-            return;
+            return false;
         }
+        let mut any = false;
         let ix = &*self.index;
         let o = p.o;
         let score = |ops: &[u32]| -> i64 {
@@ -3607,25 +3652,73 @@ impl DnaMapper {
                 .sum()
         };
         // (how many of the read bases [`from`, `from` + WINDOW) match the genome on the
-        // diagonal `line`, at best when the diagonal may be one to either side: the read's
-        // errors move it. Returns the matches and the diagonal.)
+        // diagonal `line`, at best when the diagonal may be up to SHIFT to either side: the
+        // read's errors move it, and in a repeat of a short unit the copies may be told
+        // off from another base of the unit. Returns the matches and the diagonal.)
+        const SHIFT: i64 = 4;
         let alike = |sc: &mut DnaScratch, from: u32, line: i64| -> (u32, i64) {
-            let ta = from as i64 + line - 1;
-            if ta < 0 || ta + WINDOW as i64 + 2 > ix.total_len() as i64 {
+            let ta = from as i64 + line - SHIFT;
+            if ta < 0 || ta + WINDOW as i64 + 2 * SHIFT > ix.total_len() as i64 {
                 return (0, line);
             }
-            ix.bases(ta as u32, ta as u32 + WINDOW + 2, &mut sc.gbuf);
+            ix.bases(ta as u32, ta as u32 + WINDOW + 2 * SHIFT as u32, &mut sc.gbuf);
             let a = &sc.codes[o][from as usize..(from + WINDOW) as usize];
             let mut best = (0u32, line);
-            // (the diagonal itself first: it wins a tie)
-            for d in [1usize, 0, 2] {
-                let same = a.iter().zip(&sc.gbuf[d..]).filter(|(x, y)| x == y).count() as u32;
+            // (the diagonal itself first, then the nearest: the first wins a tie)
+            for d in [0, -1, 1, -2, 2, -3, 3, -4, 4] {
+                let g = &sc.gbuf[(SHIFT + d) as usize..];
+                let same = a.iter().zip(g).filter(|(x, y)| x == y).count() as u32;
                 if same > best.0 {
-                    best = (same, line + d as i64 - 1);
+                    best = (same, line + d);
                 }
             }
             best
         };
+        // (edit bases in a window of the old alignment that are no read errors: four times
+        // what the read claims, and at least one base in twenty-five)
+        let thick = ((4.0 * sc.error as f64).max(0.04) * WINDOW as f64).ceil() as u32;
+        // From operation `at` of `ops` outward (on, or back): the operation reached, its
+        // bases that are left out, and the read and genome bases taken. `sure` read bases
+        // are taken, then a window more for as long as the window before it held `thick`
+        // edit bases, up to `most` windows' worth.
+        fn outward(ops: &[u32], at: usize, on: bool, sure: u32, thick: u32, most: u32) -> (usize, u32, u32, u32) {
+            let (mut x, mut rest, mut kind) = (at, 0u32, M);
+            let (mut dq, mut dt, mut edits) = (0u32, 0u32, 0u32);
+            let mut goal = sure + WINDOW;
+            loop {
+                if rest == 0 {
+                    if if on { x == ops.len() } else { x == 0 } {
+                        break;
+                    }
+                    let c = if on { ops[x] } else { ops[x - 1] };
+                    x = if on { x + 1 } else { x - 1 };
+                    match c & 15 {
+                        D => {
+                            dt += c >> 4;
+                            edits += c >> 4;
+                            continue;
+                        }
+                        I => {
+                            dq += c >> 4;
+                            edits += c >> 4;
+                        }
+                        op => (rest, kind) = (c >> 4, op),
+                    }
+                }
+                let take = rest.min(goal.saturating_sub(dq));
+                (dq, dt, rest) = (dq + take, dt + take, rest - take);
+                if kind == X {
+                    edits += take;
+                }
+                if dq >= goal {
+                    if edits < thick || dq >= sure + most {
+                        break;
+                    }
+                    (edits, goal) = (0, dq + WINDOW);
+                }
+            }
+            (x, rest, dq, dt)
+        }
         let mut old: Vec<u32> = Vec::new();
         let mut fresh: Vec<u32> = Vec::new();
         let mut bands: Vec<crate::levels::Band> = Vec::new();
@@ -3687,37 +3780,13 @@ impl DnaMapper {
                         (right, line) = (right + WINDOW, at);
                     }
                 }
-                // The old alignment that far and a margin more: from operation `a` less
-                // its first `ac` bases to operation `b` (not included) less the last `bc`
-                // of the one before it.
-                let (mut a, mut ac, mut need) = (lo, 0u32, left + MARGIN);
-                let (mut qa, mut ta) = (q, t);
-                while a > 0 && need > 0 {
-                    let (l, op) = (p.ops[a - 1] >> 4, p.ops[a - 1] & 15);
-                    a -= 1;
-                    match op {
-                        I => (qa, need) = (qa - l, need.saturating_sub(l)),
-                        D => ta -= l,
-                        _ => {
-                            let take = l.min(need);
-                            (qa, ta, need, ac) = (qa - take, ta - take, need - take, l - take);
-                        }
-                    }
-                }
-                let (mut b, mut bc, mut need) = (hi, 0u32, right + MARGIN);
-                let (mut qb, mut tb) = (q1, t1);
-                while b < n && need > 0 {
-                    let (l, op) = (p.ops[b] >> 4, p.ops[b] & 15);
-                    b += 1;
-                    match op {
-                        I => (qb, need) = (qb + l, need.saturating_sub(l)),
-                        D => tb += l,
-                        _ => {
-                            let take = l.min(need);
-                            (qb, tb, need, bc) = (qb + take, tb + take, need - take, l - take);
-                        }
-                    }
-                }
+                // The old alignment that far, and on while it is thick with edits: from
+                // operation `a` less its first `ac` bases to operation `b` (not included)
+                // less the last `bc` of the one before it.
+                let (a, ac, dq, dt) = outward(&p.ops, lo, false, left, thick, reach);
+                let (qa, ta, left) = (q - dq, t - dt, dq);
+                let (b, bc, dq, dt) = outward(&p.ops, hi, true, right, thick, reach);
+                let (qb, tb, right) = (q1 + dq, t1 + dt, dq);
                 old.clear();
                 for (k, &d) in p.ops[a..b].iter().enumerate() {
                     let cut = if k == 0 { ac } else { 0 } + if a + k + 1 == b { bc } else { 0 };
@@ -3728,7 +3797,10 @@ impl DnaMapper {
                 // lie elsewhere; and with a gap of up to `full` bases, all the diagonals
                 // that it crosses.
                 let m = (qb - qa) as usize;
-                let far = (left.max(right) + MARGIN) as usize;
+                // (a stretch may go on along its diagonal as far as the group could lie
+                // to the right, and may have begun on it as far as that to the left)
+                let (early, late) = (left as usize, right as usize);
+                let wide = 2 * crate::levels::LANES as i64;
                 bands.clear();
                 let (mut k, mut r) = (0i64, 0usize);
                 for &d in &old {
@@ -3738,12 +3810,12 @@ impl DnaMapper {
                         D => (k + l, 0),
                         _ => (k, l as usize),
                     };
-                    let rows = (r.saturating_sub(far), (r + rows + far).min(m));
+                    let rows = (r.saturating_sub(early), (r + rows + late).min(m));
                     if to == k || l <= full {
-                        bands.push((k.min(to) - slack, k.max(to) + slack, rows.0, rows.1));
+                        bands.push((k.min(to) - slack, k.max(to) + slack - 1, rows.0, rows.1));
                     } else {
-                        bands.push((k - slack, k + slack, rows.0, (r + far).min(m)));
-                        bands.push((to - slack, to + slack, rows.1.saturating_sub(2 * far), rows.1));
+                        bands.push((k - slack, k + slack - 1, rows.0, (r + late).min(m)));
+                        bands.push((to - slack, to + slack - 1, rows.1.saturating_sub(early + late), rows.1));
                     }
                     (k, r) = (to, r + if d & 15 == D { 0 } else { l as usize });
                 }
@@ -3760,6 +3832,14 @@ impl DnaMapper {
                     }
                 }
                 bands.truncate(w + 1);
+                // (a few diagonals more where there is room, so that a line of a band is
+                // whole groups of cells)
+                for r in 0..bands.len() {
+                    let more = (wide - (bands[r].1 - bands[r].0 + 1) % wide) % wide;
+                    if r + 1 == bands.len() || bands[r].1 + more < bands[r + 1].0 {
+                        bands[r].1 += more;
+                    }
+                }
                 let g = tb - ta;
                 let size = crate::levels::cells(&bands);
                 // (a gap alone among matches lies as well as it can)
@@ -3769,7 +3849,7 @@ impl DnaMapper {
                     ix.bases(ta, tb, &mut sc.gbuf);
                     let read = &sc.codes[p.o][qa as usize..qb as usize];
                     fresh.clear();
-                    let got = crate::levels::align(&mut sc.levels, read, &sc.gbuf, &bands, costs, &mut fresh);
+                    let got = crate::levels::align(&mut sc.levels, read, &sc.gbuf, &bands, &mut fresh);
                     // (a record neither begins nor ends with a gap)
                     let ends = |f: &[u32]| {
                         (a > 0 || ac > 0 || !gap(f[0])) && (b < n || bc > 0 || !gap(f[f.len() - 1]))
@@ -3797,7 +3877,7 @@ impl DnaMapper {
                             next.0 += 1;
                         }
                         p.ops = ops;
-                        moved = true;
+                        (moved, any) = (true, true);
                     }
                 }
                 if self.opt.trace {
@@ -3811,6 +3891,7 @@ impl DnaMapper {
             (x, q, t) = next;
         }
         p.edits = edits_of(&p.ops);
+        any
     }
 
     /// Long gaps put where they belong. The extensions count a gap by its length, so in a
@@ -4031,9 +4112,6 @@ impl DnaMapper {
             return;
         }
         const CUT: u32 = 8;
-        if self.opt.polish >= 2 && self.opt.event_stretches {
-            self.stretches(sc, p);
-        }
         if self.opt.polish >= 2 && self.opt.regap {
             self.regap(sc, p);
         }
@@ -4155,6 +4233,39 @@ impl DnaMapper {
         self.gather_gaps(sc, p);
         self.left_align(sc, p);
         p.edits = edits_of(&p.ops);
+    }
+
+    /// Where the reference has another symbol than a base (the index holds some base there),
+    /// nothing matches: such positions of a match run are mismatches.
+    fn symbols(&self, p: &mut Piece) {
+        let ix = &*self.index;
+        let runs = ix.n_runs();
+        let runs = runs.as_chunks::<2>().0;
+        let first = runs.partition_point(|r| r[1] <= p.ts);
+        if runs.get(first).is_some_and(|r| r[0] < p.te) {
+            let old = std::mem::take(&mut p.ops);
+            let mut t = p.ts;
+            for &c in &old {
+                let (l, op) = (c >> 4, c & 15);
+                if op != M {
+                    push(&mut p.ops, l, op);
+                    if op != I {
+                        t += l;
+                    }
+                    continue;
+                }
+                let end = t + l;
+                for r in runs[first..].iter().take_while(|r| r[0] < end) {
+                    let (a, b) = (r[0].clamp(t, end), r[1].clamp(t, end));
+                    push(&mut p.ops, a - t, M);
+                    push(&mut p.ops, b - a, X);
+                    t = b;
+                }
+                push(&mut p.ops, end - t, M);
+                t = end;
+            }
+            p.edits = edits_of(&p.ops);
+        }
     }
 
     /// Join pieces that follow one another on one strand of one sequence, and make the records.
@@ -4292,35 +4403,7 @@ impl DnaMapper {
                 (lead_over, p.rival_over) = (0, 1);
             }
             self.polish(sc, &mut p);
-            // Where the reference has another symbol than a base (the index holds some base
-            // there), nothing matches: such positions of a match run are mismatches.
-            let runs = ix.n_runs();
-            let runs = runs.as_chunks::<2>().0;
-            let first = runs.partition_point(|r| r[1] <= p.ts);
-            if runs.get(first).is_some_and(|r| r[0] < p.te) {
-                let old = std::mem::take(&mut p.ops);
-                let mut t = p.ts;
-                for &c in &old {
-                    let (l, op) = (c >> 4, c & 15);
-                    if op != M {
-                        push(&mut p.ops, l, op);
-                        if op != I {
-                            t += l;
-                        }
-                        continue;
-                    }
-                    let end = t + l;
-                    for r in runs[first..].iter().take_while(|r| r[0] < end) {
-                        let (a, b) = (r[0].clamp(t, end), r[1].clamp(t, end));
-                        push(&mut p.ops, a - t, M);
-                        push(&mut p.ops, b - a, X);
-                        t = b;
-                    }
-                    push(&mut p.ops, end - t, M);
-                    t = end;
-                }
-                p.edits = edits_of(&p.ops);
-            }
+            self.symbols(&mut p);
             // (ends that do not pay are clipped, and what follows is counted on what is left)
             let whole = p.qb - p.qa;
             if self.opt.clip_ends {
@@ -4367,6 +4450,18 @@ impl DnaMapper {
                     (rival, e.votes)
                 })
                 .collect();
+            // Events are aligned again last: score, rival and what the mapping quality
+            // counts are of the alignment as it was compared with the other places.
+            let (mut edits, mut fit) = (edits, None);
+            if self.opt.polish >= 2 && self.opt.event_stretches {
+                let before = Fit::of(&p.ops, edits);
+                if self.stretches(sc, &mut p) {
+                    self.gather_gaps(sc, &mut p);
+                    self.left_align(sc, &mut p);
+                    self.symbols(&mut p);
+                    (edits, fit) = (edits_of(&p.ops), Some(before));
+                }
+            }
             let (rid, ts) = ix.locate(p.ts);
             let (qs, qe) = if p.o == 0 {
                 (p.qa, p.qb)
@@ -4382,6 +4477,7 @@ impl DnaMapper {
                 reverse: p.o == 1,
                 ops: p.ops,
                 edits,
+                fit,
                 score,
                 mapq: 0,
                 supplementary: true,
@@ -4411,7 +4507,7 @@ impl DnaMapper {
         // (the parts must each fit their place as well as the read's errors explain. A read
         // of sequence that the genome lacks also falls into parts, each at the copy nearest
         // to it, and there each part diverges: such parts say nothing for one another)
-        let fits = |h: &DnaHit| excess_of(gap_compressed(&h.ops), h.error) - divergence as f64 <= OWN_EXCESS;
+        let fits = |h: &DnaHit| excess_of(h.fit().divergence, h.error) - divergence as f64 <= OWN_EXCESS;
         for i in 0..hits.len() {
             if parts[i].is_empty() || !fits(&hits[i]) {
                 continue;
@@ -4533,6 +4629,7 @@ fn quality_with(
     let has = (rival > 0) as u8 as f64;
     let lead = (score - rival_score) / h.edit_cost.max(1) as f64;
     let aligned = (h.qe - h.qs).max(1) as f64;
+    let fit = h.fit();
     // (a record beside the primary one is a part of the read by its nature. A record with
     // more of its read bases in long insertions than beside them is two short stretches
     // around a part of the read that is not at this place: it holds the stretches only, as
@@ -4541,12 +4638,7 @@ fn quality_with(
     let share = if h.supplementary {
         1.0
     } else {
-        let inserted: u32 = h
-            .ops
-            .iter()
-            .filter(|c| *c & 15 == I && *c >> 4 >= 50)
-            .map(|c| c >> 4)
-            .sum();
+        let inserted = fit.inserted;
         let around = aligned - inserted as f64;
         let held = if inserted as f64 > around { around } else { aligned };
         (held / qlen.max(1) as f64).min(1.0)
@@ -4554,17 +4646,17 @@ fn quality_with(
     let votes = h.votes as f64;
     let over_second = (votes - second as f64).max(0.0);
     let over_untried = (votes - untried as f64).max(0.0);
-    let divergence = gap_compressed(&h.ops);
+    let divergence = fit.divergence;
     let excess = (excess_of(divergence, h.error) - sample as f64).max(0.0);
     // (the bases of gaps past the first of each, over the aligned bases)
-    let in_gaps = ((h.edits as f64 - divergence * aligned) / aligned).max(0.0);
+    let in_gaps = ((fit.edits as f64 - divergence * aligned) / aligned).max(0.0);
     // What the lead is measured against: the edits of the alignment, as many of which may
     // fall otherwise at the rival. In a divergent sample the sample's own differences fall
     // alike at both, and only the events beyond them count, where the alignment is one whose
     // score can be trusted that far: half the read or more, and little of it in gaps.
     let steady = aligned * 2.0 >= qlen as f64 && in_gaps <= 0.05;
     let noise = if sample > 0.0 && steady {
-        ((divergence - sample as f64) * aligned).clamp(0.0, h.edits as f64)
+        ((divergence - sample as f64) * aligned).clamp(0.0, fit.edits as f64)
     } else if gap_events && excess < GAP_EVENTS_FIT {
         // (a long insertion or deletion of the sample is one event, and counts here what
         // it costs in the score that the lead is a difference of: counted by its bases, one
@@ -4572,16 +4664,9 @@ fn quality_with(
         // fits its place apart from the gap; in one that fits badly throughout, long gaps
         // are more often the steps of an alignment through copies of a repeat, and each
         // of their bases counts)
-        h.ops
-            .iter()
-            .map(|c| match c & 15 {
-                X => c >> 4,
-                I | D => place_gap(c >> 4),
-                _ => 0,
-            })
-            .sum::<u32>() as f64
+        fit.events as f64
     } else {
-        h.edits as f64
+        fit.edits as f64
     };
     let z = has * lead / (2.0 * noise + lead + 1.0).sqrt();
     // A sample that diverges from the reference differs from it in structure as well: long
@@ -4676,7 +4761,7 @@ fn excess_of(divergence: f64, claimed: f32) -> f64 {
 pub fn sample_excess(h: &DnaHit) -> Option<f32> {
     let sure =
         !h.supplementary && h.rival == 0 && h.untried == 0 && h.votes >= h.second + 4 && h.qe - h.qs >= 1000;
-    sure.then(|| excess_of(gap_compressed(&h.ops), h.error) as f32)
+    sure.then(|| excess_of(h.fit().divergence, h.error) as f32)
 }
 
 /// Drop the supplementary records of under `short` read bases whose place is a toss

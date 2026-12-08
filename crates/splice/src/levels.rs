@@ -33,12 +33,19 @@ pub(crate) struct Costs {
     pub e2: i32,
 }
 
+/// The costs of the table (fixed, so that the compiler multiplies by none of them).
+pub(crate) const COSTS: Costs = Costs { mismatch: 4, q1: 4, e1: 2, q2: 24, e2: 1 };
+
 impl Costs {
     /// What a gap of `l` bases costs.
     pub(crate) fn gap(&self, l: i64) -> i64 {
         (self.q1 as i64 + self.e1 as i64 * l).min(self.q2 as i64 + self.e2 as i64 * l)
     }
 }
+
+/// Cells that are filled together (see `line_body`): a band whose diagonals are a multiple of
+/// twice this many has lines of whole groups.
+pub(crate) const LANES: usize = 16;
 
 /// A band of the table: the diagonals `ka..=kb` (a diagonal is the genome position less the
 /// read position) at the read positions `ia..=ib`.
@@ -134,12 +141,14 @@ fn line_body(
     step: &mut [u8],
     i: i32,
     j: i32,
-    c: Costs,
 ) {
+    let c = COSTS;
     let len = here.len();
     let (diag, a, g) = (&diag[..len], &a[..len], &g[..len]);
     let (r1, r2, c1, c2) = (&mut r1[..len], &mut r2[..len], &mut c1[..len], &mut c2[..len]);
     let step = &mut step[..len];
+    // (a band's lines are a multiple of LANES cells but at its corners: whole registers, and
+    // no cells left over)
     for x in 0..len {
         let (i, j) = (i + x as i32, j - x as i32);
         let pair = diag[x] + if a[x] == g[x] { 2 } else { -c.mismatch };
@@ -156,10 +165,105 @@ fn line_body(
     }
 }
 
+/// The table over the bands of `layout`, a line at a time: every cell but the first.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn fill_body(
+    layout: &[Layout],
+    a: &[u8],
+    back: &[u8],
+    none: &[i32],
+    r1: &mut [i32],
+    r2: &mut [i32],
+    c1: &mut [i32],
+    c2: &mut [i32],
+    h: &mut [i32],
+    step: &mut [u8],
+) {
+    let (m, n) = (a.len(), back.len());
+    for r in 1..=(m + n) as i64 {
+        for l in layout {
+            let (ka, kb, ia, ib) = l.band;
+            if r < l.first || r > 2 * ib as i64 + kb {
+                continue;
+            }
+            let least = l.least(r);
+            let lo = least.max(ia as i64).max(r - n as i64);
+            let hi = (r - ka).div_euclid(2).min(ib as i64).min(r);
+            if lo > hi {
+                continue;
+            }
+            let row = l.line(r);
+            let (before, here) = h.split_at_mut(row);
+            // The cells at the start of the read or of the genome have no pair of bases:
+            // they are given one that scores nothing.
+            if lo == 0 {
+                let e = (n as i64 - r) as usize;
+                let s = (-least) as usize;
+                line_body(
+                    none,
+                    &[0],
+                    &[1],
+                    &mut r1[..1],
+                    &mut r2[..1],
+                    &mut c1[e..e + 1],
+                    &mut c2[e..e + 1],
+                    &mut here[s..s + 1],
+                    &mut step[row + s..row + s + 1],
+                    0,
+                    r as i32,
+                );
+            }
+            if hi == r {
+                let (i, s) = (r as usize, (r - least) as usize);
+                line_body(
+                    none,
+                    &[0],
+                    &[1],
+                    &mut r1[i..i + 1],
+                    &mut r2[i..i + 1],
+                    &mut c1[n..],
+                    &mut c2[n..],
+                    &mut here[s..s + 1],
+                    &mut step[row + s..row + s + 1],
+                    r as i32,
+                    0,
+                );
+            }
+            // The others, by read position `x..y`; in the columns kept from the end, the
+            // cell of read position `i` is at `i + n - r`.
+            let (x, y) = (lo.max(1), hi.min(r - 1) + 1);
+            if x >= y {
+                continue;
+            }
+            let (s, len) = ((x - least) as usize, (y - x) as usize);
+            let (i, e) = (x as usize, (x + n as i64 - r) as usize);
+            let diag = if r - 2 >= l.first {
+                &before[row - 2 * l.width + s..][..len]
+            } else {
+                &none[..len]
+            };
+            line_body(
+                diag,
+                &a[i - 1..i - 1 + len],
+                &back[e..e + len],
+                &mut r1[i..i + len],
+                &mut r2[i..i + len],
+                &mut c1[e..e + len],
+                &mut c2[e..e + len],
+                &mut here[s..s + len],
+                &mut step[row + s..row + s + len],
+                x as i32,
+                (r - x) as i32,
+            );
+        }
+    }
+}
+
 avx2_variant! {
-    fn line = line_body, line_x86(
-        diag: &[i32], a: &[u8], g: &[u8], r1: &mut [i32], r2: &mut [i32], c1: &mut [i32], c2: &mut [i32],
-        here: &mut [i32], step: &mut [u8], i: i32, j: i32, c: Costs,
+    fn fill = fill_body, fill_x86(
+        layout: &[Layout], a: &[u8], back: &[u8], none: &[i32], r1: &mut [i32], r2: &mut [i32],
+        c1: &mut [i32], c2: &mut [i32], h: &mut [i32], step: &mut [u8],
     ) -> ()
 }
 
@@ -179,9 +283,9 @@ pub(crate) fn align(
     a: &[u8],
     g: &[u8],
     bands: &[Band],
-    c: Costs,
     ops: &mut Vec<u32>,
 ) -> Option<i32> {
+    let c = COSTS;
     let (m, n) = (a.len(), g.len());
     lv.layout.clear();
     let (mut size, mut widest) = (0usize, 0usize);
@@ -211,91 +315,11 @@ pub(crate) fn align(
     }
     lv.back.clear();
     lv.back.extend(g.iter().rev());
+    lv.h[at(&lv.layout, 0, 0)?] = 0;
     let [r1, r2] = &mut lv.rows;
     let [c1, c2] = &mut lv.cols;
-    // (the first cell)
-    lv.h[at(&lv.layout, 0, 0)?] = 0;
     (r1[0], r2[0], c1[n], c2[n]) = (0, 0, 0, 0);
-    for r in 1..=(m + n) as i64 {
-        for l in &lv.layout {
-            let (ka, kb, ia, ib) = l.band;
-            if r < l.first || r > 2 * ib as i64 + kb {
-                continue;
-            }
-            let least = l.least(r);
-            let lo = least.max(ia as i64).max(r - n as i64);
-            let hi = (r - ka).div_euclid(2).min(ib as i64).min(r);
-            if lo > hi {
-                continue;
-            }
-            let row = l.line(r);
-            let (before, here) = lv.h.split_at_mut(row);
-            // The cells at the start of the read or of the genome have no pair of bases:
-            // they are given one that scores nothing.
-            if lo == 0 {
-                let e = (n as i64 - r) as usize;
-                let s = (-least) as usize;
-                line(
-                    &lv.none,
-                    &[0],
-                    &[1],
-                    &mut r1[..1],
-                    &mut r2[..1],
-                    &mut c1[e..e + 1],
-                    &mut c2[e..e + 1],
-                    &mut here[s..s + 1],
-                    &mut lv.step[row + s..row + s + 1],
-                    0,
-                    r as i32,
-                    c,
-                );
-            }
-            if hi == r {
-                let (i, s) = (r as usize, (r - least) as usize);
-                line(
-                    &lv.none,
-                    &[0],
-                    &[1],
-                    &mut r1[i..i + 1],
-                    &mut r2[i..i + 1],
-                    &mut c1[n..],
-                    &mut c2[n..],
-                    &mut here[s..s + 1],
-                    &mut lv.step[row + s..row + s + 1],
-                    r as i32,
-                    0,
-                    c,
-                );
-            }
-            // The others, by read position `x..y`; in the columns kept from the end, the
-            // cell of read position `i` is at `i + n - r`.
-            let (x, y) = (lo.max(1), hi.min(r - 1) + 1);
-            if x >= y {
-                continue;
-            }
-            let (s, len) = ((x - least) as usize, (y - x) as usize);
-            let (i, e) = (x as usize, (x + n as i64 - r) as usize);
-            let diag = if r - 2 >= l.first {
-                &before[row - 2 * l.width + s..][..len]
-            } else {
-                &lv.none[..len]
-            };
-            line(
-                diag,
-                &a[i - 1..i - 1 + len],
-                &lv.back[e..e + len],
-                &mut r1[i..i + len],
-                &mut r2[i..i + len],
-                &mut c1[e..e + len],
-                &mut c2[e..e + len],
-                &mut here[s..s + len],
-                &mut lv.step[row + s..row + s + len],
-                x as i32,
-                (r - x) as i32,
-                c,
-            );
-        }
-    }
+    fill(&lv.layout, a, &lv.back, &lv.none, r1, r2, c1, c2, &mut lv.h, &mut lv.step);
     let score = lv.h[last];
     if score <= NEG / 2 {
         return None;
@@ -338,8 +362,6 @@ pub(crate) fn align(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const COSTS: Costs = Costs { mismatch: 4, q1: 4, e1: 2, q2: 24, e2: 1 };
 
     fn pair(x: u8, y: u8, mismatch: i32) -> i32 {
         if x == y { 2 } else { -mismatch }
@@ -422,7 +444,7 @@ mod tests {
             let (m, n) = (a.len() as i64, g.len() as i64);
             let mut lv = Levels::default();
             let mut ops = Vec::new();
-            let got = align(&mut lv, &a, &g, &[(-m, n, 0, m as usize)], COSTS, &mut ops).unwrap();
+            let got = align(&mut lv, &a, &g, &[(-m, n, 0, m as usize)], &mut ops).unwrap();
             assert_eq!(got, slow(&a, &g, COSTS), "seed {seed}");
             assert_eq!(got, scored(&a, &g, &ops, COSTS), "seed {seed}");
         }
@@ -441,14 +463,14 @@ mod tests {
         // (the diagonal before the gap as far as the read may go on along it, and the one
         // after it from as early as the read may have been on it)
         let bands = [(-8, 8, 0, 240), (292, 308, 160, 400)];
-        let got = align(&mut lv, &a, &g, &bands, COSTS, &mut ops).unwrap();
+        let got = align(&mut lv, &a, &g, &bands, &mut ops).unwrap();
         assert_eq!(got, 2 * 398 - 2 * 4 - (24 + 300));
         assert_eq!(got, scored(&a, &g, &ops, COSTS));
         assert_eq!(ops.iter().filter(|&&o| o & 15 == D).map(|o| o >> 4).collect::<Vec<_>>(), [300]);
         // (far fewer cells than the table between the two diagonals has)
         assert!(cells(&bands) < 10_000);
         // A band that the far corner is not in holds no alignment.
-        assert!(align(&mut lv, &a, &g, &[(-8, 8, 0, 400)], COSTS, &mut ops).is_none());
+        assert!(align(&mut lv, &a, &g, &[(-8, 8, 0, 400)], &mut ops).is_none());
     }
 
     #[test]
@@ -469,7 +491,7 @@ mod tests {
         a.extend_from_slice(&tail);
         let mut lv = Levels::default();
         let mut ops = Vec::new();
-        align(&mut lv, &a, &g, &[(-4, 28, 0, a.len())], COSTS, &mut ops).unwrap();
+        align(&mut lv, &a, &g, &[(-4, 28, 0, a.len())], &mut ops).unwrap();
         assert_eq!(ops.len(), 3);
         assert_eq!(ops[1], 24 << 4 | D);
         // (the unit may begin with the bases the flank ends with: the gap is at or before the
