@@ -1895,6 +1895,38 @@ unsafe fn fill_scores_avx2(
     )
 }
 
+/// Calls `f` with every index of `ids` whose value has its bit set in `marks`, in order: bit
+/// `v % 512` for the value `v` (bit `b` is bit `b % 16` of `marks[b / 16]`). Many values share
+/// a bit, so `f` gets some indices whose value was not marked; it gets every one whose
+/// value was.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn ids_marked_avx512(ids: &[u16], marks: &[u16; 32], mut f: impl FnMut(usize)) {
+    use std::arch::x86_64::*;
+    // SAFETY: `marks` holds 32 values.
+    let table = unsafe { _mm512_loadu_si512(marks.as_ptr().cast()) };
+    let (one, low) = (_mm512_set1_epi16(1), _mm512_set1_epi16(15));
+    let mut i = 0;
+    while i + 32 <= ids.len() {
+        // SAFETY: 32 values from `i` on lie in `ids`.
+        let v = unsafe { _mm512_loadu_si512(ids.as_ptr().add(i).cast()) };
+        // (the word of the table is chosen by the low five bits of the index it is given)
+        let words = _mm512_permutexvar_epi16(_mm512_srli_epi16::<4>(v), table);
+        let bits = _mm512_srlv_epi16(words, _mm512_and_si512(v, low));
+        let mut m: u32 = _mm512_test_epi16_mask(bits, one);
+        while m != 0 {
+            f(i + m.trailing_zeros() as usize);
+            m &= m - 1;
+        }
+        i += 32;
+    }
+    for (j, &id) in ids.iter().enumerate().skip(i) {
+        if marks[(id as usize % 512) / 16] >> (id % 16) & 1 == 1 {
+            f(j);
+        }
+    }
+}
+
 /// The most pieces of a gap's read bases looked for in one approximate search.
 const SCAN_PIECES: usize = 16;
 
@@ -5636,7 +5668,8 @@ impl Mapper {
             }
         };
         // A few labels are looked for by comparing many genome labels at a time; more, through
-        // the table.
+        // the table (after a smaller table that 32 genome labels are looked up in at a time
+        // has said which of them can be in it).
         let mut few = [0u16; 8];
         let mut n = 0;
         for s in &seeds[lo..hi] {
@@ -5649,12 +5682,27 @@ impl Mapper {
                 n += 1;
             }
         }
-        let wide = n <= 8 && cfg!(target_arch = "x86_64") && crate::simd_level() == Level::Avx512;
-        if wide {
+        let wide = cfg!(target_arch = "x86_64") && crate::simd_level() == Level::Avx512;
+        if wide && n <= 8 {
             #[cfg(target_arch = "x86_64")]
             // SAFETY: the level says the processor has AVX-512 F and BW.
             unsafe {
                 ids_among_avx512(ids, &few[..n], &mut at)
+            };
+        } else if wide {
+            let mut marks = [0u16; 32];
+            for s in &seeds[lo..hi] {
+                marks[(s.id as usize % 512) / 16] |= 1 << (s.id % 16);
+            }
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: the level says the processor has AVX-512 F and BW.
+            unsafe {
+                ids_marked_avx512(ids, &marks, |k| {
+                    let id = ids[k] as usize;
+                    if want_bits[id >> 6] & (1 << (id & 63)) != 0 {
+                        at(k);
+                    }
+                })
             };
         } else {
             for (k, &id) in ids.iter().enumerate() {
@@ -6755,6 +6803,32 @@ mod tests {
                 assert_eq!(bufs.f[bufs.f.len() - m..], plain.f[..], "scores, {what}");
                 assert_eq!(bufs.back, plain.back, "predecessors, {what}");
                 assert_eq!(got, want, "best, {what}");
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn ids_marked_matches_plain() {
+        if !std::is_x86_feature_detected!("avx512bw") {
+            return;
+        }
+        let mut state = 11u64;
+        for len in [0usize, 1, 31, 32, 33, 64, 1000, 5000] {
+            let ids: Vec<u16> = (0..len).map(|_| rng(&mut state) as u16).collect();
+            for n in [0usize, 1, 9, 40, 300] {
+                let mut marks = [0u16; 32];
+                for _ in 0..n {
+                    let v = rng(&mut state) as u16;
+                    marks[(v as usize % 512) / 16] |= 1 << (v % 16);
+                }
+                let plain: Vec<usize> = (0..len)
+                    .filter(|&k| marks[(ids[k] as usize % 512) / 16] >> (ids[k] % 16) & 1 == 1)
+                    .collect();
+                let mut got = Vec::new();
+                // SAFETY: the feature was just detected.
+                unsafe { ids_marked_avx512(&ids, &marks, |k| got.push(k)) };
+                assert_eq!(got, plain, "len {len}, {n} values");
             }
         }
     }
