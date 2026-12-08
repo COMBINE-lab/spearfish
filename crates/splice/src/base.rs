@@ -436,6 +436,19 @@ const SMALL_CELLS: usize = 1 << 16;
 /// and used for the few segments that want the second gap cost (`two`), which that kernel
 /// lacks. False (nothing appended) when the window is too large for it.
 pub(crate) fn window(sm: &mut Small, a: &[u8], g: &[u8], w: usize, two: bool, ops: &mut Vec<u32>) -> bool {
+    window_within(sm, a, g, w, two, SMALL_CELLS, ops)
+}
+
+/// [`window`] for a table of `cells` cells at most.
+pub(crate) fn window_within(
+    sm: &mut Small,
+    a: &[u8],
+    g: &[u8],
+    w: usize,
+    two: bool,
+    cells: usize,
+    ops: &mut Vec<u32>,
+) -> bool {
     let (m, n) = (a.len(), g.len());
     if m == 0 || n == 0 {
         push(ops, m as u32, I);
@@ -445,7 +458,7 @@ pub(crate) fn window(sm: &mut Small, a: &[u8], g: &[u8], w: usize, two: bool, op
     // diagonal k = j - i, from `klo` on; column c of row i is j = i + klo + c
     let klo = (n as i64 - m as i64).min(0) - w as i64;
     let width = m.abs_diff(n) + 2 * w + 1;
-    if (m + 1) * width > SMALL_CELLS {
+    if (m + 1) * width > cells {
         return false;
     }
     const NEG: i32 = i32::MIN / 4;
