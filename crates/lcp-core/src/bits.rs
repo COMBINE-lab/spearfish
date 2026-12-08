@@ -275,13 +275,75 @@ impl BitArena {
         all
     }
 
+    /// [`Self::dct_all`] two items a step (`out` and `low` as there, through pointers). NEON
+    /// counts no trailing zeros in a 64-bit lane: the count is that of the ones below the
+    /// lowest set bit, summed from the bytes' counts. Lengths are far below 2^32, so the
+    /// 32-bit minimum serves in the 64-bit lanes. The rare pairs that agree in their whole
+    /// first words are done one by one afterwards.
+    ///
+    /// # Safety
+    /// `out` and `low` have room for `self.len() - 1` values.
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    pub(crate) unsafe fn dct_all_neon(&self, out: *mut u64, low: *mut u8) -> u64 {
+        use std::arch::aarch64::*;
+        let n = self.len();
+        let (head, len) = (self.head.as_ptr(), self.len.as_ptr());
+        let one = vdupq_n_u64(1);
+        let (mut all, mut slow) = (vdupq_n_u64(0), vdupq_n_u64(0));
+        let mut i = 1;
+        // SAFETY: items `i - 1..i + 2` are below `n`, and values `i - 1` and `i` within the
+        // room the caller gives.
+        unsafe {
+            while i + 2 <= n {
+                let (lh, rh) = (vld1q_u64(head.add(i - 1)), vld1q_u64(head.add(i)));
+                let (ll, rl) = (vld1_u32(len.add(i - 1)), vld1_u32(len.add(i)));
+                let (m, rl) = (vmovl_u32(vmin_u32(ll, rl)), vmovl_u32(rl));
+                let x = veorq_u64(lh, rh);
+                // The bits below the lowest set one (all 64 if none is set), counted.
+                let below = vbicq_u64(vsubq_u64(x, one), x);
+                let zeros = vpaddlq_u32(vpaddlq_u16(vpaddlq_u8(vcntq_u8(vreinterpretq_u8_u64(below)))));
+                let p =
+                    vreinterpretq_u64_u32(vminq_u32(vreinterpretq_u32_u64(zeros), vreinterpretq_u32_u64(m)));
+                // (such a pair is done again: what is made of it here means nothing)
+                let whole = vcgtq_u64(p, vdupq_n_u64(63));
+                // The right string's bit there, if it has one.
+                let at = vshlq_u64(rh, vnegq_s64(vreinterpretq_s64_u64(p)));
+                let bit = vandq_u64(at, vcltq_u64(p, rl));
+                let v = vbicq_u64(vsliq_n_u64::<1>(bit, p), whole);
+                vst1q_u64(out.add(i - 1), v);
+                let bytes = vreinterpretq_u8_u64(v);
+                vst1q_lane_u8::<0>(low.add(i - 1), bytes);
+                vst1q_lane_u8::<8>(low.add(i), bytes);
+                all = vorrq_u64(all, v);
+                slow = vorrq_u64(slow, whole);
+                i += 2;
+            }
+        }
+        let mut all = vgetq_lane_u64::<0>(all) | vgetq_lane_u64::<1>(all);
+        if i < n {
+            let v = self.dct_with(i, self.head[i - 1], self.head[i], self.len[i - 1], self.len[i]);
+            // SAFETY: value `i - 1` is within the room the caller gives.
+            unsafe {
+                out.add(i - 1).write(v);
+                low.add(i - 1).write(v as u8);
+            }
+            all |= v;
+        }
+        if vgetq_lane_u64::<0>(slow) | vgetq_lane_u64::<1>(slow) != 0 {
+            // SAFETY: as the caller guarantees.
+            all |= unsafe { self.dct_long(out, low) };
+        }
+        all
+    }
+
     /// The values of the items that agree with the item before them in their whole first
     /// words, each into its place in `out` and `low` (as [`Self::dct_all`] takes them);
     /// returns the bits set in any of them.
     ///
     /// # Safety
     /// `out` and `low` have room for `self.len() - 1` values.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[cold]
     #[inline(never)]
     unsafe fn dct_long(&self, out: *mut u64, low: *mut u8) -> u64 {
@@ -453,6 +515,13 @@ mod tests {
             let set = a.dct_all(&mut all, &mut low);
             assert_eq!(set, all.iter().fold(0, |x, &v| x | v));
             assert_eq!(low, all.iter().map(|&v| v as u8).collect::<Vec<_>>());
+            #[cfg(target_arch = "aarch64")]
+            {
+                let (mut wide, mut bytes) = (vec![9u64; items.len() - 1], vec![9u8; items.len() - 1]);
+                // SAFETY: both have `a.len() - 1` values.
+                let got = unsafe { a.dct_all_neon(wide.as_mut_ptr(), bytes.as_mut_ptr()) };
+                assert_eq!((got, &wide, &bytes), (set, &all, &low), "{:?}", items);
+            }
             #[cfg(target_arch = "x86_64")]
             if crate::simd::detected().includes(crate::simd::Level::Avx512) {
                 let (mut wide, mut bytes) = (vec![9u64; items.len() + 7], vec![9u8; items.len() + 7]);

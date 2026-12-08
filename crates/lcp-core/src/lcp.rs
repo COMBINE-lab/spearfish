@@ -1158,6 +1158,11 @@ fn dct_into(simd: SimdLevel, bits: &BitArena, d: usize, vals: &mut Vec<u64>, sma
             // and both have room for `n + 7` values.
             #[cfg(target_arch = "x86_64")]
             SimdLevel::Avx512 => unsafe { bits.dct_all_avx512(vals.as_mut_ptr(), small.as_mut_ptr()) },
+            // SAFETY: both have room for `n - 1` values from the second on.
+            #[cfg(target_arch = "aarch64")]
+            SimdLevel::Neon => unsafe {
+                bits.dct_all_neon(vals.as_mut_ptr().add(1), small.as_mut_ptr().add(1))
+            },
             _ => bits.dct_all(&mut vals[1..], &mut small[1..n]),
         };
     }
