@@ -187,10 +187,7 @@ pub struct Scratch {
     pairs_done: [bool; 2],
     hits_sorted: Vec<Anchor>,
     templates: Vec<Anchor>,
-    f: Vec<f32>,
-    /// The highest of each eight scores in `f`.
-    fmax: Vec<f32>,
-    back: Vec<u32>,
+    chaining: ChainBufs,
     chain: Vec<u32>,
     g1: Vec<u8>,
     e1: Vec<u16>,
@@ -1150,6 +1147,343 @@ unsafe fn ids_among_avx512(ids: &[u16], want: &[u16], mut f: impl FnMut(usize)) 
             f(j);
         }
     }
+}
+
+/// What following hit `p` with hit `a` adds to a chain's score: the bases of `a` that are new,
+/// less the price of the step (an intron of `min_intron` bases or more: a flat price, slightly
+/// more for a long one; otherwise the bases the two diagonals differ by).
+#[inline]
+fn step(min_intron: u32, p: Anchor, a: Anchor) -> f32 {
+    let (dq, dt) = ((a.q - p.q) as i64, (a.t - p.t) as i64);
+    let d = dt - dq;
+    let cost = if d >= min_intron as i64 {
+        // an intron: a flat price, slightly more for long ones
+        6.0 + 0.5 * (d as f32).log2()
+    } else {
+        0.5 * d.abs() as f32 + if dq > 3000 { 0.01 * dq as f32 } else { 0.0 }
+    };
+    (a.ql as i64).min(dq).min(dt.max(0)) as f32 - cost
+}
+
+/// A value that [`step`] never exceeds, from integer work alone. An intron costs 6 and half
+/// the logarithm of its length; that logarithm is at least the exponent of the length as a
+/// float, and it is counted here as one less than the exponent, so that the bound holds
+/// whatever the last bits of the library's logarithm are. Every operation here is exact and
+/// rounding keeps order, so a predecessor with `f + step_most <= best` also has
+/// `f + step <= best`: leaving it out changes no score and no tie.
+#[inline]
+fn step_most(min_intron: u32, p: Anchor, a: Anchor) -> f32 {
+    let (dq, dt) = ((a.q - p.q) as i64, (a.t - p.t) as i64);
+    let d = dt - dq;
+    let gain = (a.ql as i64).min(dq).min(dt.max(0)) as f32;
+    if d >= (min_intron as i64).max(2) {
+        let exponent = ((d as f32).to_bits() >> 23) as i32 - 127;
+        gain - (5.5 + 0.5 * exponent as f32)
+    } else if d >= min_intron as i64 {
+        // (an intron of no base or one, when `min_intron` allows it: the logarithm of its
+        // length is not positive, and for no base the price has no lower end)
+        f32::INFINITY
+    } else {
+        gain
+    }
+}
+
+/// How many earlier hits the chaining looks at together.
+const CHAIN_BLOCK: usize = 8;
+
+/// Which of eight earlier hits of a locus (read positions `q`, genome positions `t`, chain
+/// scores `f`) can still give the hit `a` = (read position, genome position, length) a score
+/// above `fj`: bit `x` for hit `x`. A hit can when `a` follows it in the read and in the
+/// genome and its score with the bound of [`step_most`] is above `fj` (the exponent of an
+/// intron of 2^31 bases or more is counted as 31, which is no more than it is). `intron_from`
+/// is the shortest intron, 2 at least. The eight are looked at together and without a
+/// branch: of the 40 earlier hits a hit looks at, about half do not precede it in the read,
+/// and nearly all the others lie across an intron and cannot win.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn chain_block_avx2(
+    q: &[u32; CHAIN_BLOCK],
+    t: &[u32; CHAIN_BLOCK],
+    f: &[f32; CHAIN_BLOCK],
+    a: (u32, u32, u32),
+    intron_from: u32,
+    fj: f32,
+) -> u32 {
+    use std::arch::x86_64::*;
+    // SAFETY: each array holds eight values.
+    let (vq, vt, vf) = unsafe {
+        (
+            _mm256_loadu_si256(q.as_ptr().cast()),
+            _mm256_loadu_si256(t.as_ptr().cast()),
+            _mm256_loadu_ps(f.as_ptr()),
+        )
+    };
+    let (aq, at, ql) = (
+        _mm256_set1_epi32(a.0 as i32),
+        _mm256_set1_epi32(a.1 as i32),
+        _mm256_set1_epi32(a.2 as i32),
+    );
+    // (x < y for unsigned values: the signed comparison after the top bit is flipped)
+    let top = _mm256_set1_epi32(i32::MIN);
+    let below =
+        |x: __m256i, y: __m256i| _mm256_cmpgt_epi32(_mm256_xor_si256(y, top), _mm256_xor_si256(x, top));
+    let follows = _mm256_and_si256(below(vq, aq), below(vt, at));
+    let (dq, dt) = (_mm256_sub_epi32(aq, vq), _mm256_sub_epi32(at, vt));
+    let gain = _mm256_cvtepi32_ps(_mm256_min_epu32(_mm256_min_epu32(ql, dq), dt));
+    let d = _mm256_sub_epi32(dt, dq);
+    let no_intron = _mm256_or_si256(below(dt, dq), below(d, _mm256_set1_epi32(intron_from as i32)));
+    let as_float = _mm256_cvtepi32_ps(_mm256_min_epu32(d, _mm256_set1_epi32(i32::MAX)));
+    let exponent = _mm256_sub_epi32(
+        _mm256_srli_epi32::<23>(_mm256_castps_si256(as_float)),
+        _mm256_set1_epi32(127),
+    );
+    let least = _mm256_add_ps(
+        _mm256_set1_ps(5.5),
+        _mm256_mul_ps(_mm256_set1_ps(0.5), _mm256_cvtepi32_ps(exponent)),
+    );
+    let least = _mm256_andnot_ps(_mm256_castsi256_ps(no_intron), least);
+    let most = _mm256_add_ps(vf, _mm256_sub_ps(gain, least));
+    let above = _mm256_cmp_ps::<_CMP_GT_OQ>(most, _mm256_set1_ps(fj));
+    _mm256_movemask_ps(_mm256_and_ps(above, _mm256_castsi256_ps(follows))) as u32
+}
+
+/// [`chain_block_avx2`] with NEON, four hits at a time.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn chain_block_neon(
+    q: &[u32; CHAIN_BLOCK],
+    t: &[u32; CHAIN_BLOCK],
+    f: &[f32; CHAIN_BLOCK],
+    a: (u32, u32, u32),
+    intron_from: u32,
+    fj: f32,
+) -> u32 {
+    use std::arch::aarch64::*;
+    // SAFETY: NEON is part of every aarch64 target, and each array holds eight values.
+    unsafe {
+        let (aq, at, ql) = (vdupq_n_u32(a.0), vdupq_n_u32(a.1), vdupq_n_u32(a.2));
+        let bits = vld1q_u32([1u32, 2, 4, 8].as_ptr());
+        let mut can = 0u32;
+        for half in 0..2 {
+            let (vq, vt, vf) = (
+                vld1q_u32(q.as_ptr().add(4 * half)),
+                vld1q_u32(t.as_ptr().add(4 * half)),
+                vld1q_f32(f.as_ptr().add(4 * half)),
+            );
+            let follows = vandq_u32(vcltq_u32(vq, aq), vcltq_u32(vt, at));
+            let (dq, dt) = (vsubq_u32(aq, vq), vsubq_u32(at, vt));
+            let gain = vcvtq_f32_u32(vminq_u32(vminq_u32(ql, dq), dt));
+            let d = vsubq_u32(dt, dq);
+            let intron = vandq_u32(vcgeq_u32(dt, dq), vcgeq_u32(d, vdupq_n_u32(intron_from)));
+            let as_float = vcvtq_f32_u32(vminq_u32(d, vdupq_n_u32(i32::MAX as u32)));
+            let exponent = vsubq_s32(
+                vreinterpretq_s32_u32(vshrq_n_u32::<23>(vreinterpretq_u32_f32(as_float))),
+                vdupq_n_s32(127),
+            );
+            let least = vaddq_f32(
+                vdupq_n_f32(5.5),
+                vmulq_f32(vdupq_n_f32(0.5), vcvtq_f32_s32(exponent)),
+            );
+            let least = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(least), intron));
+            let most = vaddq_f32(vf, vsubq_f32(gain, least));
+            let ok = vandq_u32(vcgtq_f32(most, vdupq_n_f32(fj)), follows);
+            can |= vaddvq_u32(vandq_u32(ok, bits)) << (4 * half);
+        }
+        can
+    }
+}
+
+/// Working memory of [`chain_scores`].
+#[derive(Default)]
+struct ChainBufs {
+    /// The best score of a chain that ends with each hit (after `CHAIN_BLOCK` unused values,
+    /// when the block kernels ran).
+    f: Vec<f32>,
+    /// The highest of each eight scores in `f`.
+    fmax: Vec<f32>,
+    /// The hit before each hit in its best chain (`u32::MAX`: none).
+    back: Vec<u32>,
+    /// Read and genome positions of the hits, after `CHAIN_BLOCK` places that no hit follows.
+    q: Vec<u32>,
+    t: Vec<u32>,
+}
+
+/// How far back in genome order a hit looks for the hit before it in a chain.
+const CHAIN_BACK: usize = 40;
+
+/// The chaining scores of the hits of a locus, in genome order: the best score of a chain
+/// that ends with each hit, and the hit before it in that chain, into `bufs.back`. Returns
+/// the best score and its hit. Each hit looks back over the `CHAIN_BACK` before it, from the
+/// nearest; among predecessors that give the same score the nearest is kept.
+fn chain_scores(min_intron: u32, hits: &[Anchor], bufs: &mut ChainBufs) -> (f32, usize) {
+    // (with `min_intron` 0 two hits on one diagonal are an intron of no base, whose price has
+    // no lower end: the bound of the block kernels does not hold, and the one-by-one pass,
+    // which is the definition, is run)
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if min_intron >= 1 && crate::simd_level() != Level::Scalar {
+        let m = hits.len();
+        let ChainBufs { f, back, q, t, .. } = bufs;
+        q.clear();
+        q.resize(CHAIN_BLOCK, u32::MAX);
+        q.extend(hits.iter().map(|h| h.q));
+        t.clear();
+        t.resize(CHAIN_BLOCK, u32::MAX);
+        t.extend(hits.iter().map(|h| h.t));
+        f.clear();
+        f.resize(CHAIN_BLOCK + m, 0.0);
+        back.clear();
+        back.resize(m, u32::MAX);
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: every level above the scalar one says the processor has AVX2.
+        return unsafe { chain_scores_avx2(min_intron, hits, q, t, f, back) };
+        #[cfg(target_arch = "aarch64")]
+        return chain_scores_blocks(min_intron, hits, q, t, f, back, chain_block_neon);
+    }
+    chain_scores_plain(min_intron, hits, bufs)
+}
+
+/// [`chain_scores`], one earlier hit at a time.
+fn chain_scores_plain(min_intron: u32, hits: &[Anchor], bufs: &mut ChainBufs) -> (f32, usize) {
+    // (the best score among each `G` hits in a row, to pass over them together)
+    const G: usize = 8;
+    let ChainBufs { f, fmax, back, .. } = bufs;
+    f.clear();
+    back.clear();
+    fmax.clear();
+    let (mut best, mut best_i) = (f32::MIN, 0usize);
+    for j in 0..hits.len() {
+        let a = hits[j];
+        let mut fj = a.ql as f32;
+        let mut bj = u32::MAX;
+        let first = j.saturating_sub(CHAIN_BACK);
+        let mut i = j;
+        while i > first {
+            i -= 1;
+            // (a step adds at most the anchor's own length, so a predecessor whose score
+            // plus that length is no better than what is in hand cannot win; and when
+            // the best of its group of `G` cannot, none of the group can. Once a good
+            // predecessor is found, most of the others go this way.)
+            if i % G == G - 1 && fmax[i / G] + a.ql as f32 <= fj {
+                i -= G - 1;
+                continue;
+            }
+            let p = hits[i];
+            if p.q >= a.q || p.t >= a.t || f[i] + a.ql as f32 <= fj {
+                continue;
+            }
+            // (most predecessors that get here lie across an intron, and nearly all of
+            // those cannot win either once the least an intron costs is counted: they
+            // are passed over before the logarithm in the price is taken)
+            if f[i] + step_most(min_intron, p, a) <= fj {
+                continue;
+            }
+            let v = f[i] + step(min_intron, p, a);
+            if v > fj {
+                fj = v;
+                bj = i as u32;
+            }
+        }
+        f.push(fj);
+        back.push(bj);
+        if j % G == 0 {
+            fmax.push(fj);
+        } else {
+            let g = &mut fmax[j / G];
+            *g = g.max(fj);
+        }
+        if fj > best {
+            best = fj;
+            best_i = j;
+        }
+    }
+    (best, best_i)
+}
+
+/// [`chain_scores`] with the earlier hits looked at eight at a time: `block` (see
+/// [`chain_block_avx2`]) says which of the eight can still win, and those are scored one by
+/// one. `q`, `t` and `f` hold `CHAIN_BLOCK` values ahead of those of the hits, with `u32::MAX`
+/// in `q`; `back` is all `u32::MAX`; `min_intron` is 1 at least. A hit that `block` leaves out
+/// cannot score above what is in hand, so the scores and the predecessors are those of
+/// [`chain_scores_plain`].
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+fn chain_scores_blocks(
+    min_intron: u32,
+    hits: &[Anchor],
+    q: &[u32],
+    t: &[u32],
+    f: &mut [f32],
+    back: &mut [u32],
+    block: impl Fn(
+        &[u32; CHAIN_BLOCK],
+        &[u32; CHAIN_BLOCK],
+        &[f32; CHAIN_BLOCK],
+        (u32, u32, u32),
+        u32,
+        f32,
+    ) -> u32,
+) -> (f32, usize) {
+    const B: usize = CHAIN_BLOCK;
+    let m = hits.len();
+    let (q, t, f, back) = (&q[..m + B], &t[..m + B], &mut f[..m + B], &mut back[..m]);
+    let intron_from = min_intron.max(2);
+    let (mut best, mut best_i) = (f32::MIN, 0usize);
+    for j in 0..m {
+        let a = hits[j];
+        let key = (a.q, a.t, a.ql as u32);
+        let mut fj = a.ql as f32;
+        let mut bj = u32::MAX;
+        let first = j.saturating_sub(CHAIN_BACK);
+        // (the hits `end - B..end`; they are at `end..end + B` in the three rows, and where
+        // the block starts before the first hit the places ahead of the hits fill it)
+        let mut end = j;
+        while end > first {
+            let bq: &[u32; B] = q[end..end + B].try_into().unwrap();
+            let bt: &[u32; B] = t[end..end + B].try_into().unwrap();
+            let bf: &[f32; B] = f[end..end + B].try_into().unwrap();
+            let mut can = block(bq, bt, bf, key, intron_from, fj);
+            while can != 0 {
+                let x = 31 - can.leading_zeros() as usize;
+                can ^= 1 << x;
+                let i = end + x - B;
+                let p = hits[i];
+                // (the score in hand may have risen since the block was looked at)
+                if f[i + B] + step_most(min_intron, p, a) <= fj {
+                    continue;
+                }
+                let v = f[i + B] + step(min_intron, p, a);
+                if v > fj {
+                    fj = v;
+                    bj = i as u32;
+                }
+            }
+            end = end.saturating_sub(B);
+        }
+        f[j + B] = fj;
+        back[j] = bj;
+        if fj > best {
+            best = fj;
+            best_i = j;
+        }
+    }
+    (best, best_i)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn chain_scores_avx2(
+    min_intron: u32,
+    hits: &[Anchor],
+    q: &[u32],
+    t: &[u32],
+    f: &mut [f32],
+    back: &mut [u32],
+) -> (f32, usize) {
+    // SAFETY: this function is built with AVX2 as well.
+    chain_scores_blocks(min_intron, hits, q, t, f, back, |q, t, f, a, from, fj| unsafe {
+        chain_block_avx2(q, t, f, a, from, fj)
+    })
 }
 
 /// The most pieces of a gap's read bases looked for in one approximate search.
@@ -2857,65 +3191,13 @@ impl Mapper {
 
     /// Chain the hits `sc.hits[s..e]` (sorted by genome position): the best chain and its score.
     fn chain_locus(&self, s: usize, e: usize, sc: &mut Scratch) -> Option<(f32, Vec<Anchor>)> {
-        const H: usize = 40;
-        // (the best score among each `G` hits in a row, to pass over them together)
-        const G: usize = 8;
         let hits = &sc.hits[s..e];
-        let m = hits.len();
-        sc.f.clear();
-        sc.back.clear();
-        sc.fmax.clear();
-        let (mut best, mut best_i) = (f32::MIN, 0usize);
-        for j in 0..m {
-            let a = hits[j];
-            let mut fj = a.ql as f32;
-            let mut bj = u32::MAX;
-            let first = j.saturating_sub(H);
-            let mut i = j;
-            while i > first {
-                i -= 1;
-                // (a step adds at most the anchor's own length, so a predecessor whose score
-                // plus that length is no better than what is in hand cannot win; and when
-                // the best of its group of `G` cannot, none of the group can. Once a good
-                // predecessor is found, most of the others go this way.)
-                if i % G == G - 1 && sc.fmax[i / G] + a.ql as f32 <= fj {
-                    i -= G - 1;
-                    continue;
-                }
-                let p = hits[i];
-                if p.q >= a.q || p.t >= a.t || sc.f[i] + a.ql as f32 <= fj {
-                    continue;
-                }
-                // (most predecessors that get here lie across an intron, and nearly all of
-                // those cannot win either once the least an intron costs is counted: they
-                // are passed over before the logarithm in the price is taken)
-                if sc.f[i] + self.step_most(p, a) <= fj {
-                    continue;
-                }
-                let v = sc.f[i] + self.step(p, a);
-                if v > fj {
-                    fj = v;
-                    bj = i as u32;
-                }
-            }
-            sc.f.push(fj);
-            sc.back.push(bj);
-            if j % G == 0 {
-                sc.fmax.push(fj);
-            } else {
-                let g = &mut sc.fmax[j / G];
-                *g = g.max(fj);
-            }
-            if fj > best {
-                best = fj;
-                best_i = j;
-            }
-        }
+        let (best, best_i) = chain_scores(self.opt.min_intron, hits, &mut sc.chaining);
         sc.chain.clear();
         let mut i = best_i as u32;
         while i != u32::MAX {
             sc.chain.push(i);
-            i = sc.back[i as usize];
+            i = sc.chaining.back[i as usize];
         }
         sc.chain.reverse();
         Some((best, sc.chain.iter().map(|&i| hits[i as usize]).collect()))
@@ -4774,42 +5056,6 @@ impl Mapper {
         m.saturating_sub(pay as u32)
     }
 
-    /// A value that [`Self::step`] never exceeds, from integer work alone. An intron costs
-    /// 6 and half the logarithm of its length; that logarithm is at least the exponent of the
-    /// length as a float, and it is counted here as one less than the exponent, so that the
-    /// bound holds whatever the last bits of the library's logarithm are. Every operation
-    /// here is exact and rounding keeps order, so a predecessor with `f + step_most <= best`
-    /// also has `f + step <= best`: leaving it out changes no score and no tie.
-    #[inline]
-    fn step_most(&self, p: Anchor, a: Anchor) -> f32 {
-        let (dq, dt) = ((a.q - p.q) as i64, (a.t - p.t) as i64);
-        let d = dt - dq;
-        let gain = (a.ql as i64).min(dq).min(dt.max(0)) as f32;
-        if d >= (self.opt.min_intron as i64).max(2) {
-            let exponent = ((d as f32).to_bits() >> 23) as i32 - 127;
-            gain - (5.5 + 0.5 * exponent as f32)
-        } else if d >= self.opt.min_intron as i64 {
-            // (an intron of no base or one, when `min_intron` allows it: the logarithm of
-            // its length is not positive, and for no base the price has no lower end)
-            f32::INFINITY
-        } else {
-            gain
-        }
-    }
-
-    #[inline]
-    fn step(&self, p: Anchor, a: Anchor) -> f32 {
-        let (dq, dt) = ((a.q - p.q) as i64, (a.t - p.t) as i64);
-        let d = dt - dq;
-        let cost = if d >= self.opt.min_intron as i64 {
-            // an intron: a flat price, slightly more for long ones
-            6.0 + 0.5 * (d as f32).log2()
-        } else {
-            0.5 * d.abs() as f32 + if dq > 3000 { 0.01 * dq as f32 } else { 0.0 }
-        };
-        (a.ql as i64).min(dq).min(dt.max(0)) as f32 - cost
-    }
-
     /// Level-2 anchors for read bases the chain leaves unexplained, searched only where they can
     /// lie: between chain neighbours `a` and `b`, or, when one of them is missing, within the
     /// longest intron's reach past the chain's first or last anchor, for the read bases from
@@ -5819,6 +6065,83 @@ mod tests {
                     unsafe { ids_among_avx512(&ids, &want, |k| got.push(k)) };
                     assert_eq!(got, plain, "len {len}, {n} values");
                 }
+            }
+        }
+    }
+
+    /// The chaining scores at every level against the pass they come from.
+    #[test]
+    fn chain_scores_match_at_every_level() {
+        let mut st = 0x9E37_79B9_7F4A_7C15u64;
+        for round in 0..400 {
+            let m = 1 + (rng(&mut st) % if round % 8 == 0 { 600 } else { 90 }) as usize;
+            let min_intron = [40u32, 0, 1, 2, 7, 100_000][round % 6];
+            // hits in genome order: stretches that follow a diagonal, introns between them,
+            // hits out of read order, the same place twice, and now and then a huge step
+            let (mut t, mut q) = (rng(&mut st) as u32 % 1000, rng(&mut st) as u32 % 50);
+            let mut hits: Vec<Anchor> = Vec::new();
+            for _ in 0..m {
+                match rng(&mut st) % 16 {
+                    0..=7 => {
+                        let d = (rng(&mut st) % 30) as u32;
+                        (t, q) = (t.saturating_add(d + (rng(&mut st) % 3) as u32), q + d);
+                    }
+                    8..=10 => t = t.saturating_add((rng(&mut st) % 5000) as u32),
+                    11 => t = t.saturating_add(1 << (rng(&mut st) % 32)),
+                    12..=13 => q = (rng(&mut st) % 4000) as u32,
+                    14 => q += 3000 + (rng(&mut st) % 4000) as u32,
+                    _ => {}
+                }
+                hits.push(Anchor {
+                    t,
+                    q,
+                    ql: 8 + (rng(&mut st) % 30) as u16,
+                    tl: 12,
+                    q_in: 0,
+                    q_out: 0,
+                    w: 1.0,
+                });
+            }
+            // (the pass as it was first written: with its two ways of passing over hits,
+            // and without the bound)
+            let (mut f0, mut back0, mut fmax): (Vec<f32>, Vec<u32>, Vec<f32>) = Default::default();
+            for j in 0..m {
+                let a = hits[j];
+                let (mut fj, mut bj) = (a.ql as f32, u32::MAX);
+                let first = j.saturating_sub(40);
+                let mut i = j;
+                while i > first {
+                    i -= 1;
+                    if i % 8 == 7 && fmax[i / 8] + a.ql as f32 <= fj {
+                        i -= 7;
+                        continue;
+                    }
+                    let p = hits[i];
+                    if p.q >= a.q || p.t >= a.t || f0[i] + a.ql as f32 <= fj {
+                        continue;
+                    }
+                    let v = f0[i] + step(min_intron, p, a);
+                    assert!(v <= f0[i] + step_most(min_intron, p, a), "bound, round {round}");
+                    if v > fj {
+                        (fj, bj) = (v, i as u32);
+                    }
+                }
+                f0.push(fj);
+                back0.push(bj);
+                if j % 8 == 0 {
+                    fmax.push(fj);
+                } else {
+                    fmax[j / 8] = fmax[j / 8].max(fj);
+                }
+            }
+            let top = (0..m).fold(0, |b, j| if f0[j] > f0[b] { j } else { b });
+            for level in lcp_core::simd::supported() {
+                let mut bufs = ChainBufs::default();
+                let (best, at) = crate::at_level(level, || chain_scores(min_intron, &hits, &mut bufs));
+                let what = format!("{level:?}, round {round}, {m} hits, min_intron {min_intron}");
+                assert_eq!(bufs.f[bufs.f.len() - m..], f0[..], "scores, {what}");
+                assert_eq!(bufs.back, back0, "predecessors, {what}");
+                assert_eq!((best, at), (f0[top], top), "best, {what}");
             }
         }
     }
