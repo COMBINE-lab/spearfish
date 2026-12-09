@@ -1,0 +1,67 @@
+# Run each release binary on its own kind of machine before the release workflow uploads
+# anything (dist-workspace.toml names this workflow as a job of release.yml).
+name: Verify release binaries
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+
+jobs:
+  verify:
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: artifacts-build-local-${{ matrix.target }}
+          path: dist
+      - name: Unpack
+        run: |
+          tar xJf dist/spearfish-cli-${{ matrix.target }}.tar.xz
+          ls -l spearfish-cli-${{ matrix.target }}
+          echo "$PWD/spearfish-cli-${{ matrix.target }}" >> "$GITHUB_PATH"
+      - name: A Linux binary is static
+        if: runner.os == 'Linux'
+        run: |
+          file "$(command -v spearfish)"
+          if ldd "$(command -v spearfish)" 2>&1 | grep -q "=>"; then
+            echo "::error::the binary is linked against shared libraries"; exit 1
+          fi
+      - name: The x86-64 binary is built for x86-64-v3
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          # (built for the plain baseline it has a few thousand AVX instructions, in the
+          # kernels chosen at run time; built for x86-64-v3, several times as many)
+          n=$(objdump -d --no-show-raw-insn "$(command -v spearfish)" | grep -c ymm)
+          echo "instructions on AVX registers: $n"
+          if [ "$n" -lt 20000 ]; then
+            echo "::error::the x86-64 binary was not built for x86-64-v3"; exit 1
+          fi
+      - name: Version and self-test
+        run: |
+          spearfish --version
+          spearfish doctor
+      - name: The three modes on the toy example (its transcripts as reads)
+        run: |
+          spearfish index fixtures/toy/transcripts.fa -o toy.sfi -q
+          spearfish map toy.sfi fixtures/toy/transcripts.fa -o toy.tsv -q
+          spearfish index --genome fixtures/toy/genome.fa -o toy.sfg -q
+          spearfish map-spliced toy.sfg fixtures/toy/transcripts.fa --paf spliced.paf -q
+          spearfish map-dna toy.sfg fixtures/toy/transcripts.fa --bam dna.bam -q
+          test -s toy.tsv && test -s spliced.paf && test -s dna.bam

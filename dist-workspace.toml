@@ -1,0 +1,36 @@
+[workspace]
+members = ["cargo:."]
+
+# Pre-built binaries of the `spearfish` command for the release page, made by dist
+# (https://github.com/axodotdev/cargo-dist) in .github/workflows/release.yml when a `vX.Y.Z` tag
+# is pushed. `dist generate` writes that workflow again after a change here.
+[dist]
+cargo-dist-version = "0.31.0"
+ci = "github"
+# Archives and checksums only.
+installers = []
+# Linux binaries are linked against musl, so they are static and need no libc on the host.
+# The x86-64 one is built for x86-64-v3 (see .github/build-setup.yml): it needs a
+# CPU with AVX2, and takes the AVX-512 kernels when it runs on one that has them. NEON is part
+# of every aarch64 CPU.
+targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"]
+# Build the command's package alone: the Python package of the workspace is a dynamic library,
+# which a static target cannot make.
+precise-builds = true
+# bump_and_publish.sh makes the GitHub release, with the changelog section as its notes; the
+# workflow adds the archives to it.
+create-release = false
+# Steps before every build: the version the binary reports, and the x86-64 baseline.
+github-build-setup = "../build-setup.yml"
+# Every built binary is run on its own kind of machine before anything is uploaded.
+global-artifacts-jobs = ["./verify-binaries"]
+# A pull request only plans the release; set "upload" to build the archives on one.
+pr-run-mode = "plan"
+# release.yml is edited by hand in one place: it runs for `vX.Y.Z` tags only, not for the
+# Python package's `py-spearfish-vX.Y.Z`.
+allow-dirty = ["ci"]
+
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
+aarch64-unknown-linux-musl = "ubuntu-24.04-arm"
+x86_64-unknown-linux-musl = "ubuntu-24.04"
