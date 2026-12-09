@@ -24,6 +24,10 @@ index.workspace = true
 # Affine-gap alignment for the base-level output.
 ksw2rs = "0.3.1"
 
+# Its binaries are development drivers: not part of a release (dist-workspace.toml).
+[package.metadata.dist]
+dist = false
+
 [features]
 # The development drivers `gmap` and `genome_probe` (the supported command is `spearfish`).
 dev-bins = []

@@ -57,6 +57,10 @@ clap_mangen = "0.3"
 lto = "thin"
 codegen-units = 1
 
+# The release binaries that dist builds (dist-workspace.toml): as a release build.
+[profile.dist]
+inherits = "release"
+
 # Release code with line tables, for profilers (see CONTRIBUTING.md).
 [profile.profiling]
 inherits = "release"

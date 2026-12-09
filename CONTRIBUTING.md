@@ -124,6 +124,13 @@ in sync with `origin`:
    `--python` also tags `py-spearfish-vX.Y.Z`, which publishes the Python package to PyPI
    (`.github/workflows/publish-python.yml`).
 
+   The pushed tag also starts `.github/workflows/release.yml`, which builds the `spearfish`
+   command for Linux (x86-64 and aarch64, static, linked against musl) and macOS (aarch64),
+   runs each binary on its own kind of machine, and adds the archives and their checksums to
+   the GitHub release. The x86-64 binary is built for x86-64-v3, so it needs a CPU with AVX2.
+   [dist](https://github.com/axodotdev/cargo-dist) writes that workflow from
+   `dist-workspace.toml` (`dist generate`; one line of it is edited by hand, see there).
+
 4. The script prints the release tarball's URL and `sha256` for the bioconda recipe. bioconda's
    bot proposes the version bump for later releases.
 
