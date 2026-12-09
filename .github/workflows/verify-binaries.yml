@@ -43,6 +43,16 @@ jobs:
           if ldd "$(command -v spearfish)" 2>&1 | grep -q "=>"; then
             echo "::error::the binary is linked against shared libraries"; exit 1
           fi
+      - name: The x86-64 binary is built for x86-64-v3
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          # (built for the plain baseline it has a few thousand AVX instructions, in the
+          # kernels chosen at run time; built for x86-64-v3, several times as many)
+          n=$(objdump -d --no-show-raw-insn "$(command -v spearfish)" | grep -c ymm)
+          echo "instructions on AVX registers: $n"
+          if [ "$n" -lt 20000 ]; then
+            echo "::error::the x86-64 binary was not built for x86-64-v3"; exit 1
+          fi
       - name: Version and self-test
         run: |
           spearfish --version
