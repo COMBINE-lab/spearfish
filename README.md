@@ -7,8 +7,8 @@
 
 # spearfish
 
-Fast long-read RNA-seq mapping with locally consistent parsing (LCP): to a transcriptome, or
-spliced to a genome.
+Fast long-read mapping with locally consistent parsing (LCP): RNA-seq reads to a transcriptome
+or spliced to a genome, and genomic DNA reads to a genome.
 
 For each read (ONT cDNA, ONT direct RNA, PacBio Kinnex/Iso-Seq), spearfish performs *delta
 mapping*: it reports every compatible transcript, the read's position on it, and its score
@@ -20,8 +20,9 @@ alignment is restricted to the read segments where tied isoforms differ.
 Documentation: https://combine-lab.github.io/spearfish/ (source in `website/`; preview locally
 with `cd website && npm install && npm run dev`).
 
-**Status:** 0.4.0. Reads can now be mapped, spliced, to a genome (`index --genome` and
-`map-spliced`); mapping to a transcriptome is as in 0.3: see [CHANGELOG.md](CHANGELOG.md).
+**Status:** 0.5.0. Long genomic DNA reads (PacBio HiFi, ONT R10.4.1 or later) can now be mapped
+to a genome with `map-dna`; this first version of it is in development. The transcriptome and
+spliced modes give the same output as in 0.4: see [CHANGELOG.md](CHANGELOG.md).
 Interfaces may change before 1.0.
 
 ## Install
@@ -61,6 +62,7 @@ spearfish map transcripts.sfi reads.fq.gz --preset ont -o reads.tsv   # and/or -
 | `index` | Build the index from a transcript FASTA (gene IDs from headers, `--t2g`, or `--infer-genes`), or from a genome FASTA with `--genome`. |
 | `map` | Map reads to transcripts: TSV (`-o`), PAF (`--paf`) and/or RAD (`--rad`) output, plus a run record. |
 | `map-spliced` | Map reads, spliced, to a genome index: PAF (`--paf`), SAM (`--sam`) and/or BAM (`--bam`) output, plus a run record. |
+| `map-dna` | Map genomic DNA reads to a genome index, base by base: PAF (`--paf`), SAM (`--sam`) and/or BAM (`--bam`) output, plus a run record. |
 | `inspect` | Show what an index holds, what built it, and whether this build can use it. |
 | `doctor` | Report the build and machine and run a self-test; `--index` also checks an index. |
 | `completions`, `man` | Shell completions and man pages. |
@@ -95,6 +97,23 @@ discovery read; `--base-level edits|affine` adds a base-level alignment of each 
 > **Coming from minimap2?** minimap2's CIGARs hold every mismatch run and indel; spearfish's
 > default CIGAR holds only exon blocks and introns. Add `--base-level affine` for a CIGAR like
 > minimap2's (or `--base-level edits` for the fewest edits, at less cost).
+
+## Mapping genomic DNA reads
+
+Long reads of genomic DNA are mapped to the same genome index, base by base, for variant
+callers and other tools that read alignments.
+
+```sh
+spearfish index --genome genome.fa.gz -o genome.sfg
+spearfish map-dna genome.sfg reads.fq.gz --preset hifi --bam reads.bam   # or --sam, --paf (default: PAF on stdout)
+```
+
+`--preset` is `hifi`, `ont` (R10.4.1 or later) or `ont-noisy`. Records carry a base-level
+CIGAR, a mapping quality, `NM`, `AS`, `de` and, for a read split over several records, `SA`;
+`--md` and `--cs` are optional. Reads can be FASTA/FASTQ or BAM, and `-y` copies their tags
+(base modifications, for example) to the records. The output is not sorted: pipe it to
+`samtools sort` for tools that need a sorted BAM. See the
+[guide](https://combine-lab.github.io/spearfish/guide/dna-mapping/).
 
 ## Quantification
 
