@@ -195,6 +195,13 @@ spearfish map-dna genome.sfg reads.fq.gz -R '@RG\tID:run1\tSM:sample1' --bam rea
 Fields are separated by tabs, written `\t`. The line must have an `ID`. Read groups of a BAM
 input are kept in the header; one with the same ID as `--rg` gives way to it.
 
+## Program lines
+
+The header's `@PG` line for `spearfish` holds the version and the command line. The `@PG`
+lines of a BAM input are kept before it, and the `spearfish` line names the last of them as the
+program before it (`PP`), so the chain of programs that made a file stays whole. When the input
+was itself written by `spearfish`, the new line gets the ID `spearfish.1` (and so on).
+
 ## Options
 
 | Option | Default | Meaning |
@@ -213,5 +220,7 @@ input are kept in the header; one with the same ID as `--rg` gives way to it.
 | `--max-gap` | `20000` | The longest insertion or deletion one record holds; parts of a read further apart get records of their own. |
 | `--divergence` | `auto` | How far the sample is from the reference beyond read errors, as a share of bases (`0.03` for 3%); `auto` measures it on the first reads. See [Samples that differ from the reference](#samples-that-differ-from-the-reference). |
 | `--meta FILE` | `<first output>.meta.json` | Run record. |
+| `--batch-size N` | `32` | Reads per work batch. |
+| `-q`, `-v` | | Less or more on standard error. |
 
 The same mapper is in the library (`spearfish::dna`) and in Python (`spearfish.DnaMapper`).

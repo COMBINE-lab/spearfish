@@ -1,10 +1,11 @@
 ---
 title: Introduction
-description: What spearfish computes in each of its two modes, and where to read on.
+description: What spearfish computes in each of its modes, and where to read on.
 ---
 
 spearfish maps long RNA-seq reads: Oxford Nanopore cDNA and direct RNA, and PacBio HiFi. It
-has two modes, one for each kind of reference.
+has two modes for them, one for each kind of reference. A third mode, new in 0.5, maps long
+reads of genomic DNA to a genome: see [Genomic DNA mapping](#genomic-dna-mapping) below.
 
 | | Transcriptome mapping | Genome mapping |
 | --- | --- | --- |
@@ -65,3 +66,14 @@ and junctions that are not in it are still found.
   both: map there when you need either.
 - Genome mode places a read at one locus. Chimeric reads, fusion transcripts and circular RNA
   are not reported as such.
+
+## Genomic DNA mapping
+
+`spearfish map-dna` maps long reads of genomic DNA (PacBio HiFi, ONT R10.4.1 or later) to the
+genome index that `spearfish index --genome` builds. The tools that come after a DNA mapper
+(variant callers, structural variant callers, methylation tools, genome browsers) read every
+base of an alignment, so this mode aligns base by base and writes a full CIGAR, a mapping
+quality and the usual tags, as PAF, SAM or BAM. A read that spans a structural variant, or
+joins two places in the genome, gets a supplementary record for each further part. The mode
+is in development: its options and output may still change.
+[Mapping DNA reads](/spearfish/guide/dna-mapping/) has the presets, the output and the options.

@@ -116,6 +116,32 @@ if let Some(best) = read.alignments.first() {
   BAM as the command does; `genome::output` has the record writers for callers that map
   reads themselves.
 
+## Mapping genomic DNA reads
+
+The `dna` module is what `spearfish map-dna` runs. It reads the same genome index.
+
+```rust
+use spearfish::dna::{DnaMapper, DnaOptions, DnaPreset, DnaScratch};
+use spearfish::genome::GenomeIndex;
+
+let index = GenomeIndex::open("genome.sfg".as_ref())?;
+let opts = DnaOptions::preset(DnaPreset::Hifi);         // or Ont, OntNoisy
+let mapper = DnaMapper::new(index, &opts)?;
+
+let read = b"ACGT...";
+let mut scratch = DnaScratch::default();                // one per thread, reused across reads
+let hits = mapper.map_with(read, &mut scratch);         // the primary first, then supplementary
+
+let mut paf = Vec::new();
+mapper.paf_lines("read1", read.len() as u32, &hits, &mut paf);
+```
+
+- `DnaMapper` is `Send + Sync`: share one across threads, each with its own `DnaScratch`.
+- `map_with_qualities` also takes the read's base qualities, which the mapping quality uses.
+- `sam_lines`, `md` and `cs` write SAM records and the `MD` and `cs` tags of a hit.
+- `dna::map_file` maps a FASTA, FASTQ or BAM file on several threads and writes PAF, SAM
+  and/or BAM as the command does.
+
 ## Python
 
 The `spearfish` package on PyPI (`pip install spearfish`) wraps the same library.
@@ -138,10 +164,17 @@ if read.is_mapped:
     a.sequence, a.start, a.end, a.strand, a.mapq        # locus, 0-based and half-open
     a.exons, a.introns, a.transcript_strand, a.cigar
 counts = smapper.map_file("reads.fq.gz", bam="reads.bam")   # read, mapped and written in Rust
+
+# Genomic DNA
+dmapper = spearfish.DnaMapper(genome, "hifi", threads=16)   # "hifi", "ont" or "ont-noisy"
+read = dmapper.map(seq, name="read1", qualities=qual)      # qualities (Phred+33) optional
+for a in read.alignments:                                   # the primary first
+    a.sequence, a.start, a.end, a.strand, a.mapq, a.is_supplementary, a.cigar
+counts = dmapper.map_file("reads.bam", bam="aligned.bam", copy_tags=True)
 ```
 
 Settings are keywords, under the names of the command-line options with underscores;
-`spearfish.SETTINGS` and `spearfish.SPLICE_SETTINGS` list them. The package's
+`spearfish.SETTINGS`, `spearfish.SPLICE_SETTINGS` and `spearfish.DNA_SETTINGS` list them. The package's
 [README](https://github.com/COMBINE-lab/spearfish/tree/main/crates/py-spearfish) has the
 full interface.
 

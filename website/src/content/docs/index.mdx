@@ -1,6 +1,6 @@
 ---
 title: spearfish
-description: Fast mapping of long RNA-seq reads, unspliced to a transcriptome or spliced to a genome.
+description: Fast mapping of long reads. RNA-seq reads unspliced to a transcriptome or spliced to a genome, and genomic DNA reads to a genome.
 template: splash
 hero:
   tagline: Fast mapping of long RNA-seq reads. To a transcriptome, every compatible isoform with its score. To a genome, spliced, with or without an annotation.
@@ -29,10 +29,11 @@ spearfish is research software under active development. Command-line options an
 format may still change between versions.
 :::
 
-## Two ways to map
+## Three ways to map
 
-spearfish maps long RNA-seq reads (ONT cDNA, ONT direct RNA, PacBio HiFi) in one of two modes.
-Each has its own index and its own command, and its own section in the sidebar.
+spearfish maps long RNA-seq reads (ONT cDNA, ONT direct RNA, PacBio HiFi) in one of two modes,
+and long reads of genomic DNA (PacBio HiFi, ONT R10.4.1 or later) in a third. Each has its own
+command and its own section in the sidebar; the two genome modes share one index.
 
 <CardGrid>
   <LinkCard
@@ -44,6 +45,11 @@ Each has its own index and its own command, and its own section in the sidebar.
     title="To a genome (spliced)"
     description="spearfish index --genome + spearfish map-spliced. Alignments with introns, as PAF, SAM or BAM; an annotation is optional. For transcript discovery and tools that work in genome coordinates."
     href="/spearfish/guide/genome-quick-start/"
+  />
+  <LinkCard
+    title="Genomic DNA to a genome"
+    description="spearfish index --genome + spearfish map-dna. Base-level alignments with mapping qualities, as PAF, SAM or BAM, for variant callers and other tools that read alignments. New in 0.5 and in development."
+    href="/spearfish/guide/dna-mapping/"
   />
 </CardGrid>
 

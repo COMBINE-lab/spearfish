@@ -41,6 +41,7 @@ The index needs no annotation and stores none. Known transcripts are given when 
 | `-o`, `--output FILE` | required | The index file. Its manifest is also written as `FILE.json`. |
 | `-t`, `--threads N` | 0 (every CPU) | Worker threads. |
 | `--max-occ N` | 1000 | Leave out seeds that occur more often than this in the genome. |
+| `--dna-max-occ N` | 5000 | Keep seeds with up to this many occurrences for `map-dna`, which places reads from repeats by them (`map-spliced` uses those up to `--max-occ`). A lower value makes a smaller index. |
 | `-q`, `-v` | | Less or more on standard error. |
 
 The other options of `spearfish index` (`--t2g`, `--infer-genes`, `--scheme` and so on)

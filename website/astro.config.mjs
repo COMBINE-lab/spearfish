@@ -17,7 +17,7 @@ export default defineConfig({
     starlight({
       title: 'spearfish',
       description:
-        'spearfish: fast mapping of long RNA-seq reads, unspliced to a transcriptome (delta mapping) or spliced to a genome.',
+        'spearfish: fast mapping of long reads. RNA-seq reads unspliced to a transcriptome (delta mapping) or spliced to a genome, and genomic DNA reads to a genome.',
       logo: {
         light: './src/assets/spearfish-logo.svg',
         dark: './src/assets/spearfish-logo-dark.svg',

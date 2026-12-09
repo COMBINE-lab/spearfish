@@ -4,7 +4,8 @@ description: Index a transcriptome, map reads and quantify, on the toy example a
 ---
 
 This page maps reads to a transcriptome. To map them, spliced, to a genome, see the
-[genome quick start](/spearfish/guide/genome-quick-start/);
+[genome quick start](/spearfish/guide/genome-quick-start/); to map genomic DNA reads, see
+[Mapping DNA reads](/spearfish/guide/dna-mapping/);
 [Choosing a mode](/spearfish/getting-started/modes/) says which fits your task.
 
 ## On the toy example
