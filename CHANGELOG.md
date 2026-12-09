@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.0 (unreleased)
+## 0.5.0 (2026-12-08)
 
 - **Mapping long genomic DNA reads.** The new command `spearfish map-dna` maps PacBio HiFi and
   Oxford Nanopore (R10.4.1 or later) reads of genomic DNA to a genome index, base by base, for
