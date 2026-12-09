@@ -10,7 +10,7 @@ ci = "github"
 # Archives and checksums only.
 installers = []
 # Linux binaries are linked against musl, so they are static and need no libc on the host.
-# The x86-64 one is built for x86-64-v3 (see .github/workflows/build-setup.yml): it needs a
+# The x86-64 one is built for x86-64-v3 (see .github/build-setup.yml): it needs a
 # CPU with AVX2, and takes the AVX-512 kernels when it runs on one that has them. NEON is part
 # of every aarch64 CPU.
 targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"]
@@ -18,7 +18,7 @@ targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-musl", "x86_64-unknown
 # workflow adds the archives to it.
 create-release = false
 # Steps before every build: the version the binary reports, and the x86-64 baseline.
-github-build-setup = "build-setup.yml"
+github-build-setup = "../build-setup.yml"
 # Every built binary is run on its own kind of machine before anything is uploaded.
 global-artifacts-jobs = ["./verify-binaries"]
 # A pull request only plans the release; set "upload" to build the archives on one.
