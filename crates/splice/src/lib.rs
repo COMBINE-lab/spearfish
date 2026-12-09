@@ -1,5 +1,9 @@
 //! Spliced genome mapping (in development; see the `genome-mapping` branch plan).
 
+// (flate2 is the DEFLATE engine of BAM output only when no feature names another, see `bam`;
+// named here so that a build with another engine does not report it as unused)
+use flate2 as _;
+
 /// A kernel compiled twice: as written, and again with AVX2 and with AVX-512 allowed, chosen by
 /// [`simd_level`] when the program runs. `$body` is an `#[inline(always)]` function; its loops are plain and the compiler
 /// vectorizes them for whichever instruction set the copy is built for.

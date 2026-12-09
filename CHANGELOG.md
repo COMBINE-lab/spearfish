@@ -27,6 +27,8 @@
     record change: its place, score and mapping quality stay as they were.
   - Input: FASTA/FASTQ (plain or compressed) or BAM, aligned or not. `-y`/`--copy-tags` copies
     the reads' tags (base modifications, for example) to the records.
+    With a BAM input, its `@RG` and `@PG` header lines are kept, and the `@PG` line of
+    `spearfish` names the last of them as the program before it (`PP`).
   - `--divergence auto|<share>`: the mapping qualities allow for a sample that differs from the
     reference throughout (another strain or species). By default the first reads of a run
     measure it; the value is logged and kept in the run record.

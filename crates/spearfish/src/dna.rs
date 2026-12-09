@@ -288,6 +288,45 @@ impl DnaRecordOptions {
     }
 }
 
+/// Put the `@PG` lines of the input (`earlier`, each with its line break) before this
+/// program's line in the SAM header `text`, and make this program the next in their chain:
+/// its `PP` names the last program no other line names as its predecessor, and its `ID` gets
+/// a number when the input has a line of that ID already.
+fn chain_programs(text: &mut Vec<u8>, earlier: &[Vec<u8>]) {
+    const OURS: &[u8] = b"@PG\tID:spearfish\tPN:spearfish";
+    let Some(at) = text.windows(OURS.len()).position(|w| w == OURS) else {
+        return;
+    };
+    if earlier.is_empty() {
+        return;
+    }
+    let field = |l: &'_ [u8], key: &[u8]| -> Option<Vec<u8>> {
+        l.strip_suffix(b"\n")
+            .unwrap_or(l)
+            .split(|&c| c == b'\t')
+            .find_map(|f| f.strip_prefix(key).map(|v| v.to_vec()))
+    };
+    let ids: Vec<Vec<u8>> = earlier.iter().filter_map(|l| field(l, b"ID:")).collect();
+    let named: Vec<Vec<u8>> = earlier.iter().filter_map(|l| field(l, b"PP:")).collect();
+    let last = ids.iter().rev().find(|id| !named.contains(id));
+    let mut id = b"spearfish".to_vec();
+    let mut n = 0;
+    while ids.contains(&id) {
+        n += 1;
+        id = format!("spearfish.{n}").into_bytes();
+    }
+    let tail = text.split_off(at);
+    earlier.iter().for_each(|l| text.extend_from_slice(l));
+    text.extend_from_slice(b"@PG\tID:");
+    text.extend_from_slice(&id);
+    text.extend_from_slice(b"\tPN:spearfish");
+    if let Some(p) = last {
+        text.extend_from_slice(b"\tPP:");
+        text.extend_from_slice(p);
+    }
+    text.extend_from_slice(&tail[OURS.len()..]);
+}
+
 /// Read counts of a file mapped by [`map_file`], and how noisy its reads look.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 #[non_exhaustive]
@@ -1193,6 +1232,10 @@ pub fn map_file_with(
         rg_lines.iter().for_each(|l| text.extend_from_slice(l));
         text.extend_from_slice(&tail);
     }
+    // The programs that made a BAM input stay in the header, and this one follows the last.
+    if let Some(b) = &bam_in {
+        chain_programs(&mut text, &crate::bam_input::program_lines(&b.text));
+    }
     if let Some(o) = &sam {
         o.lock().unwrap().write_all(&text)?;
     }
@@ -1502,6 +1545,34 @@ fn map_bam(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn this_program_follows_the_programs_of_the_input() {
+        let ours = "@PG\tID:spearfish\tPN:spearfish\tVN:1\tCL:x\n";
+        let head = format!("@HD\tVN:1.6\n@RG\tID:g\n{ours}");
+        // no program in the input: the header stays as it is
+        let mut text = head.clone().into_bytes();
+        chain_programs(&mut text, &[]);
+        assert_eq!(text, head.as_bytes());
+        // a chain of two: ours names the second, and both come before it
+        let earlier = [b"@PG\tID:a\tPN:a\n".to_vec(), b"@PG\tID:b\tPN:b\tPP:a\n".to_vec()];
+        let mut text = head.clone().into_bytes();
+        chain_programs(&mut text, &earlier);
+        assert_eq!(
+            String::from_utf8(text).unwrap(),
+            "@HD\tVN:1.6\n@RG\tID:g\n@PG\tID:a\tPN:a\n@PG\tID:b\tPN:b\tPP:a\n\
+             @PG\tID:spearfish\tPN:spearfish\tPP:b\tVN:1\tCL:x\n"
+        );
+        // reads mapped by this program before: another ID
+        let earlier = [b"@PG\tID:spearfish\tPN:spearfish\n".to_vec()];
+        let mut text = ours.as_bytes().to_vec();
+        chain_programs(&mut text, &earlier);
+        assert!(
+            String::from_utf8(text)
+                .unwrap()
+                .ends_with("@PG\tID:spearfish.1\tPN:spearfish\tPP:spearfish\tVN:1\tCL:x\n")
+        );
+    }
 
     /// A primary record over `m` matched columns with `x` mismatches and the given gaps
     /// (insertions positive, deletions negative).

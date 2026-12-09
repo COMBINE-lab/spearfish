@@ -389,6 +389,18 @@ pub(crate) fn read_group_lines(text: &[u8]) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// The `@PG` lines of SAM header text, each with its line break.
+pub(crate) fn program_lines(text: &[u8]) -> Vec<Vec<u8>> {
+    text.split(|&c| c == b'\n')
+        .filter(|l| l.starts_with(b"@PG\t"))
+        .map(|l| {
+            let mut l = l.strip_suffix(b"\r").unwrap_or(l).to_vec();
+            l.push(b'\n');
+            l
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
