@@ -322,7 +322,7 @@ fn ext_bases<'a>(a: &'a [u8], g: &'a [u8]) -> impl Fn(usize, usize, usize) -> us
 
 /// Align all of `a` to all of `g` with affine gaps inside a band of `w`: appends the
 /// operations. False, with nothing appended, when no end-to-end alignment came back.
-fn affine(ksw: &mut ksw2rs::Aligner, a: &[u8], g: &[u8], w: i32, ops: &mut Vec<u32>) -> bool {
+pub(crate) fn affine(ksw: &mut ksw2rs::Aligner, a: &[u8], g: &[u8], w: i32, ops: &mut Vec<u32>) -> bool {
     if a.is_empty() || g.is_empty() {
         push(ops, a.len() as u32, I);
         push(ops, g.len() as u32, D);
@@ -358,9 +358,63 @@ fn affine(ksw: &mut ksw2rs::Aligner, a: &[u8], g: &[u8], w: i32, ops: &mut Vec<u
     true
 }
 
+/// [`affine`] with the costs given: a match scores 2, a mismatch `-mismatch`, a gap of `l` bases
+/// costs `q + e * l`.
+pub(crate) fn affine_scored(
+    ksw: &mut ksw2rs::Aligner,
+    a: &[u8],
+    g: &[u8],
+    w: i32,
+    (mismatch, q, e): (i8, i8, i8),
+    ops: &mut Vec<u32>,
+) -> bool {
+    let mut mat = MAT;
+    for (k, v) in mat.iter_mut().enumerate() {
+        if k / 5 != k % 5 && k / 5 < 4 && k % 5 < 4 {
+            *v = -mismatch;
+        }
+    }
+    if a.is_empty() || g.is_empty() {
+        push(ops, a.len() as u32, I);
+        push(ops, g.len() as u32, D);
+        return true;
+    }
+    let ez = ksw.align(&ksw2rs::Extz2Input {
+        query: a,
+        target: g,
+        m: 5,
+        mat: &mat,
+        q,
+        e,
+        w,
+        zdrop: -1,
+        end_bonus: 0,
+        // (the alignment is traced back from the two ends whatever the best score along the
+        // way was: the kernel need not follow that score exactly, which costs it a pass over
+        // every anti-diagonal)
+        flag: ksw2rs::KSW_EZ_APPROX_MAX,
+    });
+    let (mut i, mut j) = (0usize, 0usize);
+    for &o in &ez.cigar {
+        if o & 15 != D {
+            i += (o >> 4) as usize;
+        }
+        if o & 15 != I {
+            j += (o >> 4) as usize;
+        }
+    }
+    if (i, j) != (a.len(), g.len()) || ez.cigar.iter().any(|&o| o & 15 > D) {
+        return false;
+    }
+    for &o in &ez.cigar {
+        push(ops, o >> 4, o & 15);
+    }
+    true
+}
+
 /// Working memory of [`window`].
 #[derive(Default)]
-struct Small {
+pub(crate) struct Small {
     /// Per cell, where its best score came from (see `window`).
     back: Vec<u8>,
     /// Two rows of scores: the best, and the best ending in each kind of gap.
@@ -381,7 +435,20 @@ const SMALL_CELLS: usize = 1 << 16;
 /// appends the operations. A plain table, a cell at a time: slower than the vector kernel,
 /// and used for the few segments that want the second gap cost (`two`), which that kernel
 /// lacks. False (nothing appended) when the window is too large for it.
-fn window(sm: &mut Small, a: &[u8], g: &[u8], w: usize, two: bool, ops: &mut Vec<u32>) -> bool {
+pub(crate) fn window(sm: &mut Small, a: &[u8], g: &[u8], w: usize, two: bool, ops: &mut Vec<u32>) -> bool {
+    window_within(sm, a, g, w, two, SMALL_CELLS, ops)
+}
+
+/// [`window`] for a table of `cells` cells at most.
+pub(crate) fn window_within(
+    sm: &mut Small,
+    a: &[u8],
+    g: &[u8],
+    w: usize,
+    two: bool,
+    cells: usize,
+    ops: &mut Vec<u32>,
+) -> bool {
     let (m, n) = (a.len(), g.len());
     if m == 0 || n == 0 {
         push(ops, m as u32, I);
@@ -391,7 +458,7 @@ fn window(sm: &mut Small, a: &[u8], g: &[u8], w: usize, two: bool, ops: &mut Vec
     // diagonal k = j - i, from `klo` on; column c of row i is j = i + klo + c
     let klo = (n as i64 - m as i64).min(0) - w as i64;
     let width = m.abs_diff(n) + 2 * w + 1;
-    if (m + 1) * width > SMALL_CELLS {
+    if (m + 1) * width > cells {
         return false;
     }
     const NEG: i32 = i32::MIN / 4;

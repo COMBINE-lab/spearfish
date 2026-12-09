@@ -49,6 +49,17 @@ pub struct Args {
         help_heading = "Genome"
     )]
     max_occ: u32,
+    /// Genome: store seeds with up to this many occurrences for `map-dna`, which places reads
+    /// from repeats by them (`map-spliced` uses those up to --max-occ).
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 5000,
+        requires = "genome",
+        hide_short_help = true,
+        help_heading = "Genome"
+    )]
+    dna_max_occ: u32,
     /// Genome: seed the homopolymer-compressed sequence (a smaller index that finds fewer
     /// exons; not the default).
     #[arg(long, requires = "genome", hide = true, help_heading = "Genome")]
@@ -149,6 +160,7 @@ pub fn run(args: Args) -> Result<()> {
     if args.genome {
         let opts = spearfish::genome::GenomeIndexOptions::builder()
             .max_occ(args.max_occ)
+            .dna_max_occ(args.dna_max_occ)
             .hpc(args.genome_hpc)
             .build();
         return crate::genome_cmd::index(&args.transcripts, &args.output, args.threads, &opts);

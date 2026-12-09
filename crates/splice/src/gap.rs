@@ -650,10 +650,12 @@ fn row_gap32(hr: &mut [u32], sh: u32, bigp: u32) {
 
 /// [`window_row32_body`] by vectors of sixteen cells, in one pass: each sixteen is taken from
 /// the rows above, sent along the row and searched for the row's best cells while it is in
-/// registers. The gap along the row is the running minimum of [`row_gap_avx512`]: with
-/// a[y] = cell y + open + (len - 1 - y) * ext, the cheapest gap into x is the least a[y] before
-/// x, less (len - x) * ext. A row has at most 256 cells and "no path" is at least 1024, so
-/// those sums stay inside the cost's bits. The results are those of the plain code exactly.
+/// registers. The gap along the row is the running minimum of [`row_gap_avx512`], counted
+/// from the sixteen cells at hand: with a[y] = cell y + open + (15 - y) * ext for the cells
+/// of the sixteen, the cheapest gap into cell x of them is the least of a[y] before x and of
+/// the cheapest gap into the first cell of the next sixteen that comes from before these,
+/// less (16 - x) * ext. A row has at most 256 cells and "no path" is at least 1024, so those
+/// sums stay inside the cost's bits. The results are those of the plain code exactly.
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
@@ -691,7 +693,15 @@ unsafe fn window_row32_avx512(
     // lengths were just checked, or masked to the cells that remain.
     unsafe {
         let iota = _mm512_set_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+        // For the gap along the row, counted from the sixteen at hand, so that nothing of it
+        // moves on with the row but the one minimum: what a gap opened in a cell costs when
+        // it reaches the first cell of the next sixteen, and how much less a gap that
+        // reaches that cell costs when it stops at this one.
         let ramp = _mm512_mullo_epi32(iota, _mm512_set1_epi32(del_ext as i32));
+        let av = _mm512_sub_epi32(_mm512_set1_epi32((open_del + 15 * del_ext) as i32), ramp);
+        let backv = _mm512_sub_epi32(_mm512_set1_epi32((16 * del_ext) as i32), ramp);
+        let step = _mm512_set1_epi32((16 * del_ext) as i32);
+        let sixteen = _mm512_set1_epi32(16);
         let none = _mm512_set1_epi32(-1);
         let one = _mm512_set1_epi32(1);
         let last = _mm512_set1_epi32(15);
@@ -703,13 +713,14 @@ unsafe fn window_row32_avx512(
         let first_in = _mm512_set1_epi32(x_min.min(1 << 30) as i32);
         let read = _mm_set1_epi8(ri as i8);
         let count = _mm_cvtsi32_si128(sh as i32);
-        let mut carry = _mm512_set1_epi32((bigp + len as u32 * del_ext) as i32);
+        // (the cheapest gap into the first cell of the sixteen at hand)
+        let mut carry = bigv;
+        let mut xs = iota;
         let (mut blv, mut bev, mut lowv) = (none, none, none);
         let mut x = 0;
         while x < len {
             let rem = len - x;
             let k: __mmask16 = if rem >= 16 { 0xffff } else { (1u16 << rem) - 1 };
-            let xs = _mm512_add_epi32(iota, _mm512_set1_epi32(x as i32));
             // every way into a cell but along the row
             let may = _mm512_cmpge_epu32_mask(xs, first_in);
             let e = _mm512_add_epi32(
@@ -737,34 +748,31 @@ unsafe fn window_row32_avx512(
             _mm512_mask_storeu_epi32(nu.as_mut_ptr().add(x) as *mut i32, k, f);
             let c = _mm512_min_epu32(_mm512_min_epu32(e, d), f);
             // along the row (cells past the end count as "none" and are never stored)
-            let a0 = (open_del + (len - 1 - x) as u32 * del_ext) as i32;
-            let p = _mm512_sub_epi32(
-                _mm512_add_epi32(_mm512_or_si512(c, one), _mm512_set1_epi32(a0)),
-                ramp,
-            );
+            let p = _mm512_add_epi32(_mm512_or_si512(c, one), av);
             let mut p = _mm512_mask_blend_epi32(k, none, p);
             p = _mm512_min_epu32(p, _mm512_alignr_epi32::<15>(p, none));
             p = _mm512_min_epu32(p, _mm512_alignr_epi32::<14>(p, none));
             p = _mm512_min_epu32(p, _mm512_alignr_epi32::<12>(p, none));
             p = _mm512_min_epu32(p, _mm512_alignr_epi32::<8>(p, none));
-            let before = _mm512_min_epu32(carry, p);
-            let back = _mm512_set1_epi32(((len - x) as u32 * del_ext) as i32);
-            let left = _mm512_add_epi32(_mm512_sub_epi32(before, back), ramp);
+            let ahead = _mm512_add_epi32(carry, step);
+            let left = _mm512_sub_epi32(_mm512_min_epu32(ahead, p), backv);
             let c = _mm512_min_epu32(c, left);
             _mm512_mask_storeu_epi32(hr.as_mut_ptr().add(x) as *mut i32, k, c);
-            carry = _mm512_min_epu32(carry, _mm512_permutexvar_epi32(last, p));
+            carry = _mm512_min_epu32(ahead, _mm512_permutexvar_epi32(last, p));
             // leaving the window in this row, or ending the read
             lowv = _mm512_mask_min_epu32(lowv, k, lowv, c);
-            let used = k & _mm512_cmplt_epu32_mask(c, bigv) & _mm512_test_epi32_mask(c, one);
-            let cost = _mm512_srl_epi32(c, count);
-            let leave = _mm512_add_epi32(
-                cost,
-                _mm512_maskz_loadu_epi32(k, lv.as_ptr().add(x) as *const i32),
+            // (no cell is above "no path", which has no low bit: the low bit alone says a
+            // cell is a path that used the window. The cell's number goes under the cost,
+            // and the cost of leaving is added above it.)
+            let used = _mm512_mask_test_epi32_mask(k, c, one);
+            let t = _mm512_or_si512(_mm512_slli_epi32::<8>(_mm512_srl_epi32(c, count)), xs);
+            let l = _mm512_add_epi32(
+                t,
+                _mm512_slli_epi32::<8>(_mm512_maskz_loadu_epi32(k, lv.as_ptr().add(x) as *const i32)),
             );
-            let l = _mm512_or_si512(_mm512_slli_epi32::<8>(leave), xs);
-            let t = _mm512_or_si512(_mm512_slli_epi32::<8>(cost), xs);
             blv = _mm512_mask_min_epu32(blv, used, blv, l);
             bev = _mm512_mask_min_epu32(bev, used, bev, t);
+            xs = _mm512_add_epi32(xs, sixteen);
             x += 16;
         }
         (
@@ -815,13 +823,23 @@ unsafe fn window_row32_avx2(
     let mismatch_s = (MISMATCH as u32) << sh;
     let enter_s = entry.wrapping_add(id0);
     let (mut bl, mut be, mut low) = (u32::MAX, u32::MAX, u32::MAX);
-    let mut carry_s = bigp + len as u32 * del_ext;
+    // (the cheapest gap along the row into the cell at hand)
+    let mut left = bigp;
     let mut x = 0;
     // SAFETY: every load and store is of eight cells inside the slices, whose lengths were
     // just checked.
     unsafe {
         let iota = _mm256_set_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+        // For the gap along the row, counted from the eight at hand (see
+        // `window_row32_avx512`): what a gap opened in a cell costs when it reaches the first
+        // cell of the next eight, and how much less a gap that reaches that cell costs when
+        // it stops at this one.
         let ramp = _mm256_mullo_epi32(iota, _mm256_set1_epi32(del_ext as i32));
+        let av = _mm256_sub_epi32(_mm256_set1_epi32((open_del + 7 * del_ext) as i32), ramp);
+        let backv = _mm256_sub_epi32(_mm256_set1_epi32((8 * del_ext) as i32), ramp);
+        let step = _mm256_set1_epi32((8 * del_ext) as i32);
+        let eight = _mm256_set1_epi32(8);
+        let zero = _mm256_setzero_si256();
         let none = _mm256_set1_epi32(-1);
         let one = _mm256_set1_epi32(1);
         let by1 = _mm256_set_epi32(6, 5, 4, 3, 2, 1, 0, 0);
@@ -836,11 +854,12 @@ unsafe fn window_row32_avx2(
         let before_in = _mm256_set1_epi32(x_min.min(1 << 30) as i32 - 1);
         let read = _mm256_set1_epi32(ri as i32);
         let count = _mm_cvtsi32_si128(sh as i32);
-        let mut carry = _mm256_set1_epi32(carry_s as i32);
+        // (the cheapest gap into the first cell of the eight at hand)
+        let mut carry = bigv;
+        let mut xs = iota;
         let (mut blv, mut bev, mut lowv) = (none, none, none);
         let ld = |v: &[u32], x: usize| _mm256_loadu_si256(v.as_ptr().add(x) as *const __m256i);
         while x + 8 <= len {
-            let xs = _mm256_add_epi32(iota, _mm256_set1_epi32(x as i32));
             let may = _mm256_cmpgt_epi32(xs, before_in);
             let e = _mm256_add_epi32(_mm256_add_epi32(enter, ld(en, x)), _mm256_add_epi32(xs, xs));
             let e = _mm256_blendv_epi8(bigv, e, may);
@@ -857,11 +876,7 @@ unsafe fn window_row32_avx2(
             );
             _mm256_storeu_si256(nu.as_mut_ptr().add(x) as *mut __m256i, f);
             let c = _mm256_min_epu32(_mm256_min_epu32(e, d), f);
-            let a0 = (open_del + (len - 1 - x) as u32 * del_ext) as i32;
-            let mut p = _mm256_sub_epi32(
-                _mm256_add_epi32(_mm256_or_si256(c, one), _mm256_set1_epi32(a0)),
-                ramp,
-            );
+            let mut p = _mm256_add_epi32(_mm256_or_si256(c, one), av);
             p = _mm256_min_epu32(
                 p,
                 _mm256_blend_epi32::<0x01>(_mm256_permutevar8x32_epi32(p, by1), none),
@@ -874,23 +889,20 @@ unsafe fn window_row32_avx2(
                 p,
                 _mm256_blend_epi32::<0x0f>(_mm256_permute2x128_si256::<0x08>(p, p), none),
             );
-            let before = _mm256_min_epu32(carry, p);
-            let back = _mm256_set1_epi32(((len - x) as u32 * del_ext) as i32);
-            let left = _mm256_add_epi32(_mm256_sub_epi32(before, back), ramp);
-            let c = _mm256_min_epu32(c, left);
+            let ahead = _mm256_add_epi32(carry, step);
+            let c = _mm256_min_epu32(c, _mm256_sub_epi32(_mm256_min_epu32(ahead, p), backv));
             _mm256_storeu_si256(hr.as_mut_ptr().add(x) as *mut __m256i, c);
-            carry = _mm256_min_epu32(carry, _mm256_permutevar8x32_epi32(p, last));
+            carry = _mm256_min_epu32(ahead, _mm256_permutevar8x32_epi32(p, last));
             lowv = _mm256_min_epu32(lowv, c);
-            // (a cell is at most "no path", so "below it" is "not it")
-            let unused = _mm256_or_si256(
-                _mm256_cmpeq_epi32(c, bigv),
-                _mm256_cmpeq_epi32(_mm256_and_si256(c, one), _mm256_setzero_si256()),
-            );
-            let cost = _mm256_srl_epi32(c, count);
-            let l = _mm256_or_si256(_mm256_slli_epi32::<8>(_mm256_add_epi32(cost, ld(lv, x))), xs);
-            let t = _mm256_or_si256(_mm256_slli_epi32::<8>(cost), xs);
+            // (no cell is above "no path", which has no low bit: the low bit alone says a
+            // cell is a path that used the window. The cell's number goes under the cost,
+            // and the cost of leaving is added above it.)
+            let unused = _mm256_cmpeq_epi32(_mm256_and_si256(c, one), zero);
+            let t = _mm256_or_si256(_mm256_slli_epi32::<8>(_mm256_srl_epi32(c, count)), xs);
+            let l = _mm256_add_epi32(t, _mm256_slli_epi32::<8>(ld(lv, x)));
             blv = _mm256_min_epu32(blv, _mm256_or_si256(l, unused));
             bev = _mm256_min_epu32(bev, _mm256_or_si256(t, unused));
+            xs = _mm256_add_epi32(xs, eight);
             x += 8;
         }
         let least = |v: __m256i| {
@@ -901,11 +913,10 @@ unsafe fn window_row32_avx2(
         };
         if x > 0 {
             (bl, be, low) = (least(blv), least(bev), least(lowv));
-            carry_s = _mm256_extract_epi32::<0>(carry) as u32;
+            left = _mm256_extract_epi32::<0>(carry) as u32;
         }
     }
     // the cells left over, as in the plain code
-    let mut left = carry_s - (len - x) as u32 * del_ext;
     while x < len {
         let may = ((x >= x_min) as u32).wrapping_neg();
         let e = (enter_s.wrapping_add(en[x]).wrapping_add(2 * x as u32) & may) | (bigp & !may);
@@ -929,7 +940,10 @@ unsafe fn window_row32_avx2(
 /// [`window_row32_avx2`] by vectors of four cells (NEON, which every aarch64 processor has),
 /// in one pass as there; the cells left over at the end of the row are done one by one. The
 /// running minimum inside the four takes two doubling steps, and one register carries the
-/// least of the cells before. The results are those of the plain code exactly.
+/// least of the cells before. The loop is bound by the number of vector operations a cell
+/// takes, so it is written to take few: the gap along the row is counted from the four cells
+/// at hand, not from the end of the row, and a cell's number goes under its cost with the
+/// shift that makes room for it. The results are those of the plain code exactly.
 #[cfg(target_arch = "aarch64")]
 #[allow(clippy::too_many_arguments)]
 fn window_row32_neon(
@@ -967,16 +981,20 @@ fn window_row32_neon(
     let mismatch_s = (MISMATCH as u32) << sh;
     let enter_s = entry.wrapping_add(id0);
     let (mut bl, mut be, mut low) = (u32::MAX, u32::MAX, u32::MAX);
-    let mut carry_s = bigp + len as u32 * del_ext;
+    // (the cheapest gap along the row into the cell at hand)
+    let mut left = bigp;
     let mut x = 0;
-    if len >= 4 {
-        // per cell of the four: its number, and what the gap along the row adds to a cell
-        // (a[y] of `window_row32_avx512`) and takes from a minimum; each moves on by four cells
+    // (a cell's number is kept in eight bits below its cost)
+    if (4..=256).contains(&len) {
+        // Per cell of the four: its number; and for the gap along the row, counted from the
+        // four at hand, so that nothing of it moves on with the row but the one minimum: what
+        // a gap opened in the cell costs when it reaches the first cell of the next four,
+        // and how much less a gap that reaches that cell costs when it stops at this one.
         let lanes = |f: &dyn Fn(u32) -> u32| [f(0), f(1), f(2), f(3)];
         let xs0 = lanes(&|k| k);
         let ex0 = lanes(&|k| enter_s.wrapping_add(2 * k));
-        let a0 = lanes(&|k| open_del + (len as u32 - 1 - k) * del_ext);
-        let back0 = lanes(&|k| (len as u32 - k) * del_ext);
+        let a0 = lanes(&|k| open_del + (3 - k) * del_ext);
+        let back0 = lanes(&|k| (4 - k) * del_ext);
         // (the bytes of one cell's lane all become that cell's genome base)
         let spread: [u8; 16] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3];
         // SAFETY: NEON is part of the aarch64 baseline; every load and store is of four cells
@@ -998,9 +1016,10 @@ fn window_row32_neon(
             let down = vdupq_n_s32(-(sh as i32));
             let mut xs = vld1q_u32(xs0.as_ptr());
             let mut ex = vld1q_u32(ex0.as_ptr());
-            let mut av = vld1q_u32(a0.as_ptr());
-            let mut backv = vld1q_u32(back0.as_ptr());
-            let mut carry = vdupq_n_u32(carry_s);
+            let av = vld1q_u32(a0.as_ptr());
+            let backv = vld1q_u32(back0.as_ptr());
+            // (the cheapest gap into the first cell of the four at hand)
+            let mut carry = vdupq_n_u32(left);
             let (mut blv, mut bev, mut lowv) = (none, none, none);
             while x + 4 <= len {
                 // every way into a cell but along the row (a cell the window may not be
@@ -1018,43 +1037,40 @@ fn window_row32_neon(
                 let gs =
                     vreinterpretq_u8_u32(vdupq_n_u32((g.as_ptr().add(x) as *const u32).read_unaligned()));
                 let same = vreinterpretq_u32_u8(vceqq_u8(vqtbl1q_u8(gs, spread), read));
-                let d = vorrq_u32(
-                    vaddq_u32(vld1q_u32(pd.as_ptr().add(x)), vbicq_u32(mismatch, same)),
-                    one,
-                );
+                let dv = vld1q_u32(pd.as_ptr().add(x));
+                let d = vorrq_u32(vbslq_u32(same, dv, vaddq_u32(dv, mismatch)), one);
                 vst1q_u32(nu.as_mut_ptr().add(x), f);
                 let c = vminq_u32(vminq_u32(e, d), f);
                 // along the row
                 let mut p = vaddq_u32(vorrq_u32(c, one), av);
                 p = vminq_u32(p, vextq_u32::<3>(none, p));
                 p = vminq_u32(p, vextq_u32::<2>(none, p));
-                let c = vminq_u32(c, vsubq_u32(vminq_u32(carry, p), backv));
+                let ahead = vaddq_u32(carry, step);
+                let c = vminq_u32(c, vsubq_u32(vminq_u32(ahead, p), backv));
                 vst1q_u32(hr.as_mut_ptr().add(x), c);
-                carry = vminq_u32(carry, vdupq_laneq_u32::<3>(p));
+                carry = vminq_u32(ahead, vdupq_laneq_u32::<3>(p));
                 // leaving the window in this row, or ending the read ("no path" has no low
-                // bit, so the low bit alone says a cell is a path that used the window)
+                // bit, so the low bit alone says a cell is a path that used the window). A
+                // cell that did not is given a cost of all ones, which the sum with the cost
+                // of leaving stays at; with its number below, it is still above every cell
+                // that did (whose cost and cost of leaving are far smaller), and such a
+                // minimum is told apart at the end.
                 lowv = vminq_u32(lowv, c);
-                let used = vtstq_u32(c, one);
-                let cost = vshlq_u32(c, down);
-                let l = vorrq_u32(
-                    vshlq_n_u32::<8>(vaddq_u32(cost, vld1q_u32(lv.as_ptr().add(x)))),
-                    xs,
-                );
-                let t = vorrq_u32(vshlq_n_u32::<8>(cost), xs);
-                blv = vminq_u32(blv, vornq_u32(l, used));
-                bev = vminq_u32(bev, vornq_u32(t, used));
+                let cost = vornq_u32(vshlq_u32(c, down), vtstq_u32(c, one));
+                let l = vsliq_n_u32::<8>(xs, vqaddq_u32(cost, vld1q_u32(lv.as_ptr().add(x))));
+                let t = vsliq_n_u32::<8>(xs, cost);
+                blv = vminq_u32(blv, l);
+                bev = vminq_u32(bev, t);
                 xs = vaddq_u32(xs, four);
                 ex = vaddq_u32(ex, eight);
-                av = vsubq_u32(av, step);
-                backv = vsubq_u32(backv, step);
                 x += 4;
             }
-            (bl, be, low) = (vminvq_u32(blv), vminvq_u32(bev), vminvq_u32(lowv));
-            carry_s = vgetq_lane_u32::<0>(carry);
+            let found = |v: u32| if v >= 0xffff_ff00 { u32::MAX } else { v };
+            (bl, be, low) = (found(vminvq_u32(blv)), found(vminvq_u32(bev)), vminvq_u32(lowv));
+            left = vgetq_lane_u32::<0>(carry);
         }
     }
     // the cells left over, as in the plain code
-    let mut left = carry_s - (len - x) as u32 * del_ext;
     while x < len {
         let may = ((x >= x_min) as u32).wrapping_neg();
         let e = (enter_s.wrapping_add(en[x]).wrapping_add(2 * x as u32) & may) | (bigp & !may);

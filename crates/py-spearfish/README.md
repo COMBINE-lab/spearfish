@@ -200,6 +200,35 @@ guide page "Tuning the thresholds" explains them. `map_file` writes any of
 `paf=`, `sam=` and `bam=`; SAM and BAM carry base qualities and unmapped reads unless
 `qualities=False` or `unmapped=False`.
 
+## Genomic DNA reads
+
+`DnaMapper` maps genomic DNA reads (PacBio HiFi, ONT R10.4.1 or later) to a genome index, as
+`spearfish map-dna` does: base by base, with a supplementary record for each part of a read that
+maps elsewhere.
+
+```python
+genome = spearfish.GenomeIndex.load("genome.sfg")
+mapper = spearfish.DnaMapper(genome, "hifi", threads=16)   # "hifi", "ont" or "ont-noisy"
+
+read = mapper.map(seq, name="read1", qualities=qual)        # qualities (Phred+33) optional
+for a in read.alignments:                                   # the primary first
+    a.sequence, a.start, a.end, a.strand, a.mapq, a.is_supplementary
+    a.query_start, a.query_end, a.cigar, a.edits, a.score
+    a.md(), a.cs(), a.cs("long")                            # the MD and cs tags
+read.to_paf(), read.to_sam(md=True)
+
+reads = mapper.map_batch(seqs, names, quals)                # in parallel, in input order
+counts = mapper.map_file("reads.bam", bam="aligned.bam", copy_tags=True, md=True)
+```
+
+`map_file` reads FASTA, FASTQ or BAM (unaligned BAM from the instrument, with its tags), and
+takes the options of `map-dna`: `md`, `cs` (`"short"` or `"long"`), `hard_clip` (supplementary
+records hard-clipped), `read_group` (an `@RG` line) and `copy_tags` (`True`, or a list of tag
+names). `spearfish.DNA_SETTINGS` names the mapper's settings, such as `max_gap` and
+`divergence` (how far the sample is from the reference, as a share of bases: `map_file`
+measures it on the first reads of the file unless it is set; reads mapped one at a time are
+mapped as for 0 unless it is set).
+
 ## Thread safety
 
 `Index` and `Mapper` are immutable and thread-safe; share one of each across threads. The

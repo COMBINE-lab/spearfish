@@ -96,6 +96,99 @@ fn deflate(src: &[u8], level: Level, dst: &mut [u8]) -> (usize, u32) {
     })
 }
 
+// Inflating, for BAM input: one decompressor per thread, as for compressing. Each returns the
+// length written and the CRC-32 of what it wrote, or `None` for data that is not valid or does
+// not fit.
+
+#[cfg(all(feature = "zflate", not(any(feature = "zlib-rs", feature = "libdeflate"))))]
+fn inflate_raw(src: &[u8], dst: &mut [u8]) -> Option<(usize, u32)> {
+    thread_local! {
+        static D: std::cell::RefCell<Option<zflate::Decompressor>> = const { std::cell::RefCell::new(None) };
+    }
+    D.with_borrow_mut(|d| {
+        let d = d.get_or_insert_with(zflate::Decompressor::new);
+        let n = d.deflate_decompress(src, dst).ok()?;
+        Some((n, zflate::crc32(0, &dst[..n])))
+    })
+}
+
+#[cfg(all(feature = "libdeflate", not(feature = "zlib-rs")))]
+fn inflate_raw(src: &[u8], dst: &mut [u8]) -> Option<(usize, u32)> {
+    thread_local! {
+        static D: std::cell::RefCell<Option<libdeflater::Decompressor>> = const { std::cell::RefCell::new(None) };
+    }
+    D.with_borrow_mut(|d| {
+        let d = d.get_or_insert_with(libdeflater::Decompressor::new);
+        let n = d.deflate_decompress(src, dst).ok()?;
+        Some((n, libdeflater::crc32(&dst[..n])))
+    })
+}
+
+#[cfg(any(feature = "zlib-rs", not(any(feature = "zflate", feature = "libdeflate"))))]
+fn inflate_raw(src: &[u8], dst: &mut [u8]) -> Option<(usize, u32)> {
+    let mut d = flate2::Decompress::new(false);
+    match d.decompress(src, dst, flate2::FlushDecompress::Finish) {
+        Ok(flate2::Status::StreamEnd) => {}
+        _ => return None,
+    }
+    let n = d.total_out() as usize;
+    let mut h = flate2::Crc::new();
+    h.update(&dst[..n]);
+    Some((n, h.sum()))
+}
+
+/// The length of the BGZF block at the start of `head` (its header and at least its first 18
+/// bytes), or `None` if `head` does not start a BGZF block.
+pub fn bgzf_block_len(head: &[u8]) -> Option<usize> {
+    if head.len() < 12 || head[..4] != [0x1f, 0x8b, 8, 4] {
+        return None;
+    }
+    let xlen = u16::from_le_bytes([head[10], head[11]]) as usize;
+    let extra = head.get(12..12 + xlen)?;
+    // (the extra field is a list of subfields: two letters, a length, the data; BGZF's is
+    // `BC`, with the block's length less one)
+    let mut at = 0;
+    while at + 4 <= extra.len() {
+        let n = u16::from_le_bytes([extra[at + 2], extra[at + 3]]) as usize;
+        if extra[at..at + 2] == *b"BC" && n == 2 && at + 6 <= extra.len() {
+            return Some(u16::from_le_bytes([extra[at + 4], extra[at + 5]]) as usize + 1);
+        }
+        at += 4 + n;
+    }
+    None
+}
+
+/// The uncompressed length of a whole BGZF block (`block`, as [`bgzf_block_len`] measures
+/// it), from its footer.
+pub fn bgzf_block_size(block: &[u8]) -> usize {
+    u32::from_le_bytes(block[block.len() - 4..].try_into().unwrap()) as usize
+}
+
+/// Inflate one whole BGZF block (`block`, as [`bgzf_block_len`] measures it) into `out`, which
+/// must be [`bgzf_block_size`] long, checking its length and CRC-32. Fails for a block that is
+/// not valid.
+pub fn inflate_block(block: &[u8], out: &mut [u8]) -> Result<(), &'static str> {
+    let n = block.len();
+    if n < 12 {
+        return Err("a BGZF block too short");
+    }
+    let xlen = u16::from_le_bytes([block[10], block[11]]) as usize;
+    if n < 12 + xlen + 8 {
+        return Err("a BGZF block too short");
+    }
+    let data = &block[12 + xlen..n - 8];
+    let crc = u32::from_le_bytes(block[n - 8..n - 4].try_into().unwrap());
+    let size = bgzf_block_size(block);
+    if size > 1 << 16 || out.len() != size {
+        return Err("a BGZF block of more than 64 KiB");
+    }
+    match inflate_raw(data, out) {
+        Some((m, c)) if m == size && c == crc => Ok(()),
+        Some(_) => Err("a BGZF block whose length or checksum does not match"),
+        None => Err("a BGZF block that does not decompress"),
+    }
+}
+
 /// Append `data` to `out` as complete BGZF blocks.
 pub fn bgzf(data: &[u8], level: Level, out: &mut Vec<u8>) {
     /// The most a block's compressed bytes can take.
@@ -127,9 +220,15 @@ pub const EOF: [u8; 28] = [
 pub fn header(ix: &GenomeIndex, program: Option<(&str, &str)>, out: &mut Vec<u8>) {
     let mut text = Vec::new();
     crate::map::sam_header(ix, program, &mut text);
+    header_from_text(ix, &text, out);
+}
+
+/// The uncompressed BAM header with SAM header text `text`, whose `@SQ` lines must name the
+/// index's sequences in order.
+pub fn header_from_text(ix: &GenomeIndex, text: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(b"BAM\x01");
     out.extend_from_slice(&(text.len() as u32).to_le_bytes());
-    out.extend_from_slice(&text);
+    out.extend_from_slice(text);
     out.extend_from_slice(&(ix.names().len() as u32).to_le_bytes());
     for (i, n) in ix.names().iter().enumerate() {
         out.extend_from_slice(&(n.len() as u32 + 1).to_le_bytes());
@@ -341,7 +440,160 @@ pub fn record(
 /// Append the BAM record of a read that did not map (flag 4), with its sequence and
 /// qualities.
 pub fn unmapped(name: &str, read: &[u8], qual: Option<&[u8]>, out: &mut Vec<u8>) {
+    unmapped_with_tags(name, read, qual, &[], out);
+}
+
+/// [`unmapped`] with tags (`tags`, in BAM form, one after the other).
+pub fn unmapped_with_tags(name: &str, read: &[u8], qual: Option<&[u8]>, tags: &[u8], out: &mut Vec<u8>) {
     // (bin 4680 is that of a record without a position)
     let start = start(name, -1, -1, 0, 4680, 4, &[], read, qual, false, out);
+    out.extend_from_slice(tags);
     finish(start, out);
+}
+
+/// Append the BAM record of a DNA read's hit ([`crate::dna::DnaHit`]): soft clips (or, with
+/// `hard`, hard clips, and then only the aligned bases and their qualities), the read's
+/// sequence and qualities, `NM`, `AS`, `SA` when `sa` is not empty, then `tags` (in BAM form).
+/// `ops` is working memory. A CIGAR of more than 65,535 operations goes to the `CG` tag, with
+/// `<sequence length>S<reference span>N` in its place, as the format prescribes.
+#[allow(clippy::too_many_arguments)]
+pub fn record_dna(
+    ix: &GenomeIndex,
+    name: &str,
+    read: &[u8],
+    qual: Option<&[u8]>,
+    h: &crate::dna::DnaHit,
+    sa: &[u8],
+    hard: bool,
+    tags: &[u8],
+    ops: &mut Vec<u32>,
+    out: &mut Vec<u8>,
+) {
+    let _ = ix;
+    crate::dna::bam_ops(h, read.len() as u32, hard, ops);
+    let (read, qual) = if hard {
+        let (s, e) = (h.qs as usize, h.qe as usize);
+        (
+            &read[s..e],
+            qual.filter(|q| q.len() == read.len()).map(|q| &q[s..e]),
+        )
+    } else {
+        (read, qual)
+    };
+    let long = ops.len() > 65535;
+    let short = [(read.len() as u32) << 4 | 4, (h.te - h.ts) << 4 | 3];
+    let flag: u16 = if h.reverse { 16 } else { 0 } | if h.supplementary { 2048 } else { 0 };
+    let start = start(
+        name,
+        h.rid as i32,
+        h.ts as i32,
+        h.mapq,
+        reg2bin(h.ts, h.te),
+        flag,
+        if long { &short } else { ops },
+        read,
+        qual,
+        h.reverse,
+        out,
+    );
+    out.extend_from_slice(b"NMi");
+    out.extend_from_slice(&(h.edits as i32).to_le_bytes());
+    out.extend_from_slice(b"ASi");
+    out.extend_from_slice(&h.score.to_le_bytes());
+    if !sa.is_empty() {
+        out.extend_from_slice(b"SAZ");
+        out.extend_from_slice(sa);
+        out.push(0);
+    }
+    out.extend_from_slice(tags);
+    if long {
+        out.extend_from_slice(b"CGBI");
+        out.extend_from_slice(&(ops.len() as u32).to_le_bytes());
+        for &c in ops.iter() {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    finish(start, out);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dna::DnaHit;
+
+    /// Fields of a record made by [`record_dna`]: CIGAR operations, sequence length, and the
+    /// operations of the `CG` tag if there is one.
+    fn fields(rec: &[u8]) -> (Vec<u32>, usize, Option<Vec<u32>>) {
+        let u32_at = |i: usize| u32::from_le_bytes(rec[i..i + 4].try_into().unwrap());
+        assert_eq!(u32_at(0) as usize, rec.len() - 4);
+        let r = &rec[4..];
+        let l_name = r[8] as usize;
+        let n_cigar = u16::from_le_bytes([r[12], r[13]]) as usize;
+        let l_seq = u32::from_le_bytes(r[16..20].try_into().unwrap()) as usize;
+        let at = 32 + l_name;
+        let ops: Vec<u32> = (0..n_cigar)
+            .map(|i| u32::from_le_bytes(r[at + 4 * i..at + 4 * i + 4].try_into().unwrap()))
+            .collect();
+        let mut aux = &r[at + 4 * n_cigar + l_seq.div_ceil(2) + l_seq..];
+        let mut cg = None;
+        while !aux.is_empty() {
+            let n = crate::dna_tags::aux_len(aux).expect("whole tags");
+            if &aux[..3] == b"CGB" {
+                let k = u32::from_le_bytes(aux[4..8].try_into().unwrap()) as usize;
+                cg = Some(
+                    (0..k)
+                        .map(|i| u32::from_le_bytes(aux[8 + 4 * i..12 + 4 * i].try_into().unwrap()))
+                        .collect(),
+                );
+            }
+            aux = &aux[n..];
+        }
+        (ops, l_seq, cg)
+    }
+
+    /// A CIGAR of more than 65,535 operations goes to the `CG` tag, with soft or hard clips.
+    #[test]
+    fn long_cigars_go_to_the_cg_tag() {
+        let mut fa = b">g\n".to_vec();
+        fa.extend((0..100_000).map(|i| b"ACGT"[(i * 7 + i / 3) % 4]));
+        fa.push(b'\n');
+        let ix = GenomeIndex::build_from_reader(&fa[..], &crate::index::BuildOptions::default()).unwrap();
+        // 35,000 times a matched and an inserted base: 70,000 operations, 70,000 read bases over
+        // 35,000 reference bases; 10 clipped read bases before, 5 after.
+        let ops: Vec<u32> = (0..70_000).map(|i| 1 << 4 | (i % 2) as u32).collect();
+        let read = vec![b'A'; 70_015];
+        let mut h = DnaHit {
+            ts: 100,
+            te: 35_100,
+            qs: 10,
+            qe: 70_010,
+            ops,
+            ..Default::default()
+        };
+        let mut work = Vec::new();
+        for (hard, supplementary) in [(false, false), (true, true), (true, false)] {
+            h.supplementary = supplementary;
+            let hard = hard && supplementary;
+            let mut out = Vec::new();
+            record_dna(&ix, "r", &read, None, &h, b"", hard, b"", &mut work, &mut out);
+            let (ops, l_seq, cg) = fields(&out);
+            let seq = if hard { 70_000 } else { 70_015 };
+            assert_eq!(l_seq, seq);
+            assert_eq!(ops, vec![(seq as u32) << 4 | 4, 35_000 << 4 | 3]);
+            let cg = cg.expect("a CG tag");
+            let clip = if hard { 5 } else { 4 };
+            assert_eq!(cg.len(), 70_002);
+            assert_eq!((cg[0], cg[70_001]), (10 << 4 | clip, 5 << 4 | clip));
+            assert_eq!(&cg[1..70_001], &h.ops[..]);
+        }
+        // A short CIGAR stays in its place.
+        h.ops.truncate(1000);
+        h.qe = 10 + 1000;
+        h.te = 100 + 500;
+        let read = vec![b'A'; 1015];
+        let mut out = Vec::new();
+        record_dna(&ix, "r", &read, None, &h, b"", false, b"", &mut work, &mut out);
+        let (ops, _, cg) = fields(&out);
+        assert!(cg.is_none() && ops.len() == 1002);
+    }
 }

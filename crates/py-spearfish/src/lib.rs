@@ -5,6 +5,7 @@
 //! helpers (data frames, chunked mapping of any iterable). Everything that runs per read
 //! happens here with the GIL released; batches map in parallel on the mapper's own thread pool.
 
+mod dna;
 mod genome;
 
 use std::collections::HashMap;
@@ -1788,6 +1789,7 @@ fn _spearfish(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRecordBatches>()?;
     m.add_class::<PyRadWriter>()?;
     genome::register(m)?;
+    dna::register(m)?;
     m.add_function(wrap_pyfunction!(resolve_settings, m)?)?;
     m.add_function(wrap_pyfunction!(presets, m)?)?;
     Ok(())

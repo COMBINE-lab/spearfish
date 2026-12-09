@@ -692,3 +692,122 @@ def test_spliced_map_file(genome, records, tmp_path):
     assert len(lines) == 6 and all(l[10] == "*" for l in lines) and counts["reads"] == 7
     with pytest.raises(ValueError, match="at least one"):
         mapper.map_file(fq)
+
+
+# ─── Genomic DNA reads ──────────────────────────────────────────────────────────────────────
+
+
+def toy_genome_seq():
+    return "".join(l.strip().upper() for l in open(TOY_GENOME) if not l.startswith(">"))
+
+
+def test_dna_mapping(genome):
+    g = toy_genome_seq()
+    mapper = spearfish.DnaMapper(genome, "ont", threads=2)
+    assert mapper.preset == "ont" and mapper.threads == 2 and mapper.index is genome
+    assert set(mapper.options) == set(spearfish.DNA_SETTINGS) and "max_gap" in spearfish.DNA_SETTINGS
+    assert "DnaMapper(preset='ont'" in repr(mapper)
+    # A read with a mismatch, an insertion and a deletion, on either strand (placed where
+    # neither gap can shift).
+    ins = next(b for b in "ACGT" if b not in (g[2999], g[3000]))
+    d = next(i for i in range(3600, 3700) if g[i - 1] != g[i + 2] and g[i] != g[i + 3])
+    sub = "A" if g[2500] != "A" else "C"
+    s = g[2000:2500] + sub + g[2501:3000] + ins + g[3000:d] + g[d + 3 : 5000]
+    for strand, seq in (("+", s), ("-", revcomp(s))):
+        read = mapper.map(seq, name="r", qualities="I" * len(seq))
+        assert read.is_mapped and len(read) == 1 and read.name == "r" and read.length == len(seq)
+        a = read.best
+        assert (a.sequence, a.sequence_id, a.strand, a.start, a.end) == ("toy", 0, strand, 2000, 5000)
+        assert (a.query_start, a.query_end) == (0, len(seq)) and a.is_primary and not a.is_supplementary
+        assert a.edits == 1 + 1 + 3 and a.mapq > 0 and a.score > 0 and a.votes > 0
+        assert a.cigar == f"1000M1I{d - 3000}M3D{5000 - d - 3}M"
+        assert sum(n for n, op in a.operations if op in "=X") == 2997
+        assert [op for _, op in a.operations].count("X") == 1
+        assert a.md() == f"500{g[2500]}{499 + d - 3000}^{g[d:d + 3]}{5000 - d - 3}"
+        assert a.cs() == f":500*{g[2500].lower()}{sub.lower()}:499+{ins.lower()}:{d - 3000}-{g[d:d + 3].lower()}:{5000 - d - 3}"
+        assert a.cs("long").startswith("=" + g[2000:2500] + "*")
+        paf = read.to_paf().decode()
+        assert paf.startswith(f"r\t{len(seq)}\t0\t{len(seq)}\t{strand}\ttoy\t18090\t2000\t5000\t") and "\tcg:Z:1000M1I" in paf
+        sam = read.to_sam(md=True, cs="short").decode().split("\t")
+        assert sam[1] == ("0" if strand == "+" else "16") and sam[3] == "2001" and f"MD:Z:{a.md()}" in sam
+        assert sam[10] == "I" * len(seq)
+        with pytest.raises(ValueError):
+            a.cs("full")
+    # Two parts far apart: a primary and a supplementary record.
+    chim = g[1000:3000] + revcomp(g[10000:12000])
+    read = mapper.map(chim)
+    assert len(read) == 2 and read.alignments[1].is_supplementary
+    assert sorted((a.query_start, a.query_end) for a in read.alignments) == [(0, 2000), (2000, 4000)]
+    soft = read.to_sam().decode().splitlines()
+    hard = read.to_sam(hard_clip=True).decode().splitlines()
+    assert soft[0] == hard[0] and "2000H" in hard[1] and len(hard[1].split("\t")[9]) == 2000
+    assert not mapper.map("ACGT" * 100).is_mapped and mapper.map("ACGT" * 100).best is None
+    batch = mapper.map_batch([s, chim], ["a", "b"], ["I" * len(s), "5" * len(chim)])
+    assert [r.name for r in batch] == ["a", "b"] and [len(r) for r in batch] == [1, 2]
+    assert batch[0].best.cigar == mapper.map(s).best.cigar
+    with pytest.raises(ValueError, match="names"):
+        mapper.map_batch(["ACGT"], ["a", "b"])
+    with pytest.raises(ValueError, match="qualities"):
+        mapper.map("ACGT", qualities="II")
+    with pytest.raises(ValueError, match="unknown preset"):
+        spearfish.DnaMapper(genome, "clr")
+    with pytest.raises(TypeError, match='unknown setting "max_gapp"'):
+        spearfish.DnaMapper(genome, max_gapp=3)
+    with pytest.raises(ValueError, match="invalid setting"):
+        spearfish.DnaMapper(genome, max_gap="long")
+    assert spearfish.DnaMapper(genome, max_gap=500).options["max_gap"] == 500
+
+
+def test_dna_map_file(genome, tmp_path):
+    g = toy_genome_seq()
+    fq = tmp_path / "reads.fq"
+    reads = [("a", g[1000:4000]), ("b", revcomp(g[6000:9000])), ("c", g[1000:3000] + revcomp(g[10000:12000]))]
+    with open(fq, "w") as f:
+        for i, (n, s) in enumerate(reads):
+            f.write(f"@{n} zz:i:{i}\tMM:Z:C+m?,0;\tML:B:C,7\n{s}\n+\n{'I' * len(s)}\n")
+        f.write(f"@junk zz:i:9\n{'ACGT' * 100}\n+\n{'#' * 400}\n")
+    mapper = spearfish.DnaMapper(genome, "hifi", threads=2)
+    paf, sam, bam = tmp_path / "o.paf", tmp_path / "o.sam", tmp_path / "o.bam"
+    counts = mapper.map_file(fq, paf=paf, sam=sam, bam=bam, md=True, cs="long", read_group="@RG\\tID:g\\tSM:s", copy_tags=True)
+    assert (counts["reads"], counts["mapped"], counts["unmapped"], counts["split"], counts["alignments"]) == (4, 3, 1, 1, 4)
+    assert counts["noise"]["reads"] == 4
+    # Too few reads to measure the sample's divergence: the value in use is 0.
+    d = counts["divergence"]
+    assert d["value"] == 0 and d["measured"] and d["reads"] == 4
+    # A given value is used as it is; the reads' places do not depend on it.
+    given = spearfish.DnaMapper(genome, "hifi", threads=2, divergence=0.02)
+    assert "divergence" in spearfish.DNA_SETTINGS and abs(given.options["divergence"] - 0.02) < 1e-6
+    p2 = tmp_path / "given.paf"
+    d = given.map_file(fq, paf=p2)["divergence"]
+    assert abs(d["value"] - 0.02) < 1e-6 and not d["measured"]
+    cols = lambda path: sorted(l.split("\t")[:9] for l in open(path))
+    assert cols(p2) == cols(paf)
+    with pytest.raises(ValueError, match="invalid setting"):
+        spearfish.DnaMapper(genome, divergence="far")
+    # The same lines as the reads mapped one by one (the copied tags and MD, cs after them).
+    lines = sorted(paf.read_text().splitlines())
+    one = sorted(
+        l
+        for n, s in reads
+        for l in mapper.map(s, name=n, qualities="I" * len(s)).to_paf().decode().splitlines()
+    )
+    assert [l.split("\tMD:Z:")[0] for l in lines] == one
+    assert all("\tcs:Z:=" in l and "\tzz:i:" in l for l in lines)
+    text = sam.read_text()
+    assert "@RG\tID:g\tSM:s" in text.splitlines()
+    recs = [l.split("\t") for l in text.splitlines() if not l.startswith("@")]
+    assert len(recs) == 5 and all("RG:Z:g" in r and any(t.startswith("zz:i:") for t in r) for r in recs)
+    assert all("MM:Z:C+m?,0;" in r for r in recs if r[0] != "junk")
+    data = bam.read_bytes()
+    assert data[:4] == b"\x1f\x8b\x08\x04" and gzip.decompress(data)[:4] == b"BAM\x01"
+    # The BAM as input: the same records.
+    sam2 = tmp_path / "o2.sam"
+    mapper.map_file(bam, sam=sam2, md=True, cs="long", read_group="@RG\tID:g\tSM:s", copy_tags=["zz", "MM", "ML"])
+    recs2 = [l.split("\t") for l in sam2.read_text().splitlines() if not l.startswith("@")]
+    assert sorted(recs2) == sorted(recs)
+    with pytest.raises(ValueError, match="at least one"):
+        mapper.map_file(fq)
+    with pytest.raises(ValueError, match="ID"):
+        mapper.map_file(fq, sam=sam, read_group="@RG\tSM:x")
+    with pytest.raises(ValueError, match="not a tag name"):
+        mapper.map_file(fq, sam=sam, copy_tags=["zzz"])

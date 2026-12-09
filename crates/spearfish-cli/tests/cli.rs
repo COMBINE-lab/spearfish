@@ -1545,6 +1545,509 @@ fn genome_index_and_spliced_map_on_toy() {
     );
 }
 
+/// Reads `n` reads of 2,000 bases from `genome` with errors at `rate` (a third each
+/// substitutions, insertions and deletions), as FASTQ with varying qualities or as FASTA.
+fn noisy_reads(genome: &str, rate: f64, n: usize, fastq: bool) -> String {
+    let g: Vec<u8> = genome
+        .lines()
+        .filter(|l| !l.starts_with('>'))
+        .flat_map(|l| l.trim().bytes())
+        .map(|b| b.to_ascii_uppercase())
+        .collect();
+    let mut x = 12345u64;
+    let mut rnd = || {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (x >> 33) as f64 / (1u64 << 31) as f64
+    };
+    let mut out = String::new();
+    for i in 0..n {
+        let a = (rnd() * (g.len() - 2000) as f64) as usize;
+        let mut r = Vec::new();
+        for &c in &g[a..a + 2000] {
+            let e = rnd();
+            if e < rate / 3.0 {
+                r.push(match c {
+                    b'A' => b'C',
+                    b'C' => b'G',
+                    b'G' => b'T',
+                    _ => b'A',
+                });
+            } else if e < rate * 2.0 / 3.0 {
+                r.extend([c, b"ACGT"[(rnd() * 4.0) as usize]]);
+            } else if e >= rate {
+                r.push(c);
+            }
+        }
+        let r = String::from_utf8(r).unwrap();
+        if fastq {
+            let q: String = (0..r.len())
+                .map(|_| ['I', '?', 'I', '5'][(rnd() * 4.0) as usize])
+                .collect();
+            out += &format!("@r{i}\n{r}\n+\n{q}\n");
+        } else {
+            out += &format!(">r{i}\n{r}\n");
+        }
+    }
+    out
+}
+
+/// `map-dna` measures how noisy the reads are, records it, and warns about reads noisier than
+/// the chemistries it is made for, and about the noisy-read preset on clean reads.
+#[test]
+fn map_dna_warns_about_noisy_reads() {
+    use std::ffi::OsStr;
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("dna_noise_cli");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let idx = dir.join("toy.sfg");
+    let genome = std::fs::read_to_string(toy_file("genome.fa")).unwrap();
+    let (clean, noisy) = (dir.join("clean.fq"), dir.join("noisy.fa"));
+    std::fs::write(&clean, noisy_reads(&genome, 0.01, 200, true)).unwrap();
+    std::fs::write(&noisy, noisy_reads(&genome, 0.08, 200, false)).unwrap();
+    let o = |s: &'static str| OsStr::new(s);
+    let gpath = toy_file("genome.fa");
+    let (ok, _, err) = spearfish(&[
+        o("index"),
+        o("--genome"),
+        gpath.as_os_str(),
+        o("-o"),
+        idx.as_os_str(),
+    ]);
+    assert!(ok, "{err}");
+    let run = |reads: &PathBuf, preset: &'static str| {
+        let paf = dir.join("out.paf");
+        let (ok, _, err) = spearfish(&[
+            o("map-dna"),
+            idx.as_os_str(),
+            reads.as_os_str(),
+            o("-t"),
+            o("2"),
+            o("--preset"),
+            o(preset),
+            o("--paf"),
+            paf.as_os_str(),
+        ]);
+        assert!(ok, "{err}");
+        let meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("out.paf.meta.json")).unwrap()).unwrap();
+        (err, meta["stats"]["noise"].clone())
+    };
+
+    let (err, noise) = run(&clean, "ont");
+    assert!(!err.contains("warning"), "{err}");
+    assert!(err.contains("read noise: median divergence"), "{err}");
+    assert_eq!(noise["verdict"], "recent", "{noise}");
+    assert_eq!(noise["reads"], 200);
+    assert_eq!(noise["reads_with_qualities"], 200);
+    assert!(noise["confident_reads"].as_u64().unwrap() >= 100, "{noise}");
+    assert!(noise["divergence_median"].as_f64().unwrap() < 0.015, "{noise}");
+
+    // The noisy-read preset on clean reads only costs time.
+    let (err, _) = run(&clean, "ont-noisy");
+    assert!(
+        err.contains("warning: --preset ont-noisy is for reads of about 95% identity"),
+        "{err}"
+    );
+
+    // Reads of 92% identity, without qualities: the divergence alone tells.
+    let (err, noise) = run(&noisy, "ont");
+    assert!(
+        err.contains("these reads look noisier (all 200 reads)") && err.contains("use another mapper"),
+        "{err}"
+    );
+    assert_eq!(err.matches("warning:").count(), 1, "{err}");
+    assert_eq!(noise["verdict"], "noisy", "{noise}");
+    assert_eq!(noise["reads_with_qualities"], 0);
+    assert!(noise["quality_error_median"].is_null());
+    assert!(noise["divergence_median"].as_f64().unwrap() > 0.05, "{noise}");
+}
+
+/// `map-dna` measures how far the sample is from the reference on the first reads, allows for
+/// it in the mapping qualities of every read, records it, and does not take such a sample
+/// for noisy reads. The output does not depend on the number of threads, and is that of the
+/// same value given as `--divergence`.
+#[test]
+fn map_dna_measures_the_divergence_of_the_sample() {
+    use std::ffi::OsStr;
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("dna_divergence_cli");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let idx = dir.join("toy.sfg");
+    let genome = std::fs::read_to_string(toy_file("genome.fa")).unwrap();
+    // Reads of 2,000 bases from a sample 4% away, nearly all of it substitutions, each with a
+    // tail that the genome lacks; no qualities.
+    let g: Vec<u8> = genome
+        .lines()
+        .filter(|l| !l.starts_with('>'))
+        .flat_map(|l| l.bytes())
+        .collect();
+    let mut x = 5u64;
+    let mut rnd = move || {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (x >> 33) as f64 / (1u64 << 31) as f64
+    };
+    let mut far = String::new();
+    for i in 0..400 {
+        let a = (rnd() * (g.len() - 2000) as f64) as usize;
+        let mut r = Vec::new();
+        for &c in &g[a..a + 2000] {
+            let e = rnd();
+            if e < 0.036 {
+                r.push(match c {
+                    b'A' => b'C',
+                    b'C' => b'G',
+                    b'G' => b'T',
+                    _ => b'A',
+                });
+            } else if e >= 0.04 {
+                r.push(c);
+            }
+        }
+        // (and 500 bases that the genome lacks)
+        r.extend((0..500).map(|_| b"ACGT"[(rnd() * 4.0) as usize]));
+        far += &format!(">r{i}\n{}\n", String::from_utf8(r).unwrap());
+    }
+    let reads = dir.join("far.fa");
+    std::fs::write(&reads, far).unwrap();
+    let o = |s: &'static str| OsStr::new(s);
+    let gpath = toy_file("genome.fa");
+    let (ok, _, err) = spearfish(&[
+        o("index"),
+        o("--genome"),
+        gpath.as_os_str(),
+        o("-o"),
+        idx.as_os_str(),
+    ]);
+    assert!(ok, "{err}");
+    let run = |threads: &'static str, divergence: Option<&str>| {
+        let paf = dir.join("out.paf");
+        let mut args = vec![
+            o("map-dna"),
+            idx.as_os_str(),
+            reads.as_os_str(),
+            o("-t"),
+            o(threads),
+            o("--paf"),
+            paf.as_os_str(),
+        ];
+        if let Some(d) = divergence {
+            args.extend([o("--divergence"), OsStr::new(d)]);
+        }
+        let (ok, _, err) = spearfish(&args);
+        assert!(ok, "{err}");
+        let meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("out.paf.meta.json")).unwrap()).unwrap();
+        let mut lines: Vec<String> = std::fs::read_to_string(&paf)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        lines.sort();
+        (err, meta["stats"].clone(), lines)
+    };
+    let sure = |lines: &[String]| {
+        lines
+            .iter()
+            .filter(|l| l.split('\t').nth(11) == Some("60"))
+            .count()
+    };
+
+    let (err, stats, auto) = run("3", None);
+    assert!(!err.contains("warning"), "{err}");
+    assert!(err.contains("the sample differs from the reference"), "{err}");
+    assert_eq!(stats["noise"]["verdict"], "recent", "{stats}");
+    let d = &stats["divergence"];
+    assert_eq!(d["measured"], true, "{d}");
+    assert_eq!(d["reads"], 400);
+    assert!(d["sure_reads"].as_u64().unwrap() >= 100, "{d}");
+    assert!(d["substitution_share"].as_f64().unwrap() > 0.8, "{d}");
+    let value = d["value"].as_f64().unwrap();
+    assert!((0.025..0.06).contains(&value), "{d}");
+
+    // One thread writes the same records, and so does the value given.
+    assert_eq!(run("1", None).2, auto);
+    let (err, stats, given) = run("3", Some(&format!("{value}")));
+    assert_eq!(given, auto);
+    assert_eq!(stats["divergence"]["measured"], false);
+    assert!(err.contains("as asked"), "{err}");
+
+    // Without the allowance, fewer reads are sure of their place.
+    let (_, stats, none) = run("3", Some("0"));
+    assert_eq!(stats["divergence"]["value"], 0.0);
+    assert!(sure(&none) < sure(&auto), "{} {}", sure(&none), sure(&auto));
+    assert!(sure(&auto) >= 300, "{}", sure(&auto));
+}
+
+fn revcomp(s: &str) -> String {
+    s.bytes()
+        .rev()
+        .map(|b| match b {
+            b'A' => 'T',
+            b'C' => 'G',
+            b'G' => 'C',
+            _ => 'A',
+        })
+        .collect()
+}
+
+/// The fields of the SAM records of `text` (header left out), sorted.
+fn sam_records(text: &str) -> Vec<Vec<String>> {
+    let mut r: Vec<Vec<String>> = text
+        .lines()
+        .filter(|l| !l.starts_with('@'))
+        .map(|l| l.split('\t').map(str::to_string).collect())
+        .collect();
+    r.sort();
+    r
+}
+
+fn tag<'a>(rec: &'a [String], name: &str) -> Option<&'a str> {
+    rec[11..]
+        .iter()
+        .find_map(|t| t.strip_prefix(name).and_then(|v| v.strip_prefix(':')))
+}
+
+/// `map-dna` writes MD and cs tags that fit the genome, copies tags from FASTQ comments and
+/// from BAM input (unaligned or aligned, from a file or stdin), adds a read group, and
+/// hard-clips supplementary records on request.
+#[test]
+fn map_dna_tags_bam_input_and_clips() {
+    use std::ffi::{OsStr, OsString};
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("dna_tags_cli");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let idx = dir.join("toy.sfg");
+    let gpath = toy_file("genome.fa");
+    let genome = std::fs::read_to_string(&gpath).unwrap();
+    let g: String = genome
+        .lines()
+        .filter(|l| !l.starts_with('>'))
+        .flat_map(|l| l.trim().chars())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let o = |s: &str| OsString::from(s);
+    let (ok, _, err) = spearfish(&[
+        o("index").as_os_str(),
+        o("--genome").as_os_str(),
+        gpath.as_os_str(),
+        o("-o").as_os_str(),
+        idx.as_os_str(),
+    ]);
+    assert!(ok, "{err}");
+    // Reads with tags in their comments: noisy forward reads, one from the other strand, one
+    // in two parts (a supplementary record), and one from nowhere.
+    let mut fq = String::new();
+    let tags = |i: usize| format!("MM:Z:C+m?,0;\tML:B:C,200\tzz:i:{i}\tRG:Z:old\tNM:i:99");
+    for (i, rec) in noisy_reads(&genome, 0.01, 20, true)
+        .split('@')
+        .filter(|r| !r.is_empty())
+        .enumerate()
+    {
+        let (head, rest) = rec.split_once('\n').unwrap();
+        fq += &format!("@{head} {}\n{rest}", tags(i));
+    }
+    let q = |n: usize| "I".repeat(n);
+    let rc = revcomp(&g[3000..5000]);
+    fq += &format!("@rc {}\n{rc}\n+\n{}\n", tags(100), q(rc.len()));
+    let chim = format!("{}{}", &g[1000..3000], revcomp(&g[10_000..12_000]));
+    fq += &format!("@chim {}\n{chim}\n+\n{}\n", tags(101), q(chim.len()));
+    let none: String = (0..2000)
+        .map(|i| b"ACGT"[(i * i / 7 + i / 3) % 4] as char)
+        .collect();
+    fq += &format!("@none {}\n{none}\n+\n{}\n", tags(102), q(none.len()));
+    let reads = dir.join("reads.fq");
+    std::fs::write(&reads, fq).unwrap();
+
+    let run =
+        |input: &std::path::Path, extra: &[&str], stdin: Option<&std::path::Path>| -> (String, String) {
+            let (sam, paf) = (dir.join("out.sam"), dir.join("out.paf"));
+            let mut c = Command::new(env!("CARGO_BIN_EXE_spearfish"));
+            c.args([OsStr::new("map-dna"), idx.as_os_str()])
+                .arg(if stdin.is_some() {
+                    OsStr::new("-")
+                } else {
+                    input.as_os_str()
+                })
+                .args(["-t", "2", "--preset", "ont", "--sam"])
+                .arg(&sam)
+                .arg("--paf")
+                .arg(&paf)
+                .args(extra);
+            if let Some(p) = stdin {
+                c.stdin(std::fs::File::open(p).unwrap());
+            }
+            let out = c.output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            (
+                std::fs::read_to_string(&sam).unwrap(),
+                std::fs::read_to_string(&paf).unwrap(),
+            )
+        };
+
+    // Default: none of the optional tags, no read group.
+    let (sam0, paf0) = run(&reads, &[], None);
+    assert!(!sam0.contains("@RG") && !sam0.contains("MD:Z:") && !sam0.contains("zz:i:"));
+    assert!(!paf0.contains("cs:Z:"));
+
+    // Everything on, the long form of cs.
+    let bam1 = dir.join("out1.bam");
+    let bam1s = bam1.to_str().unwrap();
+    let (sam, paf) = run(
+        &reads,
+        &[
+            "--md",
+            "--cs=long",
+            "-y",
+            "-R",
+            "@RG\\tID:grp\\tSM:s",
+            "--bam",
+            bam1s,
+        ],
+        None,
+    );
+    assert!(sam.lines().any(|l| l == "@RG\tID:grp\tSM:s"), "{sam}");
+    let recs = sam_records(&sam);
+    assert_eq!(recs.len(), sam_records(&sam0).len());
+    assert!(recs.iter().filter(|r| r[0] == "chim").count() == 2);
+    for r in &recs {
+        let i: usize = tag(r, "zz:i").unwrap().parse().unwrap();
+        assert_eq!(
+            (tag(r, "RG:Z"), tag(r, "MM:Z"), tag(r, "ML:B")),
+            (Some("grp"), Some("C+m?,0;"), Some("C,200"))
+        );
+        assert!(
+            i <= 102 && !r.iter().any(|t| t == "RG:Z:old" || t == "NM:i:99"),
+            "{r:?}"
+        );
+        if r[1] == "4" {
+            assert_eq!(r[0], "none");
+            continue;
+        }
+        // The reference from the long cs: matched, substituted and deleted bases.
+        let cs = tag(r, "cs:Z").unwrap();
+        let (mut reference, mut read) = (String::new(), String::new());
+        let mut chars = cs.chars().peekable();
+        while let Some(c) = chars.next() {
+            let mut run = String::new();
+            while let Some(&n) = chars.peek().filter(|n| !"=*+-".contains(**n)) {
+                run.push(n);
+                chars.next();
+            }
+            match c {
+                '=' => {
+                    reference += &run;
+                    read += &run;
+                }
+                '*' => {
+                    reference.push(run.as_bytes()[0].to_ascii_uppercase() as char);
+                    read.push(run.as_bytes()[1].to_ascii_uppercase() as char);
+                }
+                '+' => read += &run.to_uppercase(),
+                _ => reference += &run.to_uppercase(),
+            }
+        }
+        let pos: usize = r[3].parse().unwrap();
+        assert_eq!(reference, g[pos - 1..pos - 1 + reference.len()], "{r:?}");
+        let clip: usize = r[5]
+            .split_once('S')
+            .filter(|(n, _)| n.bytes().all(|b| b.is_ascii_digit()))
+            .map_or(0, |(n, _)| n.parse().unwrap());
+        assert_eq!(read, r[9][clip..clip + read.len()], "{r:?}");
+        // MD: matched bases, and the reference bases of mismatches and deletions.
+        let md = tag(r, "MD:Z").unwrap();
+        let (mut md_ref, mut num) = (0usize, 0usize);
+        for c in md.chars() {
+            if c.is_ascii_digit() {
+                num = num * 10 + c.to_digit(10).unwrap() as usize;
+            } else {
+                md_ref += num + (c != '^') as usize;
+                num = 0;
+            }
+        }
+        assert_eq!(md_ref + num, reference.len(), "{md} {cs}");
+    }
+    for l in paf.lines() {
+        assert!(
+            l.contains("\tMD:Z:") && l.contains("\tcs:Z:=") && l.contains("\tzz:i:") && !l.contains("RG:Z"),
+            "{l}"
+        );
+    }
+
+    // The BAM written above as input (an aligned BAM: reverse records turned back, the
+    // supplementary one skipped), from the file and from stdin: the same records.
+    for stdin in [None, Some(bam1.as_path())] {
+        let (sam2, _) = run(
+            &bam1,
+            &["--md", "--cs=long", "-y", "-R", "@RG\\tID:grp\\tSM:s"],
+            stdin,
+        );
+        assert_eq!(sam_records(&sam2), recs);
+        assert!(
+            sam2.lines().filter(|l| l.starts_with("@RG")).count() == 1,
+            "{sam2}"
+        );
+    }
+    // Without --rg, the input's read groups and RG tags are kept; -y=zz copies zz alone.
+    let (sam3, _) = run(&bam1, &["-y"], None);
+    assert!(sam3.lines().any(|l| l == "@RG\tID:grp\tSM:s"));
+    assert!(sam_records(&sam3).iter().all(|r| tag(r, "RG:Z") == Some("grp")));
+    let (sam3, paf3) = run(&reads, &["-y=zz"], None);
+    assert!(
+        sam_records(&sam3).iter().all(|r| r.len()
+            == if r[1] == "4" {
+                12
+            } else {
+                14 + (r[0] == "chim") as usize
+            }
+            && tag(r, "zz:i").is_some()),
+        "only zz"
+    );
+    assert!(paf3.lines().all(|l| l.contains("\tzz:i:")));
+
+    // Hard clips: the supplementary record holds the aligned bases alone, without base
+    // modifications; the primary is as before, and the SA tags are the same.
+    let (hard, _) = run(&reads, &["-y", "--hard-clip"], None);
+    let (soft, _) = run(&reads, &["-y"], None);
+    let (hard, soft) = (sam_records(&hard), sam_records(&soft));
+    for (h, s) in hard.iter().zip(&soft) {
+        assert_eq!(tag(h, "SA:Z"), tag(s, "SA:Z"));
+        if h[1].parse::<u32>().unwrap() & 2048 == 0 {
+            assert_eq!(h, s);
+            continue;
+        }
+        assert!(
+            h[5].contains('H') && !h[5].contains('S') && !s[5].contains('H'),
+            "{h:?}"
+        );
+        let aligned: usize = s[5]
+            .split_inclusive(|c: char| c.is_ascii_alphabetic())
+            .filter(|op| op.ends_with('M') || op.ends_with('I'))
+            .map(|op| op[..op.len() - 1].parse::<usize>().unwrap())
+            .sum();
+        assert_eq!((h[9].len(), h[10].len()), (aligned, aligned));
+        assert!(s[9].contains(&h[9]));
+        assert!(tag(h, "MM:Z").is_none() && tag(s, "MM:Z").is_some() && tag(h, "zz:i").is_some());
+    }
+    assert_eq!(hard.iter().filter(|r| r[5].contains('H')).count(), 1);
+
+    // A read group line without an ID is refused.
+    let out = Command::new(env!("CARGO_BIN_EXE_spearfish"))
+        .args([
+            OsStr::new("map-dna"),
+            idx.as_os_str(),
+            reads.as_os_str(),
+            OsStr::new("-R"),
+            OsStr::new("@RG\\tSM:x"),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("ID"));
+}
+
 /// A read made of the end of one sequence and the start of the next maps to one of the two,
 /// with the other part clipped: no PAF line, SAM record or BAM record runs past the end of its
 /// sequence (the sequences lie end to end in the index).

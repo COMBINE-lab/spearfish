@@ -16,14 +16,24 @@ Spliced mapping to a genome:
 >>> smapper.map("ACGT...").best.exons                        # [(start, end), ...]
 >>> smapper.map_file("reads.fq.gz", bam="reads.bam")         # straight to BAM, in Rust
 
+Genomic DNA reads (PacBio HiFi, ONT R10.4.1 or later) to a genome:
+
+>>> dmapper = spearfish.DnaMapper(genome, "hifi")            # or "ont", "ont-noisy"
+>>> dmapper.map("ACGT...").best.cigar
+>>> dmapper.map_file("reads.bam", bam="aligned.bam", copy_tags=True, md=True)
+
 See the README for the full interface.
 """
 
 from ._spearfish import (
+    DNA_SETTINGS,
     SCORE_DENOM,
     SETTINGS,
     SPLICE_SETTINGS,
     TSV_HEADER,
+    DnaAlignment,
+    DnaMapper,
+    DnaRead,
     FileBatches,
     GenomeIndex,
     Hit,
@@ -42,10 +52,14 @@ from ._spearfish import (
 )
 
 __all__ = [
+    "DNA_SETTINGS",
     "SCORE_DENOM",
     "SETTINGS",
     "SPLICE_SETTINGS",
     "TSV_HEADER",
+    "DnaAlignment",
+    "DnaMapper",
+    "DnaRead",
     "FileBatches",
     "GenomeIndex",
     "Hit",

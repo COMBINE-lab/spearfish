@@ -30,6 +30,10 @@
 
 #![warn(missing_docs)]
 
+#[cfg(all(feature = "genome", feature = "fasta"))]
+mod bam_input;
+#[cfg(feature = "genome")]
+pub mod dna;
 #[cfg(feature = "genome")]
 pub mod genome;
 pub mod output;
@@ -643,11 +647,20 @@ pub fn open_fastx(
     path: Option<&Path>,
     batch_size: Option<usize>,
 ) -> Result<paraseq::fastx::Reader<paraseq::BoxedReader>> {
-    use niffler::send::compression::Format;
     let src: paraseq::BoxedReader = match path.filter(|p| p.as_os_str() != "-") {
         Some(p) => Box::new(std::io::BufReader::new(std::fs::File::open(p)?)),
         None => Box::new(std::io::stdin()),
     };
+    open_fastx_from(src, batch_size)
+}
+
+/// [`open_fastx`] on a reader.
+#[cfg(feature = "fasta")]
+pub(crate) fn open_fastx_from(
+    src: paraseq::BoxedReader,
+    batch_size: Option<usize>,
+) -> Result<paraseq::fastx::Reader<paraseq::BoxedReader>> {
+    use niffler::send::compression::Format;
     let (stream, format) = niffler::send::get_reader(src).map_err(|e| match e {
         // The one format spearfish's build leaves out.
         niffler::Error::FeatureDisabled => anyhow::anyhow!(
