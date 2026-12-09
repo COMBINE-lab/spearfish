@@ -131,7 +131,7 @@ jobs:
       - name: "Version of the release binaries"
         run: |
           # `spearfish --version` and every run record name the tag (a pull request: its commit).
-          if [ "$GITHUB_REF_TYPE" = tag ]; then rev=$GITHUB_REF_NAME; else rev=${GITHUB_SHA:0:12}; fi
+          if [ "$GITHUB_REF_TYPE" = tag ]; then rev=$GITHUB_REF_NAME; else rev=v0.5.0; fi
           echo "SPEARFISH_GIT=$rev" >> "$GITHUB_ENV"
         shell: "bash"
       - name: "x86-64-v3 baseline for x86-64"

@@ -25,7 +25,7 @@ github-build-setup = "../build-setup.yml"
 # Every built binary is run on its own kind of machine before anything is uploaded.
 global-artifacts-jobs = ["./verify-binaries"]
 # A pull request only plans the release; set "upload" to build the archives on one.
-pr-run-mode = "plan"
+pr-run-mode = "upload"
 # release.yml is edited by hand in one place: it runs for `vX.Y.Z` tags only, not for the
 # Python package's `py-spearfish-vX.Y.Z`.
 allow-dirty = ["ci"]
