@@ -21,6 +21,10 @@
     for example, takes their place when it explains those bases as well. A read with a long
     insertion in a repeat then stays in one record where a copy of the repeat elsewhere
     took the larger part of it.
+  - Where a stretch of an alignment holds a long insertion or deletion, or a group of gaps,
+    the stretch is aligned once more with two gap costs, so that events in tandem repeats are
+    written where callers of structural variants look for them. Only the operations of a
+    record change: its place, score and mapping quality stay as they were.
   - Input: FASTA/FASTQ (plain or compressed) or BAM, aligned or not. `-y`/`--copy-tags` copies
     the reads' tags (base modifications, for example) to the records.
   - `--divergence auto|<share>`: the mapping qualities allow for a sample that differs from the
@@ -30,7 +34,9 @@
   SAM and BAM records); `GenomeIndex::stored_occ`.
 - **Python:** `DnaMapper` (`map`, `map_batch`, `map_file`) with alignments that give CIGAR,
   operations, `md()`, `cs()`, and PAF and SAM records.
-- The transcriptome and spliced modes (`map`, `map-spliced`) are unchanged.
+- The transcriptome and spliced modes (`map`, `map-spliced`) give the same output as before.
+  Index building and `map-spliced` are faster: the parse and the handling of seed hits have
+  new vector kernels (AVX2, AVX-512, NEON).
 
 ## 0.4.1 (2026-12-06)
 
