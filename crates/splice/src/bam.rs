@@ -432,7 +432,11 @@ pub fn record(
         out.push(h.tx_strand);
         // Minimap2 convention for SAM/BAM `ts:A`: `+` if the transcript is on the same strand
         // as the read's alignment orientation, `-` if opposite.
-        let ts = if (h.tx_strand == b'-') == h.reverse { b'+' } else { b'-' };
+        let ts = if (h.tx_strand == b'-') == h.reverse {
+            b'+'
+        } else {
+            b'-'
+        };
         out.extend_from_slice(b"tsA");
         out.push(ts);
     }
@@ -621,8 +625,12 @@ mod tests {
             let (mut xs, mut ts) = (None, None);
             while !aux.is_empty() {
                 let n = crate::dna_tags::aux_len(aux).expect("whole tags");
-                if &aux[..3] == b"XSA" { xs = Some(aux[3]); }
-                if &aux[..3] == b"tsA" { ts = Some(aux[3]); }
+                if &aux[..3] == b"XSA" {
+                    xs = Some(aux[3]);
+                }
+                if &aux[..3] == b"tsA" {
+                    ts = Some(aux[3]);
+                }
                 aux = &aux[n..];
             }
             (xs, ts)
@@ -641,8 +649,18 @@ mod tests {
                 tx_strand,
                 primary: true,
                 blocks: vec![
-                    Block { qs: 0, qe: 50, ts: 100, te: 150 },
-                    Block { qs: 50, qe: 100, ts: 400, te: 450 },
+                    Block {
+                        qs: 0,
+                        qe: 50,
+                        ts: 100,
+                        te: 150,
+                    },
+                    Block {
+                        qs: 50,
+                        qe: 100,
+                        ts: 400,
+                        te: 450,
+                    },
                 ],
                 score: 200,
                 anchors: 5,
