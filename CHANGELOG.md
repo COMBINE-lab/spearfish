@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.1 (unreleased)
+
+- **Spliced SAM/BAM transcript-strand tags:** `spearfish map-spliced` now emits minimap2-compatible
+  read-relative `ts:A:+/-` alongside genomic `XS:A:+/-` whenever the transcript strand is known
+  (`+` when the transcript is on the same strand as the read's alignment orientation, `-` when
+  opposite; omitted when unknown), improving out-of-the-box compatibility with downstream
+  long-read transcript assemblers such as `isobath`.
+- **Pre-built release binaries:** GitHub Releases now ship pre-built static Linux (`x86_64`,
+  `aarch64`) and macOS (`aarch64`) binaries alongside the crates.io and PyPI packages.
+
 ## 0.5.0 (2026-12-08)
 
 - **Mapping long genomic DNA reads.** The new command `spearfish map-dna` maps PacBio HiFi and
