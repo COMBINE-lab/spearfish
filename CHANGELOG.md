@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.1 (unreleased)
+## 0.5.1 (2026-12-20)
 
 - **Spliced SAM/BAM transcript-strand tags:** `spearfish map-spliced` now emits minimap2-compatible
   read-relative `ts:A:+/-` alongside genomic `XS:A:+/-` whenever the transcript strand is known
