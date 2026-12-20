@@ -1203,7 +1203,7 @@ pub mod output {
     /// SAM records of one read's alignments (none if unmapped; see [`sam_unmapped`]). `seq`
     /// is the read as sequenced and `qual` its base qualities (Phred+33, as in FASTQ), if it
     /// has them; the primary record carries both, secondary records neither. Tags: `AS:i`,
-    /// `cm:i`, `cq:i` (primary: the estimated mapping quality before compression), `XS:A` (the transcript strand, when known) and `NM:i` with a base-level
+    /// `cm:i`, `cq:i` (primary: the estimated mapping quality before compression), `XS:A` (genomic transcript strand) and `ts:A` (read-relative transcript strand, minimap2 convention) when known, and `NM:i` with a base-level
     /// alignment.
     pub fn sam_records(
         buf: &mut Vec<u8>,

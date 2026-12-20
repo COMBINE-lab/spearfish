@@ -6740,7 +6740,12 @@ pub fn sam_line(
         let _ = write!(out, "\tNM:i:{edits}");
     }
     if h.tx_strand != b'.' {
-        let _ = write!(out, "\tXS:A:{}", h.tx_strand as char);
+        let ts = if (h.tx_strand == b'-') == h.reverse {
+            '+'
+        } else {
+            '-'
+        };
+        let _ = write!(out, "\tXS:A:{}\tts:A:{ts}", h.tx_strand as char);
     }
     out.push(b'\n');
 }
