@@ -379,9 +379,10 @@ fn finish(start: usize, out: &mut [u8]) {
 
 /// Append the BAM record of a hit. `read` is the read as sequenced and `qual` its base
 /// qualities (Phred+33), if it has them; secondary records carry neither. Tags: `AS`, `cm`,
-/// and `XS` (transcript strand) when known. With `edits`, `ops` already holds the hit's
-/// base-level CIGAR (from [`crate::base::Aligner::cigar`]) and an `NM` tag is written;
-/// otherwise the block-level CIGAR is made here.
+/// `XS` (genomic transcript strand) and `ts` (minimap2 read-relative transcript strand) when
+/// known. With `edits`, `ops` already holds the hit's base-level CIGAR (from
+/// [`crate::base::Aligner::cigar`]) and an `NM` tag is written; otherwise the block-level CIGAR
+/// is made here.
 #[allow(clippy::too_many_arguments)]
 pub fn record(
     ix: &GenomeIndex,
@@ -429,6 +430,11 @@ pub fn record(
     if h.tx_strand != b'.' {
         out.extend_from_slice(b"XSA");
         out.push(h.tx_strand);
+        // Minimap2 convention for SAM/BAM `ts:A`: `+` if the transcript is on the same strand
+        // as the read's alignment orientation, `-` if opposite.
+        let ts = if (h.tx_strand == b'-') == h.reverse { b'+' } else { b'-' };
+        out.extend_from_slice(b"tsA");
+        out.push(ts);
     }
     if let Some(e) = edits {
         out.extend_from_slice(b"NMi");
@@ -595,5 +601,74 @@ mod tests {
         record_dna(&ix, "r", &read, None, &h, b"", false, b"", &mut work, &mut out);
         let (ops, _, cg) = fields(&out);
         assert!(cg.is_none() && ops.len() == 1002);
+    }
+
+    #[test]
+    fn spliced_bam_emits_xs_and_read_relative_ts_tags() {
+        let mut fa = b">g\n".to_vec();
+        fa.extend((0..10_000).map(|i| b"ACGT"[(i * 7 + i / 3) % 4]));
+        fa.push(b'\n');
+        let ix = GenomeIndex::build_from_reader(&fa[..], &crate::index::BuildOptions::default()).unwrap();
+        let read = vec![b'A'; 100];
+        let mut ops = Vec::new();
+
+        let extract_char_tags = |rec: &[u8]| -> (Option<u8>, Option<u8>) {
+            let r = &rec[4..];
+            let l_name = r[8] as usize;
+            let n_cigar = u16::from_le_bytes([r[12], r[13]]) as usize;
+            let l_seq = u32::from_le_bytes(r[16..20].try_into().unwrap()) as usize;
+            let mut aux = &r[32 + l_name + 4 * n_cigar + l_seq.div_ceil(2) + l_seq..];
+            let (mut xs, mut ts) = (None, None);
+            while !aux.is_empty() {
+                let n = crate::dna_tags::aux_len(aux).expect("whole tags");
+                if &aux[..3] == b"XSA" { xs = Some(aux[3]); }
+                if &aux[..3] == b"tsA" { ts = Some(aux[3]); }
+                aux = &aux[n..];
+            }
+            (xs, ts)
+        };
+
+        for (reverse, tx_strand, exp_xs, exp_ts) in [
+            (false, b'+', Some(b'+'), Some(b'+')),
+            (false, b'-', Some(b'-'), Some(b'-')),
+            (true, b'+', Some(b'+'), Some(b'-')),
+            (true, b'-', Some(b'-'), Some(b'+')),
+            (false, b'.', None, None),
+            (true, b'.', None, None),
+        ] {
+            let h = SplicedHit {
+                reverse,
+                tx_strand,
+                primary: true,
+                blocks: vec![
+                    Block { qs: 0, qe: 50, ts: 100, te: 150 },
+                    Block { qs: 50, qe: 100, ts: 400, te: 450 },
+                ],
+                score: 200,
+                anchors: 5,
+                edits: 0,
+                calibrated: 60,
+                unseen: 0,
+                origins: Vec::new(),
+                seeds: Vec::new(),
+            };
+            let mut out = Vec::new();
+            record(&ix, "r", &read, None, &h, 60, &mut ops, None, &mut out);
+            assert_eq!(extract_char_tags(&out), (exp_xs, exp_ts));
+
+            // SAM line must agree with BAM on both XS:A and ts:A.
+            let mut sam = Vec::new();
+            crate::map::sam_line(&ix, "r", &read, None, &h, 60, None, &mut sam);
+            let sam = String::from_utf8(sam).unwrap();
+            match (exp_xs, exp_ts) {
+                (Some(xs), Some(ts)) => {
+                    assert!(sam.contains(&format!("\tXS:A:{}", xs as char)), "{sam}");
+                    assert!(sam.contains(&format!("\tts:A:{}", ts as char)), "{sam}");
+                }
+                _ => {
+                    assert!(!sam.contains("\tXS:A:") && !sam.contains("\tts:A:"), "{sam}");
+                }
+            }
+        }
     }
 }

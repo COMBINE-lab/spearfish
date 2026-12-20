@@ -88,7 +88,8 @@ with `-t`.
 | `cm:i` | all | Seed matches in the chain. |
 | `cq:i` | primary records | The estimated mapping quality before it is compressed (see below). |
 | `ts:A` | PAF | Transcript strand from the splice sites: `+`, `-`, or `.` when unknown. |
-| `XS:A` | SAM, BAM | The same, `+` or `-`; left out when unknown. |
+| `XS:A` | SAM, BAM | Genomic transcript strand (`+` or `-`); left out when unknown. |
+| `ts:A` | SAM, BAM | Transcript strand relative to the read's alignment orientation (`+` same strand, `-` opposite, matching minimap2); left out when unknown. |
 | `NM:i` | all | Edits, with `--base-level edits` or `affine`. |
 | `tp:A` | PAF | `P` primary, `S` secondary. |
 | `jo:Z` | PAF | One letter per junction for how it was found, for diagnosis. |
