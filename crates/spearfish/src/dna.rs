@@ -810,7 +810,7 @@ impl SampleMeter {
         let sure = self.excess.n();
         let excess = self.excess.quantile(SAMPLE_QUANTILE);
         let all = self.substitutions + self.gaps;
-        let substitution_share = (all > 0).then(|| self.substitutions as f64 / all as f64);
+        let substitution_share = (all > 0).then_some(self.substitutions as f64 / all as f64);
         // (differences that are mostly insertions and deletions are read noise beyond what
         // the reads claim, as of noisy reads without qualities: not the sample's)
         let sample = substitution_share.is_none_or(|s| s >= NOISE_SUBSTITUTIONS);

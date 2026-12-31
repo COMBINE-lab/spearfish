@@ -1158,12 +1158,22 @@ pub fn map_file(
     let (paf, sam, bam) = (share(out.paf), share(out.sam), share(out.bam));
     if let Some(o) = &sam {
         let mut h = Vec::new();
-        output::sam_header_with_base_level(&mut h, mapper.index(), &out.command_line, mapper.options().base_level);
+        output::sam_header_with_base_level(
+            &mut h,
+            mapper.index(),
+            &out.command_line,
+            mapper.options().base_level,
+        );
         o.lock().unwrap().write_all(&h)?;
     }
     if let Some(o) = &bam {
         let (mut h, mut z) = (Vec::new(), Vec::new());
-        output::bam_header_with_base_level(&mut h, mapper.index(), &out.command_line, mapper.options().base_level);
+        output::bam_header_with_base_level(
+            &mut h,
+            mapper.index(),
+            &out.command_line,
+            mapper.options().base_level,
+        );
         output::bgzf(&h, out.bam_level, &mut z);
         o.lock().unwrap().write_all(&z)?;
     }
