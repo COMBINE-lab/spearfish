@@ -1419,6 +1419,11 @@ fn genome_index_and_spliced_map_on_toy() {
     assert!(
         sam_text.starts_with("@HD\tVN:1.6\tSO:unsorted\tGO:query\n@SQ\tSN:toy\tLN:18090\n@PG\tID:spearfish")
     );
+    let pg_line = sam_text.lines().find(|l| l.starts_with("@PG\tID:spearfish")).unwrap();
+    assert!(
+        pg_line.contains("\tDS:base-level=affine"),
+        "expected DS:base-level=affine in @PG line: {pg_line}"
+    );
     let line = sam_text.lines().find(|l| l.starts_with("TOYT0000001")).unwrap();
     let rec: Vec<&str> = line.split('\t').collect();
     assert_eq!(
