@@ -2068,7 +2068,7 @@ mod tests {
                     proptest::prop_assert_eq!(got, masks_scalar(&w, blk), "u64 at {}", level);
                 }
                 // The edge blocks: the first, the last, and all of a short sequence.
-                for (len, blk) in [(n, 0), (n, (n - 3) / 64 * 64), (short, 0)] {
+                for (len, blk) in [(n, 0), (n, (n - 3) / 64 * 64), (short.min(n), 0)] {
                     let end = (blk + 64).min(len - 2);
                     if let Some(got) = masks_padded_at(level, &s[..len], blk) {
                         proptest::prop_assert_eq!(got, masks_edge(&s[..len], blk, end), "u8 edge {} of {} at {}", blk, len, level);

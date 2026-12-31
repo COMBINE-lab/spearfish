@@ -445,6 +445,26 @@ pub enum BaseLevel {
     Affine,
 }
 
+impl BaseLevel {
+    /// Lowercase CLI/header name (`blocks`, `edits`, or `affine`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            BaseLevel::Blocks => "blocks",
+            BaseLevel::Edits => "edits",
+            BaseLevel::Affine => "affine",
+        }
+    }
+
+    /// Standard SAM `@PG` `DS:` tag value declaring the alignment detail level.
+    pub const fn sam_description(self) -> &'static str {
+        match self {
+            BaseLevel::Blocks => "base-level=blocks",
+            BaseLevel::Edits => "base-level=edits",
+            BaseLevel::Affine => "base-level=affine",
+        }
+    }
+}
+
 /// Whether a reference skip shorter than [`SpliceOptions::sure_intron`] can be reported as an
 /// intron that the annotation does not have (a known intron always is one).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1138,12 +1158,22 @@ pub fn map_file(
     let (paf, sam, bam) = (share(out.paf), share(out.sam), share(out.bam));
     if let Some(o) = &sam {
         let mut h = Vec::new();
-        output::sam_header(&mut h, mapper.index(), &out.command_line);
+        output::sam_header_with_base_level(
+            &mut h,
+            mapper.index(),
+            &out.command_line,
+            mapper.options().base_level,
+        );
         o.lock().unwrap().write_all(&h)?;
     }
     if let Some(o) = &bam {
         let (mut h, mut z) = (Vec::new(), Vec::new());
-        output::bam_header(&mut h, mapper.index(), &out.command_line);
+        output::bam_header_with_base_level(
+            &mut h,
+            mapper.index(),
+            &out.command_line,
+            mapper.options().base_level,
+        );
         output::bgzf(&h, out.bam_level, &mut z);
         o.lock().unwrap().write_all(&z)?;
     }
@@ -1200,6 +1230,22 @@ pub mod output {
         splice::map::sam_header(&idx.inner, Some((crate::provenance::VERSION, command_line)), buf);
     }
 
+    /// As [`sam_header`], adding `DS:base-level=<blocks|edits|affine>` on the `@PG` line so
+    /// downstream tools (e.g. `isobath`) can observe the alignment detail without parsing `CL:`.
+    pub fn sam_header_with_base_level(
+        buf: &mut Vec<u8>,
+        idx: &GenomeIndex,
+        command_line: &str,
+        base_level: super::BaseLevel,
+    ) {
+        splice::map::sam_header_with_description(
+            &idx.inner,
+            Some((crate::provenance::VERSION, command_line)),
+            Some(base_level.sam_description()),
+            buf,
+        );
+    }
+
     /// SAM records of one read's alignments (none if unmapped; see [`sam_unmapped`]). `seq`
     /// is the read as sequenced and `qual` its base qualities (Phred+33, as in FASTQ), if it
     /// has them; the primary record carries both, secondary records neither. Tags: `AS:i`,
@@ -1226,6 +1272,21 @@ pub mod output {
     /// The uncompressed BAM header (pass it through [`bgzf`]).
     pub fn bam_header(buf: &mut Vec<u8>, idx: &GenomeIndex, command_line: &str) {
         splice::bam::header(&idx.inner, Some((crate::provenance::VERSION, command_line)), buf);
+    }
+
+    /// As [`bam_header`], adding `DS:base-level=<blocks|edits|affine>` on the `@PG` line.
+    pub fn bam_header_with_base_level(
+        buf: &mut Vec<u8>,
+        idx: &GenomeIndex,
+        command_line: &str,
+        base_level: super::BaseLevel,
+    ) {
+        splice::bam::header_with_description(
+            &idx.inner,
+            Some((crate::provenance::VERSION, command_line)),
+            Some(base_level.sam_description()),
+            buf,
+        );
     }
 
     /// Uncompressed BAM records of one read's alignments, as [`sam_records`]. Collect the

@@ -6647,19 +6647,34 @@ pub fn paf_line(
 /// SAM header for the index's sequences. `program` is the version and command line of the
 /// program writing the file, for the `@PG` line.
 pub fn sam_header(ix: &GenomeIndex, program: Option<(&str, &str)>, out: &mut Vec<u8>) {
+    sam_header_with_description(ix, program, None, out);
+}
+
+/// As [`sam_header`], with an optional `DS:` description field on the `@PG` line (e.g.
+/// `base-level=blocks` so downstream tools can observe the alignment detail directly from
+/// the header without parsing `CL:`).
+pub fn sam_header_with_description(
+    ix: &GenomeIndex,
+    program: Option<(&str, &str)>,
+    description: Option<&str>,
+    out: &mut Vec<u8>,
+) {
     use std::io::Write as _;
     out.extend_from_slice(b"@HD\tVN:1.6\tSO:unsorted\tGO:query\n");
     for (i, n) in ix.names().iter().enumerate() {
         let _ = writeln!(out, "@SQ\tSN:{n}\tLN:{}", ix.seq_len(i));
     }
+    let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
     out.extend_from_slice(b"@PG\tID:spearfish\tPN:spearfish");
     if let Some((version, command_line)) = program {
         // (a tab or a line break would end the field)
-        let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
         let _ = write!(out, "\tVN:{}", clean(version));
         if !command_line.is_empty() {
             let _ = write!(out, "\tCL:{}", clean(command_line));
         }
+    }
+    if let Some(desc) = description.filter(|d| !d.is_empty()) {
+        let _ = write!(out, "\tDS:{}", clean(desc));
     }
     out.push(b'\n');
 }
