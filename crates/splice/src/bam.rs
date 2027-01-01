@@ -218,8 +218,18 @@ pub const EOF: [u8; 28] = [
 /// The uncompressed BAM header (magic, SAM text, reference list) for the index's sequences.
 /// `program` is as for [`crate::map::sam_header`].
 pub fn header(ix: &GenomeIndex, program: Option<(&str, &str)>, out: &mut Vec<u8>) {
+    header_with_description(ix, program, None, out);
+}
+
+/// As [`header`], with an optional `DS:` description field on the `@PG` line.
+pub fn header_with_description(
+    ix: &GenomeIndex,
+    program: Option<(&str, &str)>,
+    description: Option<&str>,
+    out: &mut Vec<u8>,
+) {
     let mut text = Vec::new();
-    crate::map::sam_header(ix, program, &mut text);
+    crate::map::sam_header_with_description(ix, program, description, &mut text);
     header_from_text(ix, &text, out);
 }
 
