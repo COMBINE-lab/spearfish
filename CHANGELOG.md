@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.2 (unreleased)
+
+- **Spliced SAM/BAM alignment-level header tag:** `spearfish map-spliced` now emits
+  `DS:base-level=<blocks|edits|affine>` on its `@PG` header line in SAM and BAM output, allowing
+  downstream long-read transcript assemblers such as `isobath` (`v0.5.0+`) to detect default
+  block-level spliced BAMs automatically and run FASTA-guided splice calibration, junction mending,
+  and micro-exon rescue without requiring `--base-level affine`.
+
 ## 0.5.1 (2026-12-20)
 
 - **Spliced SAM/BAM transcript-strand tags:** `spearfish map-spliced` now emits minimap2-compatible
