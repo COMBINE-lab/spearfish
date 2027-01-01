@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.2 (unreleased)
+## 0.5.2 (2027-01-01)
 
 - **Spliced SAM/BAM alignment-level header tag:** `spearfish map-spliced` now emits
   `DS:base-level=<blocks|edits|affine>` on its `@PG` header line in SAM and BAM output, allowing
